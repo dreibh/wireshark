@@ -10,7 +10,6 @@
 #include <ui/qt/widgets/list_edit_buttons.h>
 
 #include <ui/qt/utils/themes/themed_icon.h>
-#include <ui/qt/widgets/profile_inherit_combo_box.h>
 
 #include <QHBoxLayout>
 
@@ -28,6 +27,14 @@ ListEditButtons::ListEditButtons(QWidget *parent) :
     move_up_button_ = makeButton("list-move-up");
     move_down_button_ = makeButton("list-move-down");
     clear_button_ = makeButton("list-clear");
+
+    // The buttons show only icons, and their tool tips change with the selection
+    new_button_->setAccessibleName(tr("Add"));
+    delete_button_->setAccessibleName(tr("Remove"));
+    copy_button_->setAccessibleName(tr("Copy"));
+    move_up_button_->setAccessibleName(tr("Move up"));
+    move_down_button_->setAccessibleName(tr("Move down"));
+    clear_button_->setAccessibleName(tr("Clear"));
 
     for (QToolButton *button : { new_button_, delete_button_, copy_button_,
                                  move_up_button_, move_down_button_, clear_button_ }) {
@@ -92,15 +99,10 @@ void ListEditButtons::updateToolTip(QToolButton *button, const QString &base, co
 
 void ListEditButtons::setSelection(const InheritSelection &sel)
 {
-    const QString parent_only = ProfileInheritComboBox::ownEntriesNotUsedText();
     const QString nothing_selected = tr("Select an entry first.");
-    const QString inherited_read_only = tr("Inherited entries are read-only. Change them in the parent profile, "
+    const QString inherited_read_only = tr("Included entries are read-only. Change them in the parent profile, "
                                            "or copy them to this profile first.");
-    const QString inherited_move = tr("Inherited entries cannot be moved. They always come after the entries of this profile.");
-
-    // New
-    new_button_->setEnabled(sel.own_used);
-    updateToolTip(new_button_, tool_tips_.add, sel.own_used ? QString() : parent_only);
+    const QString inherited_move = tr("Included entries cannot be moved. They always come after the entries of this profile.");
 
     // Delete
     QString reason;
@@ -114,13 +116,11 @@ void ListEditButtons::setSelection(const InheritSelection &sel)
     // Copy; an inherited entry is copied into the entries of this profile
     reason.clear();
     bool copy_selection = sel.selected() && (!copy_single_ || sel.selected_count == 1);
-    if (!sel.own_used)
-        reason = parent_only;
-    else if (!sel.selected())
+    if (!sel.selected())
         reason = nothing_selected;
     else if (!copy_selection)
         reason = tr("Select a single entry to duplicate.");
-    copy_button_->setEnabled(sel.own_used && copy_selection);
+    copy_button_->setEnabled(copy_selection);
     updateToolTip(copy_button_, tool_tips_.copy, reason);
 
     // Move
@@ -138,8 +138,10 @@ void ListEditButtons::setSelection(const InheritSelection &sel)
         reason = tr("This profile has no entries of its own to clear.");
     else if (sel.own_visible == 0)
         reason = tr("The entries of this profile are hidden.");
+    else if (sel.own_visible < sel.own_count)
+        reason = tr("Hidden entries are kept.");
     else if (sel.has_inherited)
-        reason = tr("Inherited entries are kept.");
+        reason = tr("Included entries are kept.");
     clear_button_->setEnabled(sel.own_visible != 0);
     updateToolTip(clear_button_, tool_tips_.clear, reason);
 }

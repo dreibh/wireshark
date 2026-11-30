@@ -19,6 +19,8 @@
 
 #include "profile_switcher.h"
 
+#include <QApplication>
+
 #include "file.h"
 
 #include <app/application_flavor.h>
@@ -90,9 +92,29 @@ void ProfileSwitcher::checkPacket(capture_file *cap_file, frame_data *fdata, qsi
                 profile_filters_.append({profile->name, dfcode});
             }
         }
+        // A sub-profile is more specific than its parents, so it is checked
+        // before them, the other profiles keep their order
+        QVector<struct profile_switch_filter> ordered;
+        for (const auto &filter : profile_filters_) {
+            qsizetype pos = ordered.size();
+            for (qsizetype i = 0; i < ordered.size(); i++) {
+                if (filter.name.startsWith(ordered.at(i).name + '/')) {
+                    pos = i;
+                    break;
+                }
+            }
+            ordered.insert(pos, filter);
+        }
+        profile_filters_ = ordered;
     }
 
     if (profile_filters_.empty()) {
+        return;
+    }
+
+    // A dialog editing the entries of the profile would save them to the new
+    // profile, so don't switch while one is open, but keep checking packets
+    if (QApplication::activeModalWidget()) {
         return;
     }
 

@@ -35,6 +35,7 @@
 #include "packet-ber.h"
 #include "packet-tcap.h"
 #include "packet-mtp3.h"
+#include "packet-ses.h"
 
 void proto_reg_handoff_tcap(void);
 void proto_register_tcap(void);
@@ -49,7 +50,18 @@ static expert_field ei_tcap_srt_chain_too_long;
 #define TCAP_MAX_SRT_CHAIN 1000
 
 #define TCAP_MAX_PARAM_NESTING 16
+
+/* BER identifier class of a parameter (X.690, 8.1.2.2) */
+static const value_string tcap_param_class_vals[] = {
+  { BER_CLASS_UNI, "Universal" },
+  { BER_CLASS_APP, "Application" },
+  { BER_CLASS_CON, "Context-specific" },
+  { BER_CLASS_PRI, "Private" },
+  { 0, NULL }
+};
+
 static int hf_tcap_tag;
+static int hf_tcap_class;
 static int hf_tcap_length;
 static int hf_tcap_data;
 static int hf_tcap_tid;
@@ -3104,9 +3116,15 @@ proto_register_tcap(void)
   static hf_register_info hf[] = {
     { &hf_tcap_tag,
       { "Tag",
-        "tcap.msgtype",
+        "tcap.tag",
         FT_UINT8, BASE_HEX, NULL, 0,
-        NULL, HFILL }
+        "Tag of a parameter that is not dissected further", HFILL }
+    },
+    { &hf_tcap_class,
+      { "Class",
+        "tcap.class",
+        FT_UINT8, BASE_DEC, VALS(tcap_param_class_vals), 0,
+        "Class of a parameter that is not dissected further", HFILL }
     },
     { &hf_tcap_length,
       { "Length",
@@ -3584,9 +3602,11 @@ dissect_tcap_param(asn1_ctx_t *actx, proto_tree *tree, tvbuff_t *tvb, int offset
   {
     saved_offset = offset;
 
-    offset = get_ber_identifier(tvb, offset, &ber_class, &pc, &tag);
+    /* The dissect_ variants also record the identifier and length for the
+     * implicit dissect_ber_octet_string() call below. */
+    offset = dissect_ber_identifier(actx->pinfo, NULL, tvb, offset, &ber_class, &pc, &tag);
     tag_offset = offset;
-    offset = get_ber_length(tvb, offset, &len, &ind_field);
+    offset = dissect_ber_length(actx->pinfo, NULL, tvb, offset, &len, &ind_field);
     len_offset = offset;
 
     tag_length = tag_offset - saved_offset;
@@ -3600,7 +3620,7 @@ dissect_tcap_param(asn1_ctx_t *actx, proto_tree *tree, tvbuff_t *tvb, int offset
       proto_tree_add_uint_format(subtree, hf_tcap_tag, tvb,
         saved_offset, tag_length, tag,
         "CONSTRUCTOR Tag");
-      proto_tree_add_uint(subtree, hf_tcap_tag, tvb, saved_offset,
+      proto_tree_add_uint(subtree, hf_tcap_class, tvb, saved_offset,
         tag_length, ber_class);
 
       proto_tree_add_uint(subtree, hf_tcap_length, tvb, tag_offset,
@@ -3638,14 +3658,40 @@ dissect_tcap_param(asn1_ctx_t *actx, proto_tree *tree, tvbuff_t *tvb, int offset
       if (len) /* check for NULLS */
       {
         next_tvb = tvb_new_subset_length(tvb, offset, len);
-        dissect_ber_octet_string(true, actx, tree, next_tvb, 0,
-          hf_tcap_data, NULL);
+        proto_tree_add_item(subtree, hf_tcap_data, next_tvb, 0, len, ENC_NA);
       }
 
       offset += len;
     }
   }
   return offset;
+}
+
+/*
+ * TCAP finds the sub-dissector of a component through the BER OID table,
+ * the SSN table or the SCCP users table, and used to pass its
+ * tcap_private_t (actx->value_ptr) to all of them. Only GSM MAP and CAMEL
+ * expect it (their BER OID entry points use it only when the previous
+ * layer is TCAP). The other BER OID handles (CMIP, ACSE, RTSE, ROS, PRES,
+ * ...) expect the SESSION_DATA_STRUCTURE that PRES passes them; they read
+ * the tcap_private_t as one and RTSE and ROS wrote into it. Give those a
+ * session structure of their own, for a data transfer, as PRES would.
+ */
+static void *
+tcap_subdissector_data(packet_info *pinfo, dissector_handle_t handle, void *data)
+{
+  int proto_id;
+  struct SESSION_DATA_STRUCTURE *session;
+
+  if (handle == NULL)
+    return NULL;
+  proto_id = dissector_handle_get_protocol_index(handle);
+  if (proto_id > 0 && (proto_id == proto_get_id_by_filter_name("gsm_map") ||
+                       proto_id == proto_get_id_by_filter_name("camel")))
+    return data;
+  session = wmem_new0(pinfo->pool, struct SESSION_DATA_STRUCTURE);
+  session->spdu_type = SES_DATA_TRANSFER;
+  return session;
 }
 
 /*
@@ -3784,7 +3830,8 @@ dissect_tcap_ITU_ComponentPDU(bool implicit_tag _U_, tvbuff_t *tvb, int offset _
 
   /* Call the sub dissector if present, and not already called */
   if (is_subdissector) {
-      bool is_active = call_dissector_only(subdissector_handle, tvb, actx->pinfo, tree, actx->value_ptr);
+      bool is_active = call_dissector_only(subdissector_handle, tvb, actx->pinfo, tree,
+                                          tcap_subdissector_data(actx->pinfo, subdissector_handle, actx->value_ptr));
       col_set_fence(actx->pinfo->cinfo, COL_INFO);
       if(!is_active){
           return false;

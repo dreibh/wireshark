@@ -977,6 +977,7 @@ static expert_field ei_gtpv2_ie;
 static expert_field ei_gtpv2_int_size_not_handled;
 static expert_field ei_gtpv2_apn_too_long;
 static expert_field ei_gtpv2_ie_nesting_too_deep;
+static expert_field ei_gtpv2_piggyback_nested;
 
 static int gtpv2_tap;
 
@@ -1594,32 +1595,6 @@ gtpv2_sn_hash(const void *k)
     const gtpv2_msg_hash_t *key = (const gtpv2_msg_hash_t *)k;
 
     return key->seq_nr;
-}
-
-static int
-gtpv2_sn_equal_matched(const void *k1, const void *k2)
-{
-    const gtpv2_msg_hash_t *key1 = (const gtpv2_msg_hash_t *)k1;
-    const gtpv2_msg_hash_t *key2 = (const gtpv2_msg_hash_t *)k2;
-    double diff;
-    nstime_t delta;
-
-    if (key1->req_frame && key2->req_frame && (key1->req_frame != key2->req_frame)) {
-        return 0;
-    }
-
-    if (key1->rep_frame && key2->rep_frame && (key1->rep_frame != key2->rep_frame)) {
-        return 0;
-    }
-
-    if (pref_pair_matching_max_interval_ms) {
-        nstime_delta(&delta, &key1->req_time, &key2->req_time);
-        diff = fabs(nstime_to_msec(&delta));
-
-        return key1->seq_nr == key2->seq_nr && diff < pref_pair_matching_max_interval_ms;
-    }
-
-    return key1->seq_nr == key2->seq_nr;
 }
 
 static int
@@ -9355,10 +9330,26 @@ static const gtpv2_ie_t gtpv2_ies[] = {
     {0, dissect_gtpv2_unknown}
 };
 
+static uint64_t
+gtpv2_matched_key(uint32_t frame, unsigned seq_nr)
+{
+    return ((uint64_t)frame << 32) | seq_nr;
+}
+
+static void
+gtpv2_matched_insert(wmem_map_t *matched, uint32_t frame, gtpv2_msg_hash_t *gcrp)
+{
+    uint64_t *key = wmem_new(wmem_file_scope(), uint64_t);
+
+    *key = gtpv2_matched_key(frame, gcrp->seq_nr);
+    wmem_map_insert(matched, key, gcrp);
+}
+
 static gtpv2_msg_hash_t *
 gtpv2_match_response(tvbuff_t * tvb, packet_info * pinfo, proto_tree * tree, unsigned seq_nr, unsigned msgtype, gtpv2_conv_info_t *gtpv2_info, uint8_t last_cause)
 {
     gtpv2_msg_hash_t   gcr, *gcrp = NULL;
+    uint64_t matched_key;
     conversation_t *conv;
     uint32_t session;
 
@@ -9426,10 +9417,16 @@ gtpv2_match_response(tvbuff_t * tvb, packet_info * pinfo, proto_tree * tree, uns
         return NULL;
     }
 
-    gcrp = (gtpv2_msg_hash_t *)wmem_map_lookup(gtpv2_info->matched, &gcr);
+    matched_key = gtpv2_matched_key(pinfo->num, seq_nr);
+    gcrp = (gtpv2_msg_hash_t *)wmem_map_lookup(gtpv2_info->matched, &matched_key);
 
     if (gcrp) {
-        gcrp->is_request = gcr.is_request;
+        /* The frame is the request or the response of the pair, and the
+         * entry is not changed on later passes. */
+        gcr.is_request = (gcrp->req_frame == pinfo->num);
+    } else if (PINFO_FD_VISITED(pinfo)) {
+        /* Everything that can be matched was matched on the first pass */
+        return NULL;
     } else {
         /*no match, let's try to make one*/
         switch (msgtype) {
@@ -9507,7 +9504,8 @@ gtpv2_match_response(tvbuff_t * tvb, packet_info * pinfo, proto_tree * tree, uns
                     conv = find_conversation_strat(pinfo, CONVERSATION_IP, NO_PORT_X, false);
                     gcrp->conv_id = conv ? conv->conv_index : 0;
 
-                    wmem_map_insert(gtpv2_info->matched, gcrp, gcrp);
+                    gtpv2_matched_insert(gtpv2_info->matched, gcrp->req_frame, gcrp);
+                    gtpv2_matched_insert(gtpv2_info->matched, gcrp->rep_frame, gcrp);
                 }
             }
             break;
@@ -9520,7 +9518,7 @@ gtpv2_match_response(tvbuff_t * tvb, packet_info * pinfo, proto_tree * tree, uns
     if (gcrp) {
         proto_item *it;
 
-        if (gcrp->is_request) {
+        if (gcr.is_request) {
             it = proto_tree_add_uint(tree, hf_gtpv2_response_in, tvb, 0, 0, gcrp->rep_frame);
             proto_item_set_generated(it);
         } else {
@@ -9913,7 +9911,9 @@ dissect_gtpv2(tvbuff_t * tvb, packet_info * pinfo, proto_tree * tree, void* data
         */
         gtpv2_info = wmem_new(wmem_file_scope(), gtpv2_conv_info_t);
         /*Request/response matching tables*/
-        gtpv2_info->matched = wmem_map_new(wmem_file_scope(), gtpv2_sn_hash, gtpv2_sn_equal_matched);
+        /* Matched pairs are indexed by frame number and sequence number of
+         * both messages */
+        gtpv2_info->matched = wmem_map_new(wmem_file_scope(), g_int64_hash, g_int64_equal);
         gtpv2_info->unmatched = wmem_map_new(wmem_file_scope(), gtpv2_sn_hash, gtpv2_sn_equal_unmatched);
 
         conversation_add_proto_data(conversation, proto_gtpv2, gtpv2_info);
@@ -10014,7 +10014,7 @@ dissect_gtpv2(tvbuff_t * tvb, packet_info * pinfo, proto_tree * tree, void* data
         cause_aux = args->last_cause;
     }
     gcrp = gtpv2_match_response(tvb, pinfo, gtpv2_tree, seq_no, message_type, gtpv2_info, cause_aux);
-    if (gcrp) {
+    if (gcrp && gcrp->rep_frame == pinfo->num) {
         tap_queue_packet(gtpv2_tap, pinfo, gcrp);
     }
     if (args) {
@@ -10026,7 +10026,10 @@ dissect_gtpv2(tvbuff_t * tvb, packet_info * pinfo, proto_tree * tree, void* data
      * then another GTPv2-C message with its own header and body shall be present
      * at the end of the current message.
      */
-    if (p_flag) {
+    if (p_flag && p_get_proto_depth(pinfo, proto_gtpv2) > 0) {
+        /* Only one message is piggybacked, not a chain of them */
+        proto_tree_add_expert_remaining(tree, pinfo, &ei_gtpv2_piggyback_nested, tvb, msg_length + 4);
+    } else if (p_flag) {
         tvbuff_t   *new_p_tvb;
         /* Octets 3 to 4 represent the Length field. This field shall indicate the
          * length of the message in octets excluding the
@@ -10036,7 +10039,9 @@ dissect_gtpv2(tvbuff_t * tvb, packet_info * pinfo, proto_tree * tree, void* data
         col_append_str(pinfo->cinfo, COL_INFO, " / ");
         col_set_fence(pinfo->cinfo, COL_INFO);
         increment_dissection_depth(pinfo);
+        p_set_proto_depth(pinfo, proto_gtpv2, 1);
         dissect_gtpv2(new_p_tvb, pinfo, tree, NULL);
+        p_set_proto_depth(pinfo, proto_gtpv2, 0);
         decrement_dissection_depth(pinfo);
     }
 
@@ -13691,6 +13696,7 @@ void proto_register_gtpv2(void)
         { &ei_gtpv2_mbms_session_duration_secs, { "gtpv2.mbms_session_duration_secs.unknown", PI_PROTOCOL, PI_WARN, "Seconds out of allowed range", EXPFILL }},
         { &ei_gtpv2_ie, { "gtpv2.ie_type.reserved", PI_PROTOCOL, PI_WARN, "IE type Zero is Reserved and should not be used", EXPFILL }},
         { &ei_gtpv2_int_size_not_handled, { "gtpv2.ie_type.int_size_not_handled", PI_PROTOCOL, PI_WARN, "Integer size not handled yet", EXPFILL } },
+        { &ei_gtpv2_piggyback_nested, { "gtpv2.piggyback_nested", PI_MALFORMED, PI_ERROR, "A piggybacked message cannot have another piggybacked message", EXPFILL }},
         { &ei_gtpv2_ie_nesting_too_deep, { "gtpv2.ie_nesting_too_deep", PI_PROTOCOL, PI_ERROR, "Grouped IE nesting too deep", EXPFILL }},
         { &ei_gtpv2_apn_too_long, { "gtpv2.apn_too_long", PI_PROTOCOL, PI_WARN, "APN encoding has more than 100 octets", EXPFILL } },
     };

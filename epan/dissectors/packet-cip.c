@@ -4311,6 +4311,10 @@ static int dissect_id_supported_device_type_rev(packet_info *pinfo, proto_tree *
    for (uint32_t i = 0u ; i < num_revisions ; i++)
    {
       const int consumed = dissect_id_revision(pinfo, tree, item, tvb, offset, total_len - parsed_len);
+      if (consumed <= 0)
+      {
+         break;
+      }
       parsed_len += consumed;
       offset += consumed;
    }
@@ -4819,13 +4823,14 @@ int dissect_optional_attr_list(packet_info *pinfo, proto_tree *tree, proto_item 
 
    for (i = 0; i < num_attr; ++i)
    {
-      proto_item* attr_item = proto_tree_add_item(tree, hf_attr_class_attr_num, tvb, offset + 2 + 2 * i, 2, ENC_LITTLE_ENDIAN);
+      uint32_t attr_num;
+      proto_item* attr_item = proto_tree_add_item_ret_uint(tree, hf_attr_class_attr_num, tvb, offset + 2 + 2 * i, 2, ENC_LITTLE_ENDIAN, &attr_num);
 
       // Display attribute name.
       if (cip_req_info && cip_req_info->ciaData)
       {
           const attribute_info_t* attr;
-          attr = cip_get_attribute(cip_req_info->ciaData->iClass, 1, i);
+          attr = cip_get_attribute(cip_req_info->ciaData->iClass, 1, attr_num);
           if (attr)
           {
               proto_item_append_text(attr_item, " (%s)", attr->text);
@@ -5004,7 +5009,7 @@ static int dissect_file_directory(packet_info *pinfo, proto_tree *tree, proto_it
    while (tvb_reported_length_remaining(tvb, offset + parsed_len) > 0)
    {
       proto_item *instance_item;
-      proto_tree *instance_tree = proto_tree_add_subtree_format(tree, tvb, offset, 0, ett_cmd_data, &instance_item, "Instance entry: #%d", instance_num);
+      proto_tree *instance_tree = proto_tree_add_subtree_format(tree, tvb, offset + parsed_len, 0, ett_cmd_data, &instance_item, "Instance entry: #%d", instance_num);
 
       proto_tree_add_item(instance_tree, hf_cip_instance16, tvb, offset + parsed_len, 2, ENC_LITTLE_ENDIAN);
       parsed_len += 2;
@@ -5388,7 +5393,7 @@ static int dissect_pdd_get_attributes_all_instance(packet_info *pinfo _U_, proto
       proto_tree_add_item(tree, hf_pdd_status_signal, tvb, offset+parsed_len, 1, ENC_NA);
       parsed_len += 1;
       proto_tree_add_item(tree, hf_pdd_sequence_number, tvb, offset+parsed_len, 2, ENC_LITTLE_ENDIAN);
-      parsed_len += 4;
+      parsed_len += 2;
 
       // attributes after Sequence Number are optional and as per definition of Get_Attributes_All,
       // these may be omitted from the response
@@ -8020,7 +8025,7 @@ dissect_cip_generic_data( proto_tree *item_tree, tvbuff_t *tvb, int offset, int 
 {
    proto_tree *cmd_data_tree;
    int req_path_size;
-   unsigned char add_stat_size;
+   uint16_t add_stat_size;
    int cmd_data_len;
    int cmd_data_offset;
    uint8_t service = tvb_get_uint8( tvb, offset );
@@ -8252,7 +8257,7 @@ int dissect_cip_multiple_service_packet(tvbuff_t *tvb, packet_info *pinfo, proto
 
       serv_offset = tvb_get_letohs( tvb, offset+2+(i*2) );
 
-      if (tvb_reported_length_remaining(tvb, serv_offset) <= 0)
+      if (tvb_reported_length_remaining(tvb, offset+serv_offset) <= 0)
       {
          expert_add_info(pinfo, item, &ei_mal_msp_inv_offset);
          continue;
@@ -8273,9 +8278,9 @@ int dissect_cip_multiple_service_packet(tvbuff_t *tvb, packet_info *pinfo, proto
       proto_tree_add_item(mult_serv_tree, hf_cip_sc_mult_serv_pack_offset, tvb, offset+2+(i*2) , 2, ENC_LITTLE_ENDIAN);
 
       /* Make sure the offset is valid */
-      if ((tvb_reported_length_remaining(tvb, serv_offset) <= 0) ||
-          (tvb_reported_length_remaining(tvb, serv_offset+serv_length) <= 0) ||
+      if ((tvb_reported_length_remaining(tvb, offset+serv_offset) <= 0) ||
           (serv_length <= 0) ||
+          ((unsigned)serv_length > tvb_reported_length_remaining(tvb, offset+serv_offset)) ||
           (prev_offset >= serv_offset))
       {
          expert_add_info(pinfo, mult_serv_item, &ei_mal_msp_inv_offset);
@@ -8525,7 +8530,7 @@ dissect_cip_get_attribute_list_rsp(tvbuff_t *tvb, packet_info *pinfo, proto_tree
       att_tree = proto_item_add_subtree( att_item, ett_cip_get_attribute_list_item);
 
       att_status = tvb_get_letohs( tvb, offset+2);
-      proto_tree_add_item(att_tree, hf_cip_sc_get_attr_list_attr_status, tvb, offset+2, 1, ENC_LITTLE_ENDIAN);
+      proto_tree_add_item(att_tree, hf_cip_sc_get_attr_list_attr_status, tvb, offset+2, 2, ENC_LITTLE_ENDIAN);
 
       attr = cip_get_attribute(req_data->iClass, req_data->iInstance, att_value);
       if (attr != NULL)
@@ -8643,8 +8648,8 @@ dissect_cip_find_next_object_rsp(tvbuff_t *tvb, packet_info *pinfo, proto_tree *
 
    for (i = 0; i < num_instances; i++)
    {
-      proto_tree_add_item(tree, hf_cip_find_next_object_instance_item, tvb, offset, 1, ENC_LITTLE_ENDIAN);
-      offset += 1;
+      proto_tree_add_item(tree, hf_cip_find_next_object_instance_item, tvb, offset, 2, ENC_LITTLE_ENDIAN);
+      offset += 2;
 
       if ((tvb_reported_length_remaining(tvb, offset) < 2) && (i < num_instances-1))
       {
@@ -8965,6 +8970,26 @@ static void display_connection_information_fwd_open_req(packet_info* pinfo, tvbu
    fwd_open_analysis_listen_input_connection(pinfo, conn_info_item, conn_info->TransportClass_trigger, &conn_info->O2T);
 }
 
+/* Key for the connection information that a frame used on the first pass.
+   The request info is shared with all frames of the same sender context and
+   a later frame (an error response) may clear its connInfo. */
+#define CIP_FRAME_CONN_INFO_KEY 1
+
+static cip_conn_info_t* cip_get_frame_conn_info(packet_info* pinfo, const cip_req_info_t* preq_info)
+{
+   if (preq_info == NULL)
+      return NULL;
+
+   cip_conn_info_t* conn_info = (cip_conn_info_t*)p_get_proto_data(wmem_file_scope(), pinfo, proto_cip, CIP_FRAME_CONN_INFO_KEY);
+   if (conn_info != NULL || PINFO_FD_VISITED(pinfo))
+      return conn_info;
+
+   conn_info = preq_info->connInfo;
+   if (conn_info != NULL)
+      p_add_proto_data(wmem_file_scope(), pinfo, proto_cip, CIP_FRAME_CONN_INFO_KEY, conn_info);
+   return conn_info;
+}
+
 static void display_connection_information_fwd_open_rsp(packet_info* pinfo, tvbuff_t* tvb, proto_tree* tree, cip_req_info_t* preq_info)
 {
    proto_item* conn_info_item = NULL;
@@ -8975,9 +9000,10 @@ static void display_connection_information_fwd_open_rsp(packet_info* pinfo, tvbu
 
    display_previous_route_connection_path(preq_info, conn_info_tree, tvb, pinfo, hf_cip_cm_conn_path_size, DISPLAY_CONNECTION_PATH);
 
-   if (preq_info && preq_info->connInfo && preq_info->connInfo->safety.safety_seg)
+   const cip_conn_info_t* conn_info = cip_get_frame_conn_info(pinfo, preq_info);
+   if (conn_info && conn_info->safety.safety_seg)
    {
-      add_safety_data_type_to_info_column(pinfo, ECIDT_T2O, &preq_info->connInfo->safety);
+      add_safety_data_type_to_info_column(pinfo, ECIDT_T2O, &conn_info->safety);
    }
 }
 
@@ -9477,7 +9503,8 @@ static void display_previous_route_connection_path(cip_req_info_t *preq_info, pr
       cip_simple_request_info_t route_conn_path;
       dissect_epath(tvbIOI, pinfo, epath_tree, pi, 0, preq_info->RouteConnectionPathLen * 2, true, false, &route_conn_path, NULL, display_type, NULL, false);
 
-      if (preq_info->connInfo && preq_info->connInfo->IsNullFwdOpen)
+      const cip_conn_info_t* conn_info = cip_get_frame_conn_info(pinfo, preq_info);
+      if (conn_info && conn_info->IsNullFwdOpen)
       {
          col_append_str(pinfo->cinfo, COL_INFO, " [Null]");
          expert_add_info(pinfo, item_tree, &ei_cip_null_fwd_open);
@@ -9491,7 +9518,7 @@ typedef struct safety_application_reply_data {
    uint16_t init_timestamp_value;
 } safety_application_reply_data_t;
 
-static int dissect_fwd_open_rsp_safety_application_reply_data(cip_req_info_t* preq_info, proto_tree* tree, tvbuff_t* tvb, int offset, safety_application_reply_data_t* safety_reply_data)
+static int dissect_fwd_open_rsp_safety_application_reply_data(const cip_conn_info_t* conn_info, proto_tree* tree, tvbuff_t* tvb, int offset, safety_application_reply_data_t* safety_reply_data)
 {
    int reply_parsed_len = 10;
 
@@ -9503,7 +9530,7 @@ static int dissect_fwd_open_rsp_safety_application_reply_data(cip_req_info_t* pr
 
    proto_item* pid_item;
    proto_tree* pid_tree = proto_tree_add_subtree(safety_tree, tvb, offset + 2, 8, ett_cip_cm_pid, &pid_item, "");
-   bool server_dir = (preq_info->connInfo->TransportClass_trigger & CI_PRODUCTION_DIR_MASK) ? true : false;
+   bool server_dir = (conn_info->TransportClass_trigger & CI_PRODUCTION_DIR_MASK) ? true : false;
    if (server_dir)
    {
       proto_item_set_text(pid_item, "Consumer ID (CID)");
@@ -9521,7 +9548,7 @@ static int dissect_fwd_open_rsp_safety_application_reply_data(cip_req_info_t* pr
    proto_tree_add_item(pid_tree, hf_cip_cm_targ_conn_serial_num, tvb, offset + 8, 2, ENC_LITTLE_ENDIAN);
    safety_reply_data->target_triad.ConnSerialNumber = tvb_get_letohs(tvb, offset + 8);
 
-   if (preq_info->connInfo->safety.format == CIP_SAFETY_EXTENDED_FORMAT)
+   if (conn_info->safety.format == CIP_SAFETY_EXTENDED_FORMAT)
    {
       proto_tree_add_item(safety_tree, hf_cip_cm_initial_timestamp, tvb, offset + 10, 2, ENC_LITTLE_ENDIAN);
       safety_reply_data->init_timestamp_value = tvb_get_letohs(tvb, offset + 10);
@@ -9592,9 +9619,10 @@ dissect_cip_cm_fwd_open_rsp_success(cip_req_info_t *preq_info, proto_tree *tree,
    // Handle the Application Reply Data.
    int reply_parsed_len = 0;
    safety_application_reply_data_t safety_reply_data = {0};
-   if (preq_info && preq_info->connInfo && preq_info->connInfo->safety.safety_seg == true)
+   const cip_conn_info_t* frame_conn_info = cip_get_frame_conn_info(pinfo, preq_info);
+   if (frame_conn_info && frame_conn_info->safety.safety_seg == true)
    {
-      reply_parsed_len = dissect_fwd_open_rsp_safety_application_reply_data(preq_info, tree, tvb, offset + 26, &safety_reply_data);
+      reply_parsed_len = dissect_fwd_open_rsp_safety_application_reply_data(frame_conn_info, tree, tvb, offset + 26, &safety_reply_data);
    }
 
    int remaining_reply_len = app_rep_size - reply_parsed_len;
@@ -9787,7 +9815,8 @@ dissect_cip_cm_data( proto_tree *item_tree, tvbuff_t *tvb, int offset, int item_
    proto_item *rrsc_item, *status_item;
    proto_tree *rrsc_tree, *cmd_data_tree;
    int req_path_size;
-   unsigned char service, gen_status, add_stat_size;
+   unsigned char service, gen_status;
+   uint16_t add_stat_size;
    unsigned short add_status;
    int i;
    cip_req_info_t *preq_info;
@@ -9920,7 +9949,7 @@ dissect_cip_cm_data( proto_tree *item_tree, tvbuff_t *tvb, int offset, int item_
             switch(add_status)
             {
             case CM_ES_RPI_NOT_ACCEPTABLE:
-               if (add_stat_size < 3)
+               if (add_stat_size < 12)
                {
                   expert_add_info(pinfo, status_item, &ei_mal_rpi_no_data);
                }
@@ -10027,9 +10056,10 @@ dissect_cip_cm_data( proto_tree *item_tree, tvbuff_t *tvb, int offset, int item_
                /* With an error reply the connection will either never be established or it has since already closed
                   That means the conversation should end too */
                enip_close_cip_connection(pinfo, &conn_triad);
-               if (preq_info != NULL)
+               if (preq_info != NULL && !PINFO_FD_VISITED(pinfo))
                {
-                  /* Remove any connection information */
+                  /* Remove any connection information. Frames that used it
+                     before keep it, see cip_get_frame_conn_info(). */
                   preq_info->connInfo = NULL;
                }
 
@@ -10365,7 +10395,8 @@ dissect_cip_mb_data( proto_tree *item_tree, tvbuff_t *tvb, int offset, int item_
    proto_tree *rrsc_tree, *cmd_data_tree;
    tvbuff_t *next_tvb;
    int req_path_size;
-   uint8_t gen_status, add_stat_size, service;
+   uint8_t gen_status, service;
+   uint16_t add_stat_size;
 
    col_set_str(pinfo->cinfo, COL_PROTOCOL, "CIP MB");
 
@@ -10731,7 +10762,8 @@ dissect_cip_cco_data( proto_tree *item_tree, proto_item *ti, tvbuff_t *tvb, int 
    proto_item *rrsc_item;
    proto_tree *rrsc_tree, *cmd_data_tree, *con_st_tree;
    int req_path_size;
-   uint8_t service, gen_status, add_stat_size;
+   uint8_t service, gen_status;
+   uint16_t add_stat_size;
    cip_simple_request_info_t req_data;
 
    col_set_str(pinfo->cinfo, COL_PROTOCOL, "CIP CCO");
@@ -11078,7 +11110,9 @@ void dissect_cip_data( proto_tree *item_tree, tvbuff_t *tvb, int offset, packet_
       epath_tree = proto_tree_add_subtree(cip_tree, tvb, offset+2, req_path_size*2, ett_path, &pi, "Request Path: ");
       if (preq_info)
       {
-         preq_info->ciaData = wmem_new(wmem_file_scope(), cip_simple_request_info_t);
+         /* Allocate once, later passes reuse the structure */
+         if (preq_info->ciaData == NULL)
+            preq_info->ciaData = wmem_new(wmem_file_scope(), cip_simple_request_info_t);
          dissect_epath(tvb, pinfo, epath_tree, pi, offset+2, req_path_size*2, false, false, preq_info->ciaData, NULL, DISPLAY_REQUEST_PATH, msp_item, is_msp_item);
          memcpy(&path_info, preq_info->ciaData, sizeof(cip_simple_request_info_t));
       }
@@ -11115,7 +11149,8 @@ void dissect_cip_data( proto_tree *item_tree, tvbuff_t *tvb, int offset, packet_
          preq_info->dissector = dissector;
 
          /* copy IOI for access by response packet */
-         preq_info->pIOI = wmem_alloc(wmem_file_scope(), ioilen*2);
+         if (preq_info->pIOI == NULL || preq_info->IOILen != ioilen)
+            preq_info->pIOI = wmem_alloc(wmem_file_scope(), ioilen*2);
          preq_info->IOILen = ioilen;
          tvb_memcpy(tvb, preq_info->pIOI, offset+2, ioilen*2);
 
@@ -11363,7 +11398,7 @@ proto_register_cip(void)
       { &hf_cip_pad8, { "Pad Byte", "cip.pad", FT_UINT8, BASE_HEX, NULL, 0, NULL, HFILL }},
 
       { &hf_cip_sc_get_attr_list_attr_count, { "Attribute Count", "cip.getlist.attr_count", FT_UINT16, BASE_DEC, NULL, 0, NULL, HFILL }},
-      { &hf_cip_sc_get_attr_list_attr_status, { "Attribute Status", "cip.getlist.attr_status", FT_UINT8, BASE_HEX|BASE_EXT_STRING, &cip_gs_vals_ext, 0, NULL, HFILL }},
+      { &hf_cip_sc_get_attr_list_attr_status, { "Attribute Status", "cip.getlist.attr_status", FT_UINT16, BASE_HEX|BASE_EXT_STRING, &cip_gs_vals_ext, 0, NULL, HFILL }},
       { &hf_cip_sc_set_attr_list_attr_count, { "Attribute Count", "cip.setlist.attr_count", FT_UINT16, BASE_DEC, NULL, 0, NULL, HFILL }},
       { &hf_cip_sc_set_attr_list_attr_status, { "Attribute Status", "cip.setlist.attr_status", FT_UINT8, BASE_HEX|BASE_EXT_STRING, &cip_gs_vals_ext, 0, NULL, HFILL }},
       { &hf_cip_sc_reset_param, { "Reset type", "cip.reset.type", FT_UINT8, BASE_DEC, VALS(cip_reset_type_vals), 0, NULL, HFILL }},
@@ -11372,7 +11407,7 @@ proto_register_cip(void)
       { &hf_cip_sc_mult_serv_pack_offset, { "Offset", "cip.msp.offset", FT_UINT16, BASE_DEC, NULL, 0, NULL, HFILL }},
       { &hf_cip_find_next_object_max_instance, { "Maximum ID", "cip.find_next_object.max_instance", FT_UINT8, BASE_DEC, NULL, 0, NULL, HFILL }},
       { &hf_cip_find_next_object_num_instances, { "Number of Instances", "cip.find_next_object.num_instances", FT_UINT8, BASE_DEC, NULL, 0, NULL, HFILL }},
-      { &hf_cip_find_next_object_instance_item, { "Instance", "cip.find_next_object.instance", FT_UINT8, BASE_DEC, NULL, 0, NULL, HFILL }},
+      { &hf_cip_find_next_object_instance_item, { "Instance", "cip.find_next_object.instance", FT_UINT16, BASE_DEC, NULL, 0, NULL, HFILL }},
       { &hf_cip_sc_group_sync_is_sync, { "IsSynchronized", "cip.group_sync.is_sync", FT_UINT8, BASE_DEC, NULL, 0, NULL, HFILL }},
       { &hf_cip_data, { "Data", "cip.data", FT_BYTES, BASE_NONE, NULL, 0, NULL, HFILL }},
 

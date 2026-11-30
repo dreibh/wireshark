@@ -15,14 +15,20 @@
 #include <glib.h>
 
 #include <windows.h>
-#include <SDKDDKVer.h>
+#include <sdkddkver.h>
 #include <strsafe.h>
 #include <evntcons.h>
 #include <tdh.h>
 #include <stdlib.h>
+#include <winsock2.h>
 #include <ws2def.h>
 #include <ws2ipdef.h>
 
+#include "etw_compat.h"
+
+
+/* Number of events processed so far. Defined in etw_message.c. */
+extern ULONGLONG g_num_events;
 
 #define MAX_LOG_LINE_LENGTH 1024
 #define MAX_KEY_LENGTH 64
@@ -70,7 +76,7 @@ BOOL get_event_information(PEVENT_RECORD pEvent, PTRACE_EVENT_INFO* pInfo);
  * @param pExtract Pointer to the PROPERTY_KEY_VALUE structure where the extracted property will be stored.
  * @return PBYTE Pointer to the next byte in the user data buffer, or NULL if an error occurred.
  */
-PBYTE extract_property(PEVENT_RECORD pEvent, PTRACE_EVENT_INFO pInfo, DWORD PointerSize, USHORT i, PBYTE pUserData, PBYTE pEndOfUserData, PROPERTY_KEY_VALUE* pExtract);
+PBYTE extract_property(PEVENT_RECORD pEvent, PTRACE_EVENT_INFO pInfo, DWORD PointerSize, ULONG i, PBYTE pUserData, PBYTE pEndOfUserData, PROPERTY_KEY_VALUE* pExtract);
 
 #endif
 

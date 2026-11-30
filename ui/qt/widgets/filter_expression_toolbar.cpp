@@ -13,7 +13,7 @@
 #include <ui/qt/utils/theme_manager.h>
 #include <ui/qt/utils/wireshark_mime_data.h>
 #include <ui/qt/models/uat_model.h>
-#include <ui/qt/widgets/profile_inherit_combo_box.h>
+#include <ui/qt/widgets/include_parent_check_box.h>
 #include <ui/qt/filter_action.h>
 #include <ui/qt/main_application.h>
 
@@ -26,6 +26,7 @@
 #include <QFrame>
 #include <QMenu>
 #include <QEvent>
+#include <QSet>
 #include <QContextMenuEvent>
 #include <QToolButton>
 #include <QToolTip>
@@ -42,7 +43,39 @@ struct filter_expression_data
 {
     FilterExpressionToolBar* toolbar;
     bool needs_separator;
+    QSet<QString> menus;
 };
+
+// The menu path of a label, limited to the max menu depth
+static QStringList menuPath(const QString &label)
+{
+    QStringList full_tree = label.split(PARENT_SEPARATOR);
+    QStringList path;
+    for (const QString &part : full_tree.mid(0, mainApp->maxMenuDepth())) {
+        path << part.trimmed();
+    }
+    QString remaining_label = full_tree.mid(mainApp->maxMenuDepth()).join(" / ");
+    if (!remaining_label.isEmpty()) {
+        path << remaining_label;
+    }
+    return path;
+}
+
+// Collect the paths with sub entries, which are always shown as menus
+static bool filter_expression_add_menus(const void *key _U_, void *value, void *user_data)
+{
+    filter_expression_t* fe = (filter_expression_t*)value;
+    struct filter_expression_data* data = (filter_expression_data*)user_data;
+
+    if (!fe->enabled)
+        return false;
+
+    QStringList path = menuPath(QString(fe->label));
+    for (int i = 1; i < path.size(); i++) {
+        data->menus.insert(path.mid(0, i).join(PARENT_SEPARATOR));
+    }
+    return false;
+}
 
 // Space toolbar buttons, including dropdowns, but never their menu entries.
 static void addToolbarAction(filter_expression_data *data, QAction *action)
@@ -121,8 +154,8 @@ void FilterExpressionToolBar::customMenu(QWidget* target, QAction * filterAction
                                        filterAction->property(dfe_property_expression_).toString());
         bool inherited = table && idx >= 0 && uat_record_is_inherited(table, static_cast<unsigned>(idx));
         if (inherited) {
-            QAction *actInherited = filterMenu->addAction(ProfileInheritComboBox::inheritedIcon(),
-                    tr("Inherited from profile '%1'").arg(QString::fromUtf8(uat_record_source(table, static_cast<unsigned>(idx)))));
+            QAction *actInherited = filterMenu->addAction(IncludeParentCheckBox::inheritedIcon(),
+                    IncludeParentCheckBox::inheritedText(QString::fromUtf8(uat_record_source(table, static_cast<unsigned>(idx)))));
             actInherited->setEnabled(false);
         }
         QAction * actEdit = filterMenu->addAction(tr("Edit"));
@@ -168,6 +201,7 @@ void FilterExpressionToolBar::filterExpressionsChanged()
     hide();
 
     // XXX Add a context menu for removing and changing buttons.
+    filter_expression_iterate_expressions(filter_expression_add_menus, &data);
     filter_expression_iterate_expressions(filter_expression_add_action, &data);
 
     show();
@@ -277,7 +311,6 @@ void FilterExpressionToolBar::onFilterDropped(QString description, QString filte
     if (filter.length() == 0)
         return;
 
-    filter_expressions_use_own(application_configuration_environment_prefix());
     filter_expression_new(qUtf8Printable(description),
             qUtf8Printable(filter), qUtf8Printable(description), true);
 
@@ -399,7 +432,7 @@ QMenu * FilterExpressionToolBar::findParentMenu(const QStringList tree, void *fe
             /* Searching existing main menus */
             foreach(QAction * entry, data->toolbar->actions())
             {
-                if (entry->text().compare(tree.at(0).trimmed()) == 0)
+                if (entry->menu() && entry->text().compare(tree.at(0).trimmed()) == 0)
                     // We recurse here, but we're limited to mainApp->maxMenuDepth
                     return findParentMenu(tree.mid(1), fed_data, entry->menu());
             }
@@ -461,24 +494,13 @@ bool FilterExpressionToolBar::filter_expression_add_action(const void *key _U_, 
 
     QString label = QString(fe->label);
 
-    /* Search for parent menu and create if not found */
-    QStringList full_tree = label.split(PARENT_SEPARATOR);
-    QStringList tree = full_tree.mid(0, mainApp->maxMenuDepth());
-    QString remaining_label = full_tree.mid(mainApp->maxMenuDepth()).join(" / ");
-
-    if (!remaining_label.isEmpty()) {
-        tree << remaining_label;
-    }
-    if (!tree.isEmpty()) {
-        tree.removeLast();
-    }
-    QMenu * parentMenu = findParentMenu(tree, data);
+    /* Search for parent menu and create if not found.
+     * A label with sub entries goes in its own menu. */
+    QStringList path = menuPath(label);
+    bool is_menu = data->menus.contains(path.join(PARENT_SEPARATOR));
+    QMenu * parentMenu = findParentMenu(is_menu ? path : path.mid(0, path.size() - 1), data);
     if (parentMenu) {
-        if (!remaining_label.isEmpty()) {
-            label = remaining_label;
-        } else {
-            label = label.mid(label.lastIndexOf(PARENT_SEPARATOR) + QString(PARENT_SEPARATOR).length()).trimmed();
-        }
+        label = path.last();
     }
 
     // A "---" label with no expression represents a separator, not a filter.
@@ -509,7 +531,20 @@ bool FilterExpressionToolBar::filter_expression_add_action(const void *key _U_, 
     dfb_action->setProperty(dfe_property_label_, QString(fe->label));
     dfb_action->setProperty(dfe_property_expression_, QString(fe->expression));
 
-    if (parentMenu) {
+    if (is_menu) {
+        // Place it first in its menu, after any with the same label, above a separator
+        QList<QAction *> actions = parentMenu->actions();
+        int own = 0;
+        while (own < actions.size() &&
+               menuPath(actions.at(own)->property(dfe_property_label_).toString()) == path) {
+            own++;
+        }
+        QAction *before = actions.value(own);
+        if (own == 0) {
+            before = parentMenu->insertSeparator(before);
+        }
+        parentMenu->insertAction(before, dfb_action);
+    } else if (parentMenu) {
         parentMenu->addAction(dfb_action);
     } else {
         addToolbarAction(data, dfb_action);

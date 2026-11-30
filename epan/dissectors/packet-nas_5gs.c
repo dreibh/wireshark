@@ -2613,7 +2613,7 @@ de_nas_5gs_mm_ciot_small_data_cont(tvbuff_t* tvb, proto_tree* tree, packet_info*
         proto_tree_add_item(tree, hf_nas_5gs_mm_ciot_small_data_cont_pdu_session_id,
                             tvb, curr_offset, 1, ENC_BIG_ENDIAN);
         curr_offset++;
-        nas_5gs_decode_user_data_cont(tvb, tree, pinfo, curr_offset, len - curr_offset,
+        nas_5gs_decode_user_data_cont(tvb, tree, pinfo, curr_offset, len - (curr_offset - offset),
                                       hf_nas_5gs_mm_ciot_small_data_cont_data_contents);
         break;
     case 1:
@@ -2621,10 +2621,10 @@ de_nas_5gs_mm_ciot_small_data_cont(tvbuff_t* tvb, proto_tree* tree, packet_info*
                                  (curr_offset << 3) + 3, 5, ENC_BIG_ENDIAN);
         curr_offset++;
         item = proto_tree_add_item(tree, hf_nas_5gs_mm_ciot_small_data_cont_data_contents,
-                                   tvb, curr_offset, len - curr_offset, ENC_NA);
+                                   tvb, curr_offset, len - (curr_offset - offset), ENC_NA);
         if (gsm_a_dtap_handle) {
             sub_tree = proto_item_add_subtree(item, ett_nas_5gs_ciot_small_data_cont_data_contents);
-            call_dissector(gsm_a_dtap_handle, tvb_new_subset_length(tvb, curr_offset, curr_offset - len), pinfo, sub_tree);
+            call_dissector(gsm_a_dtap_handle, tvb_new_subset_length(tvb, curr_offset, len - (curr_offset - offset)), pinfo, sub_tree);
         }
         break;
     case 2:
@@ -2642,7 +2642,7 @@ de_nas_5gs_mm_ciot_small_data_cont(tvbuff_t* tvb, proto_tree* tree, packet_info*
             curr_offset += add_info_len;
         }
         proto_tree_add_item(tree, hf_nas_5gs_mm_ciot_small_data_cont_data_contents,
-                            tvb, curr_offset, len - curr_offset, ENC_NA);
+                            tvb, curr_offset, len - (curr_offset - offset), ENC_NA);
         break;
     default:
         proto_tree_add_expert(tree, pinfo, &ei_nas_5gs_unknown_value, tvb, curr_offset, len);
@@ -13096,7 +13096,7 @@ const value_string nas_5gs_pdu_session_id_vals[] = {
 };
 
 static int
-dissect_nas_5gs_common(tvbuff_t *tvb, packet_info *pinfo, proto_tree *tree, int offset, void* data)
+dissect_nas_5gs_common(tvbuff_t *tvb, packet_info *pinfo, proto_tree *tree, int offset, void* data _U_)
 {
     proto_tree *sub_tree;
     uint32_t epd;
@@ -13135,7 +13135,7 @@ dissect_nas_5gs_common(tvbuff_t *tvb, packet_info *pinfo, proto_tree *tree, int 
     default:
         if ((epd & 0xf) == 15 && gsm_a_dtap_handle) {
             /* dissect Test Procedure messages */
-            return call_dissector_with_data(gsm_a_dtap_handle, tvb_new_subset_remaining(tvb, offset - 1), pinfo, sub_tree, data);
+            return call_dissector(gsm_a_dtap_handle, tvb_new_subset_remaining(tvb, offset - 1), pinfo, sub_tree);
         }
         proto_tree_add_expert_format_remaining(sub_tree, pinfo, &ei_nas_5gs_unknown_pd, tvb, offset, "Not a NAS 5GS PD %u (%s)",
             epd, val_to_str_const(epd, nas_5gs_epd_vals, "Unknown"));
@@ -13281,10 +13281,40 @@ de_nas_5gs_s1_mode_to_n1_mode_nas_transparent_cont(tvbuff_t *tvb, proto_tree *tr
 }
 
 /* 3GPP TS 29.502 chapter 6.1.6.4.2 and 29.518 chapter 6.1.6.4.2 */
+/* Cache of the parsed JSON part, so that it is parsed once per frame
+ * and not once per part that refers to it. */
+typedef struct {
+    tvbuff_t *json_tvb;
+    char *json_data;
+    jsmntok_t *tokens;
+} nas_5gs_json_cache_t;
+
+static nas_5gs_json_cache_t *
+nas_5gs_get_json(packet_info *pinfo, tvbuff_t *json_tvb)
+{
+    nas_5gs_json_cache_t *jc = (nas_5gs_json_cache_t *)p_get_proto_data(pinfo->pool, pinfo, proto_nas_5gs, 1);
+    int ret;
+
+    if (jc && jc->json_tvb == json_tvb)
+        return jc;
+    jc = wmem_new0(pinfo->pool, nas_5gs_json_cache_t);
+    jc->json_tvb = json_tvb;
+    jc->json_data = (char*)tvb_get_string_enc(pinfo->pool, json_tvb, 0, tvb_reported_length(json_tvb), ENC_UTF_8|ENC_NA);
+    ret = json_parse(jc->json_data, NULL, 0);
+    if (ret > 0) {
+        jc->tokens = wmem_alloc_array(pinfo->pool, jsmntok_t, ret);
+        if (json_parse(jc->json_data, jc->tokens, ret) <= 0)
+            jc->tokens = NULL;
+    }
+    p_remove_proto_data(pinfo->pool, pinfo, proto_nas_5gs, 1);
+    p_add_proto_data(pinfo->pool, pinfo, proto_nas_5gs, 1, jc);
+    return jc;
+}
+
 static int
 dissect_nas_5gs_media_type(tvbuff_t *tvb, packet_info *pinfo, proto_tree *tree, void* data)
 {
-    int ret;
+    nas_5gs_json_cache_t *jc;
     char *json_data;
     const char *n1_msg_class, *str;
     jsmntok_t *tokens, *cur_tok;
@@ -13295,13 +13325,11 @@ dissect_nas_5gs_media_type(tvbuff_t *tvb, packet_info *pinfo, proto_tree *tree, 
     if (!json_tvb || !content_info || !content_info->content_id)
         return 0;
 
-    json_data = (char*)tvb_get_string_enc(pinfo->pool, json_tvb, 0, tvb_reported_length(json_tvb), ENC_UTF_8|ENC_NA);
-    ret = json_parse(json_data, NULL, 0);
-    if (ret <= 0)
+    jc = nas_5gs_get_json(pinfo, json_tvb);
+    if (!jc->tokens)
         return 0;
-    tokens = wmem_alloc_array(pinfo->pool, jsmntok_t, ret);
-    if (json_parse(json_data, tokens, ret) <= 0)
-        return 0;
+    json_data = jc->json_data;
+    tokens = jc->tokens;
     cur_tok = json_get_object(json_data, tokens, "n1MessageContainer");
     if (cur_tok) {
         n1_msg_class = json_get_string(json_data, cur_tok, "n1MessageClass");

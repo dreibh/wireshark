@@ -18,6 +18,8 @@
 #include <epan/expert.h>
 #include <epan/tfs.h>
 #include <epan/reassemble.h>
+#include <epan/proto_data.h>
+#include <epan/exceptions.h>
 #include "packet-tcp.h"
 #include "packet-epmd.h"
 
@@ -309,6 +311,7 @@ static int ett_etf_fragment;
 static int ett_etf_fragments;
 
 static expert_field ei_erldp_unknown_tag;
+static expert_field ei_erldp_too_deep;
 
 /* Preferences */
 static bool erldp_desegment = true;
@@ -371,8 +374,8 @@ static int dissect_etf_dist_header(packet_info *pinfo, tvbuff_t *tvb, int offset
                             (flg & (0x08 << 4*(i%2))), "NewCacheEntryFlag[%2d]: %s",
                             i, (flg & (0x08 << 4*(i%2))) ? "SET" : "---");
     proto_tree_add_uint_format(flags_tree, hf_etf_dist_header_segment_index, tvb, offset + i / 2, 1,
-                            (flg & (0x07 << 4*(i%2))), "SegmentIndex     [%2d]: %u",
-                            i, (flg & (0x07 << 4*(i%2))));
+                            (flg >> 4*(i%2)) & 0x07, "SegmentIndex     [%2d]: %u",
+                            i, (flg >> 4*(i%2)) & 0x07);
   }
   flg = tvb_get_uint8(tvb, offset + num / 2);
   proto_tree_add_boolean(flags_tree, hf_etf_dist_header_long_atoms, tvb, offset + num / 2, 1, (flg & (0x01 << 4*(num%2))));
@@ -474,6 +477,10 @@ static int dissect_etf_big_ext(tvbuff_t *tvb, packet_info *pinfo, int offset, ui
       return offset + len;
 }
 
+/* Limit for nested terms (tuples, lists, maps) in one PDU, so that the
+ * recursion ends before the tree depth limit. */
+#define ERLDP_MAX_NESTING 100
+
 // NOLINTNEXTLINE(misc-no-recursion)
 static int dissect_etf_type_content(uint8_t tag, packet_info *pinfo, tvbuff_t *tvb, int offset, proto_tree *tree, const char **value_str) {
   int32_t int_val;
@@ -487,6 +494,12 @@ static int dissect_etf_type_content(uint8_t tag, packet_info *pinfo, tvbuff_t *t
     NULL
   };
 
+  unsigned nesting = p_get_proto_depth(pinfo, proto_erldp);
+  if (nesting >= ERLDP_MAX_NESTING) {
+    proto_tree_add_expert_remaining(tree, pinfo, &ei_erldp_too_deep, tvb, offset);
+    return tvb_reported_length(tvb);
+  }
+  p_set_proto_depth(pinfo, proto_erldp, nesting + 1);
   increment_dissection_depth(pinfo);
 
   switch (tag) {
@@ -803,6 +816,7 @@ static int dissect_etf_type_content(uint8_t tag, packet_info *pinfo, tvbuff_t *t
   }
 
   decrement_dissection_depth(pinfo);
+  p_set_proto_depth(pinfo, proto_erldp, nesting);
 
   return offset;
 }
@@ -917,7 +931,7 @@ static int dissect_etf_pdu(tvbuff_t *tvb, packet_info *pinfo, proto_tree *tree, 
       }
 
       pinfo->fragmented = save_fragmented;
-      offset = tvb_reported_length_remaining(tvb, offset);
+      offset = tvb_reported_length(tvb);
       break;
     }
   }
@@ -1116,7 +1130,7 @@ static void dissect_erldp_handshake(tvbuff_t *tvb, packet_info *pinfo, proto_tre
 }
 
 /*--- dissect_erldp_pdu -------------------------------------------------*/
-static int dissect_erldp_pdu(tvbuff_t *tvb, packet_info *pinfo, proto_tree *tree, void* data _U_) {
+static int dissect_erldp_pdu_int(tvbuff_t *tvb, packet_info *pinfo, proto_tree *tree) {
   int offset;
   uint32_t msg_len;
   uint8_t type;
@@ -1157,7 +1171,7 @@ static int dissect_erldp_pdu(tvbuff_t *tvb, packet_info *pinfo, proto_tree *tree
       break;
 
     case VERSION_MAGIC:
-      next_tvb = tvb_new_subset_length(tvb, offset, 4 + msg_len - offset);
+      next_tvb = tvb_new_subset_remaining(tvb, offset);
       dissect_etf_pdu(next_tvb, pinfo, erldp_tree, "DistributionHeader");
      break;
 
@@ -1170,6 +1184,23 @@ static int dissect_erldp_pdu(tvbuff_t *tvb, packet_info *pinfo, proto_tree *tree
   return tvb_captured_length(tvb);
 }
 
+/* An exception in one PDU must not leave the dissection depth or the term
+ * nesting raised for the next PDU of the same frame. */
+static int dissect_erldp_pdu(tvbuff_t *tvb, packet_info *pinfo, proto_tree *tree, void* data _U_) {
+  unsigned saved_depth = pinfo->dissection_depth;
+  volatile int ret = 0;
+
+  p_set_proto_depth(pinfo, proto_erldp, 0);
+  TRY {
+    ret = dissect_erldp_pdu_int(tvb, pinfo, tree);
+  } FINALLY {
+    pinfo->dissection_depth = saved_depth;
+    p_set_proto_depth(pinfo, proto_erldp, 0);
+  } ENDTRY;
+
+  return ret;
+}
+
 /*--- get_erldp_pdu_len -------------------------------------------------*/
 static unsigned get_erldp_pdu_len(packet_info *pinfo _U_, tvbuff_t *tvb,
                                int offset, void *data _U_)
@@ -1177,7 +1208,10 @@ static unsigned get_erldp_pdu_len(packet_info *pinfo _U_, tvbuff_t *tvb,
   if (is_handshake(tvb, offset))
     return 2 + tvb_get_ntohs(tvb, offset);
 
-  return 4 + tvb_get_ntohl(tvb, offset);
+  uint32_t len = tvb_get_ntohl(tvb, offset);
+  if (len > UINT32_MAX - 4)
+    len = UINT32_MAX - 4;
+  return len + 4;
 }
 
 /*--- dissect_erldp -------------------------------------------------*/
@@ -1400,7 +1434,7 @@ void proto_register_erldp(void) {
                         FT_UINT16, BASE_DEC, NULL, 0x0,
                         NULL, HFILL}},
     { &hf_erldp_string_ext, { "String", "erldp.string_ext",
-                        FT_STRING, BASE_SHOW_ASCII_PRINTABLE, NULL, 0x0,
+                        FT_STRING, BASE_NONE, NULL, 0x0,
                         NULL, HFILL}},
     { &hf_erldp_atom_cache_ref, { "AtomCacheReferenceIndex", "erldp.atom_cache_ref",
                         FT_UINT8, BASE_DEC, NULL, 0x0,
@@ -1557,7 +1591,7 @@ void proto_register_erldp(void) {
                         NULL, HFILL}},
 
     { &hf_etf_dist_header_long_atoms,    { "LongAtoms", "erldp.dist_header.long_atoms",
-                        FT_BOOLEAN, 8, TFS(&tfs_yes_no), 0x12,
+                        FT_BOOLEAN, BASE_NONE, TFS(&tfs_yes_no), 0x0,
                         NULL, HFILL}},
 
     { &hf_etf_arity4, { "Arity", "erldp.arity",
@@ -1633,6 +1667,8 @@ void proto_register_erldp(void) {
   static ei_register_info ei[] = {
     { &ei_erldp_unknown_tag, { "erldp.unknown_tag", PI_UNDECODED, PI_WARN,
                         "Unknown term tag; the rest of the message is not decoded", EXPFILL }},
+    { &ei_erldp_too_deep, { "erldp.too_deep", PI_PROTOCOL, PI_WARN,
+                        "Terms nested too deeply; the rest of the message is not decoded", EXPFILL }},
   };
 
   expert_module_t *expert_erldp;

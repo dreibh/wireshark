@@ -8,7 +8,6 @@
  */
 
 #include <ui/qt/widgets/copy_from_profile_button.h>
-#include <ui/qt/widgets/profile_inherit_combo_box.h>
 #include <ui/qt/models/profile_model.h>
 #include <wsutil/filesystem.h>
 #include <app/application_flavor.h>
@@ -149,7 +148,7 @@ void CopyFromProfileButton::setFilename(QString filename)
     if (buttonMenu_->actions().count() <= 0)
         return;
 
-    connect(buttonMenu_, &QMenu::triggered, this, &CopyFromProfileButton::menuActionTriggered);
+    connect(buttonMenu_, &QMenu::triggered, this, &CopyFromProfileButton::menuActionTriggered, Qt::UniqueConnection);
     setMenu(buttonMenu_);
     setEnabled(true);
 }
@@ -183,10 +182,4 @@ void CopyFromProfileButton::menuActionTriggered(QAction * action)
         if (QFileInfo::exists(filename))
             emit copyProfile(filename);
     }
-}
-
-void CopyFromProfileButton::setOwnEntriesUsed(bool own_used)
-{
-    setEnabled(own_used && menu() != nullptr);
-    ProfileInheritComboBox::setOwnEntriesUsed(this, own_used);
 }

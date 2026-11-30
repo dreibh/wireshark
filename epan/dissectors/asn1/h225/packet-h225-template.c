@@ -63,7 +63,11 @@ typedef struct _h225ras_call_t {
   nstime_t req_time;  /* arrival time of request */
   bool responded; /* true, if request has been responded */
   struct _h225ras_call_t *next_call; /* pointer to next ras request with same SequenceNumber and conversation handle */
+  struct _h225ras_call_t *tail; /* last item of the list, only valid in the first item */
 } h225ras_call_t;
+
+/* Key of the per frame proto data holding the matched RAS call */
+#define H225_RAS_CALL_PROTO_KEY 1
 
 
 /* Item of ras-request key list*/
@@ -79,7 +83,7 @@ static wmem_map_t *ras_calls[7];
 /* functions, needed using ras-request and halfcall matching*/
 static h225ras_call_t * find_h225ras_call(h225ras_call_info_key *h225ras_call_key ,int category);
 static h225ras_call_t * new_h225ras_call(h225ras_call_info_key *h225ras_call_key, packet_info *pinfo, e_guid_t *guid, int category);
-static h225ras_call_t * append_h225ras_call(h225ras_call_t *prev_call, packet_info *pinfo, e_guid_t *guid, int category);
+static h225ras_call_t * append_h225ras_call(h225ras_call_t *head_call, packet_info *pinfo, e_guid_t *guid, int category);
 
 
 static dissector_handle_t h225ras_handle;
@@ -318,6 +322,7 @@ h225ras_call_t * new_h225ras_call(h225ras_call_info_key *h225ras_call_key, packe
   h225ras_call->requestSeqNum = h225ras_call_key->reqSeqNum;
   h225ras_call->responded = false;
   h225ras_call->next_call = NULL;
+  h225ras_call->tail = h225ras_call;
   h225ras_call->req_time=pinfo->abs_ts;
   h225ras_call->guid=*guid;
   /* store it */
@@ -326,7 +331,7 @@ h225ras_call_t * new_h225ras_call(h225ras_call_info_key *h225ras_call_key, packe
   return h225ras_call;
 }
 
-h225ras_call_t * append_h225ras_call(h225ras_call_t *prev_call, packet_info *pinfo, e_guid_t *guid, int category _U_)
+h225ras_call_t * append_h225ras_call(h225ras_call_t *head_call, packet_info *pinfo, e_guid_t *guid, int category _U_)
 {
   h225ras_call_t *h225ras_call = NULL;
 
@@ -338,13 +343,16 @@ h225ras_call_t * append_h225ras_call(h225ras_call_t *prev_call, packet_info *pin
   h225ras_call = wmem_new(wmem_file_scope(), h225ras_call_t);
   h225ras_call->req_num = pinfo->num;
   h225ras_call->rsp_num = 0;
-  h225ras_call->requestSeqNum = prev_call->requestSeqNum;
+  h225ras_call->requestSeqNum = head_call->requestSeqNum;
   h225ras_call->responded = false;
   h225ras_call->next_call = NULL;
+  h225ras_call->tail = NULL;
   h225ras_call->req_time=pinfo->abs_ts;
   h225ras_call->guid=*guid;
 
-  prev_call->next_call = h225ras_call;
+  /* Append in constant time through the tail pointer of the first item */
+  head_call->tail->next_call = h225ras_call;
+  head_call->tail = h225ras_call;
   return h225ras_call;
 }
 
@@ -356,6 +364,42 @@ h225_frame_end(void)
   tp_list = NULL;
 }
 
+/* A RAS message can be nested in a CS message (H.460.17) and the other
+ * way round. Give the nested message its own packet info and next_tvb
+ * lists and put the outer ones back afterwards. */
+typedef struct {
+  h225_packet_info *pi;
+  next_tvb_list_t *h245_list;
+  next_tvb_list_t *tp_list;
+} h225_outer_state_t;
+
+static void
+h225_enter(packet_info *pinfo, h225_outer_state_t *outer, h225_packet_info *h225_pi)
+{
+  outer->pi = (h225_packet_info *)p_get_proto_data(pinfo->pool, pinfo, proto_h225, 0);
+  outer->h245_list = h245_list;
+  outer->tp_list = tp_list;
+  if (outer->pi != NULL) {
+    p_remove_proto_data(pinfo->pool, pinfo, proto_h225, 0);
+  }
+  p_add_proto_data(pinfo->pool, pinfo, proto_h225, 0, h225_pi);
+
+  register_frame_end_routine(pinfo, h225_frame_end);
+  h245_list = next_tvb_list_new(pinfo->pool);
+  tp_list = next_tvb_list_new(pinfo->pool);
+}
+
+static void
+h225_leave(packet_info *pinfo, h225_outer_state_t *outer)
+{
+  if (outer->pi != NULL) {
+    p_remove_proto_data(pinfo->pool, pinfo, proto_h225, 0);
+    p_add_proto_data(pinfo->pool, pinfo, proto_h225, 0, outer->pi);
+  }
+  h245_list = outer->h245_list;
+  tp_list = outer->tp_list;
+}
+
 static int
 dissect_h225_H323UserInformation(tvbuff_t *tvb, packet_info *pinfo, proto_tree *tree, void *data _U_)
 {
@@ -363,15 +407,12 @@ dissect_h225_H323UserInformation(tvbuff_t *tvb, packet_info *pinfo, proto_tree *
   proto_tree *tr;
   int offset = 0;
   h225_packet_info* h225_pi;
+  h225_outer_state_t outer;
 
   /* Init struct for collecting h225_packet_info */
   h225_pi = create_h225_packet_info(pinfo);
   h225_pi->msg_type = H225_CS;
-  p_add_proto_data(pinfo->pool, pinfo, proto_h225, 0, h225_pi);
-
-  register_frame_end_routine(pinfo, h225_frame_end);
-  h245_list = next_tvb_list_new(pinfo->pool);
-  tp_list = next_tvb_list_new(pinfo->pool);
+  h225_enter(pinfo, &outer, h225_pi);
 
   col_set_str(pinfo->cinfo, COL_PROTOCOL, "H.225.0");
   col_clear(pinfo->cinfo, COL_INFO);
@@ -389,6 +430,8 @@ dissect_h225_H323UserInformation(tvbuff_t *tvb, packet_info *pinfo, proto_tree *
   next_tvb_call(h245_list, pinfo, tree, h245dg_handle, data_handle);
   next_tvb_call(tp_list, pinfo, tree, NULL, data_handle);
 
+  h225_leave(pinfo, &outer);
+
   tap_queue_packet(h225_tap, pinfo, h225_pi);
 
   return offset;
@@ -399,15 +442,12 @@ dissect_h225_h225_RasMessage(tvbuff_t *tvb, packet_info *pinfo, proto_tree *tree
   proto_tree *tr;
   uint32_t offset=0;
   h225_packet_info* h225_pi;
+  h225_outer_state_t outer;
 
   /* Init struct for collecting h225_packet_info */
   h225_pi = create_h225_packet_info(pinfo);
   h225_pi->msg_type = H225_RAS;
-  p_add_proto_data(pinfo->pool, pinfo, proto_h225, 0, h225_pi);
-
-  register_frame_end_routine(pinfo, h225_frame_end);
-  h245_list = next_tvb_list_new(pinfo->pool);
-  tp_list = next_tvb_list_new(pinfo->pool);
+  h225_enter(pinfo, &outer, h225_pi);
 
   col_set_str(pinfo->cinfo, COL_PROTOCOL, "H.225.0");
 
@@ -420,6 +460,8 @@ dissect_h225_h225_RasMessage(tvbuff_t *tvb, packet_info *pinfo, proto_tree *tree
 
   next_tvb_call(h245_list, pinfo, tree, h245dg_handle, data_handle);
   next_tvb_call(tp_list, pinfo, tree, NULL, data_handle);
+
+  h225_leave(pinfo, &outer);
 
   tap_queue_packet(h225_tap, pinfo, h225_pi);
 
@@ -1020,62 +1062,72 @@ static void ras_call_matching(tvbuff_t *tvb, packet_info *pinfo, proto_tree *tre
   h225ras_call_t *h225ras_call = NULL;
   nstime_t delta;
   unsigned msg_category;
+  bool is_dup = false;
 
   if(pi->msg_type == H225_RAS && pi->msg_tag < 21) {
     /* make RAS request/response matching only for tags from 0 to 20 for now */
 
     msg_category = pi->msg_tag / 3;
     if(pi->msg_tag % 3 == 0) {    /* Request Message */
-      conversation = find_or_create_conversation(pinfo);
+      if (PINFO_FD_VISITED(pinfo)) {
+        /* Use the call matched in the first pass */
+        h225ras_call = (h225ras_call_t *)p_get_proto_data(wmem_file_scope(), pinfo, proto_h225, H225_RAS_CALL_PROTO_KEY);
+        if (h225ras_call != NULL && h225ras_call->req_num != pinfo->num) {
+          is_dup = true;
+        }
+      } else {
+        h225ras_call_t *head_call;
 
-      /* prepare the key data */
-      h225ras_call_key.reqSeqNum = pi->requestSeqNum;
-      h225ras_call_key.conversation = conversation;
+        conversation = find_or_create_conversation(pinfo);
 
-      /* look up the request */
-      h225ras_call = find_h225ras_call(&h225ras_call_key ,msg_category);
+        /* prepare the key data */
+        h225ras_call_key.reqSeqNum = pi->requestSeqNum;
+        h225ras_call_key.conversation = conversation;
 
-      if (h225ras_call != NULL) {
-        /* We've seen requests with this reqSeqNum, with the same
-           source and destination, before - do we have
-           *this* request already? */
-        /* Walk through list of ras requests with identical keys */
-        do {
+        /* look up the request */
+        head_call = find_h225ras_call(&h225ras_call_key ,msg_category);
+
+        if (head_call != NULL) {
+          /* We've seen requests with this reqSeqNum, with the same
+             source and destination, before. Only the last request of
+             the list of identical keys can match, so don't walk it. */
+          h225ras_call = head_call->tail;
           if (pinfo->num == h225ras_call->req_num) {
             /* We have seen this request before -> do nothing */
-            break;
+          } else if ( (pinfo->num > h225ras_call->rsp_num && h225ras_call->rsp_num != 0
+             && pinfo->abs_ts.secs > (h225ras_call->req_time.secs + THRESHOLD_REPEATED_RESPONDED_CALL) )
+             ||(pinfo->num > h225ras_call->req_num && h225ras_call->rsp_num == 0
+             && pinfo->abs_ts.secs > (h225ras_call->req_time.secs + THRESHOLD_REPEATED_NOT_RESPONDED_CALL) ) )
+          {
+            /* if last request has been responded
+               and this request appears after last response (has bigger frame number)
+               and last request occurred more than 300 seconds ago,
+               or if last request hasn't been responded
+               and this request appears after last request (has bigger frame number)
+               and last request occurred more than 1800 seconds ago,
+               we decide that we have a new request */
+            /* Append new ras call to list */
+            h225ras_call = append_h225ras_call(head_call, pinfo, &pi->guid, msg_category);
+          } else {
+            /* No, so it's a duplicate request.
+               Mark it as such. */
+            is_dup = true;
           }
+        }
+        else {
+          h225ras_call = new_h225ras_call(&h225ras_call_key, pinfo, &pi->guid, msg_category);
+        }
 
-          /* if end of list is reached, exit loop and decide if request is duplicate or not. */
-          if (h225ras_call->next_call == NULL) {
-            if ( (pinfo->num > h225ras_call->rsp_num && h225ras_call->rsp_num != 0
-               && pinfo->abs_ts.secs > (h225ras_call->req_time.secs + THRESHOLD_REPEATED_RESPONDED_CALL) )
-               ||(pinfo->num > h225ras_call->req_num && h225ras_call->rsp_num == 0
-               && pinfo->abs_ts.secs > (h225ras_call->req_time.secs + THRESHOLD_REPEATED_NOT_RESPONDED_CALL) ) )
-            {
-              /* if last request has been responded
-                 and this request appears after last response (has bigger frame number)
-                 and last request occurred more than 300 seconds ago,
-                 or if last request hasn't been responded
-                 and this request appears after last request (has bigger frame number)
-                 and last request occurred more than 1800 seconds ago,
-                 we decide that we have a new request */
-              /* Append new ras call to list */
-              h225ras_call = append_h225ras_call(h225ras_call, pinfo, &pi->guid, msg_category);
-            } else {
-              /* No, so it's a duplicate request.
-                 Mark it as such. */
-              pi->is_duplicate = true;
-              hidden_item = proto_tree_add_uint(tree, hf_h225_ras_dup, tvb, 0,0, pi->requestSeqNum);
-              proto_item_set_hidden(hidden_item);
-            }
-            break;
-          }
-          h225ras_call = h225ras_call->next_call;
-        } while (h225ras_call != NULL );
+        if (h225ras_call != NULL &&
+            p_get_proto_data(wmem_file_scope(), pinfo, proto_h225, H225_RAS_CALL_PROTO_KEY) == NULL) {
+          p_add_proto_data(wmem_file_scope(), pinfo, proto_h225, H225_RAS_CALL_PROTO_KEY, h225ras_call);
+        }
       }
-      else {
-        h225ras_call = new_h225ras_call(&h225ras_call_key, pinfo, &pi->guid, msg_category);
+
+      if (is_dup) {
+        pi->is_duplicate = true;
+        hidden_item = proto_tree_add_uint(tree, hf_h225_ras_dup, tvb, 0,0, pi->requestSeqNum);
+        proto_item_set_hidden(hidden_item);
       }
 
       /* add link to response frame, if available */
@@ -1090,32 +1142,29 @@ static void ras_call_matching(tvbuff_t *tvb, packet_info *pinfo, proto_tree *tre
     /* end of request message handling*/
     }
     else {          /* Confirm or Reject Message */
-      conversation = find_conversation_pinfo(pinfo, 0);
-      if (conversation != NULL) {
-        /* look only for matching request, if
-           matching conversation is available. */
-        h225ras_call_key.reqSeqNum = pi->requestSeqNum;
-        h225ras_call_key.conversation = conversation;
-        h225ras_call = find_h225ras_call(&h225ras_call_key ,msg_category);
-        if(h225ras_call) {
-          /* find matching ras_call in list of ras calls with identical keys */
-          do {
-            if (pinfo->num == h225ras_call->rsp_num) {
-              /* We have seen this response before -> stop now with matching ras call */
-              break;
+      if (PINFO_FD_VISITED(pinfo)) {
+        /* Use the call matched in the first pass */
+        h225ras_call = (h225ras_call_t *)p_get_proto_data(wmem_file_scope(), pinfo, proto_h225, H225_RAS_CALL_PROTO_KEY);
+      } else {
+        conversation = find_conversation_pinfo(pinfo, 0);
+        if (conversation != NULL) {
+          /* look only for matching request, if
+             matching conversation is available. */
+          h225ras_call_key.reqSeqNum = pi->requestSeqNum;
+          h225ras_call_key.conversation = conversation;
+          h225ras_call = find_h225ras_call(&h225ras_call_key ,msg_category);
+          if (h225ras_call) {
+            /* The response belongs to the last request of the list of
+               identical keys (don't walk the list). */
+            h225ras_call = h225ras_call->tail;
+            if (p_get_proto_data(wmem_file_scope(), pinfo, proto_h225, H225_RAS_CALL_PROTO_KEY) == NULL) {
+              p_add_proto_data(wmem_file_scope(), pinfo, proto_h225, H225_RAS_CALL_PROTO_KEY, h225ras_call);
             }
-
-            /* Break when list end is reached */
-            if(h225ras_call->next_call == NULL) {
-              break;
-            }
-            h225ras_call = h225ras_call->next_call;
-          } while (h225ras_call != NULL) ;
-
-          if (!h225ras_call) {
-            return;
           }
-
+        }
+      }
+      {
+        if (h225ras_call) {
           /* if this is an ACF, ARJ or DCF, DRJ, give guid to tap and make it filterable */
           if (msg_category == 3 || msg_category == 5) {
             pi->guid = h225ras_call->guid;

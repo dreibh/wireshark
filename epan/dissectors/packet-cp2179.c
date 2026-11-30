@@ -43,6 +43,7 @@ F = 16-bit CRC
 #include <epan/conversation.h>
 #include <epan/prefs.h>
 #include <epan/proto_data.h>
+#include <epan/expert.h>
 
 void proto_reg_handoff_cp2179(void);
 void proto_register_cp2179(void);
@@ -110,9 +111,9 @@ static const value_string cp2179_messagetype_vals[] = {
 
 static value_string_ext cp2179_messagetype_vals_ext = VALUE_STRING_EXT_INIT(cp2179_messagetype_vals);
 
-/* List contains request data  */
+/* Map from address word to the latest request with that address word */
 typedef struct {
-    wmem_list_t *request_frame_data;
+    wmem_map_t *request_frame_data;
 } cp2179_conversation;
 
 /* CP2179 function codes */
@@ -224,6 +225,8 @@ static int ett_cp2179_fc;
 static int ett_cp2179_data;
 static int ett_cp2179_subdata;
 static int ett_cp2179_event;
+
+static expert_field ei_cp2179_no_request;
 
 /* Initialize the protocol and registered fields */
 static int hf_cp2179_request_frame;
@@ -509,8 +512,7 @@ dissect_response_frame(tvbuff_t *tvb, proto_tree *tree, packet_info *pinfo, int 
 
     cp2179_conversation  *conv;
     uint32_t req_frame_num;
-    uint16_t req_address_word;
-    uint8_t req_command_code;
+    uint8_t req_command_code = 0;
     bool request_found = false;
     request_frame *request_data;
 
@@ -569,26 +571,40 @@ dissect_response_frame(tvbuff_t *tvb, proto_tree *tree, packet_info *pinfo, int 
     conv = (cp2179_conversation *)p_get_proto_data(wmem_file_scope(), pinfo, proto_cp2179, 0);
 
     if (conv) {
-        wmem_list_frame_t *frame = wmem_list_head(conv->request_frame_data);
-        /* Cycle through all logged instances of request frames, looking for request frame number that occurred immediately
-           prior to current frame number that has a matching address word */
-        while (frame && !request_found) {
-            request_data = (request_frame *)wmem_list_frame_data(frame);
+        if (!PINFO_FD_VISITED(pinfo)) {
+            /* The map holds the latest earlier request for each address word,
+               so a response never walks the whole list of requests. */
+            request_data = (request_frame *)wmem_map_lookup(conv->request_frame_data, GUINT_TO_POINTER(address_word));
+            if (request_data && request_data->fnum < pinfo->num &&
+                (message_type == RST_RESPONSE ||
+                 (request_data->function_code & 0x3F) == (function_code & 0x3F))) {
+                p_add_proto_data(wmem_file_scope(), pinfo, proto_cp2179, 1, request_data);
+            }
+        }
+        request_data = (request_frame *)p_get_proto_data(wmem_file_scope(), pinfo, proto_cp2179, 1);
+        if (request_data) {
             req_frame_num = request_data->fnum;
             req_command_code = request_data->commmand_code;
-            req_address_word = request_data->address_word;
-                if ((pinfo->num > req_frame_num) && (req_address_word == address_word)) {
-                    response_item = proto_tree_add_uint(cp2179_proto_tree, hf_cp2179_request_frame, tvb, 0, 0, req_frame_num);
-                    proto_item_set_generated(response_item);
-                    request_found = true;
-                }
-                frame = wmem_list_frame_next(frame);
+            response_item = proto_tree_add_uint(cp2179_proto_tree, hf_cp2179_request_frame, tvb, 0, 0, req_frame_num);
+            proto_item_set_generated(response_item);
+            request_found = true;
         }
 
         if (request_found)
         {
             switch (message_type)
             {
+                case RST_RESPONSE:
+                    /* Out of sequence SBO: the data field, if any, is not decoded */
+                    if (numberofcharacters > 0 && tvb_reported_length_remaining(tvb, offset) > 2) {
+                        unsigned rst_len = tvb_reported_length_remaining(tvb, offset) - 2;
+                        if (rst_len > numberofcharacters)
+                            rst_len = numberofcharacters;
+                        proto_tree_add_subtree(cp2179_proto_tree, tvb, offset, rst_len, ett_cp2179_data, NULL, "CP2179 Data Field");
+                        offset += rst_len;
+                    }
+                    break;
+
                 case SBO_SELECT_RESPONSE:
                 case SBO_OPERATE_RESPONSE:
                 case RESET_ACC_RESPONSE:
@@ -766,8 +782,8 @@ dissect_response_frame(tvbuff_t *tvb, proto_tree *tree, packet_info *pinfo, int 
     } /* conversation data found */
 
     if (!request_found) {
-        proto_item_append_text(response_item, ", No Request found");
-        return 0;
+        proto_tree_add_expert_remaining(cp2179_proto_tree, pinfo, &ei_cp2179_no_request, tvb, offset);
+        return tvb_reported_length(tvb);
     }
 
     return tvb_reported_length(tvb);
@@ -811,8 +827,7 @@ static request_frame* copy_request_frame(tvbuff_t *tvb  )
     /* Get Details for all Requested Points */
     else {
         num_objects = frame->numberofcharacters;
-        frame->requested_points = wmem_alloc_array(wmem_file_scope(), uint8_t, num_objects);
-        tvb_memcpy(tvb, frame->requested_points, offset, num_objects * sizeof(uint8_t));
+        frame->requested_points = (uint8_t *)tvb_memdup(wmem_file_scope(), tvb, offset, num_objects * sizeof(uint8_t));
         /* offset += num_objects * sizeof(uint8_t); */
     }
     frame->num_requested_points = num_objects;
@@ -986,7 +1001,7 @@ dissect_cp2179_pdu(tvbuff_t *cp2179_tvb, packet_info *pinfo, proto_tree *tree, v
 
         if (conv_data == NULL){
            conv_data = wmem_new(wmem_file_scope(), cp2179_conversation);
-           conv_data->request_frame_data = wmem_list_new(wmem_file_scope());
+           conv_data->request_frame_data = wmem_map_new(wmem_file_scope(), g_direct_hash, g_direct_equal);
            conversation_add_proto_data(conversation, proto_cp2179, (void *)conv_data);
         }
 
@@ -995,7 +1010,8 @@ dissect_cp2179_pdu(tvbuff_t *cp2179_tvb, packet_info *pinfo, proto_tree *tree, v
         if ((message_type == BASIC_SCAN_REQUEST) || (message_type == SBO_SELECT_REQUEST)
            ||(message_type == SPECIAL_CALC_REQUEST_ALL)||(message_type == SBO_OPERATE_REQUEST)
            ||(message_type == SPECIAL_CALC_REQUEST_RANGE)||(message_type == INIT_RTU_REQUEST)
-           ||(message_type == RESET_ACC_REQUEST)||(message_type == SCAN_INCLUSIVE_16_ANALOG_REQUEST)) {
+           ||(message_type == RESET_ACC_REQUEST)||(message_type == SCAN_INCLUSIVE_16_ANALOG_REQUEST)
+           ||(message_type == TIMETAG_INFO_REQUEST)) {
 
             /*fill the request frame. It holds the request information, to be used later when dissecting the response. */
             request_frame    *frame_ptr = NULL;
@@ -1003,7 +1019,7 @@ dissect_cp2179_pdu(tvbuff_t *cp2179_tvb, packet_info *pinfo, proto_tree *tree, v
 
             /*also hold the current frame number*/
             frame_ptr->fnum = pinfo->num;
-            wmem_list_prepend(conv_data->request_frame_data, frame_ptr);
+            wmem_map_insert(conv_data->request_frame_data, GUINT_TO_POINTER(frame_ptr->address_word), frame_ptr);
         }
     } /* !visited */
 
@@ -1496,12 +1512,20 @@ proto_register_cp2179(void)
 
     };
 
+    static ei_register_info ei[] = {
+        { &ei_cp2179_no_request, { "cp2179.no_request", PI_SEQUENCE, PI_WARN,
+            "No Request found", EXPFILL }}
+    };
+
     module_t *cp2179_module;
+    expert_module_t *expert_cp2179;
 
     proto_cp2179 = proto_register_protocol ("CP2179 Protocol", "CP2179", "cp2179");
     cp2179_handle = register_dissector("cp2179", dissect_cp2179, proto_cp2179);
     proto_register_field_array(proto_cp2179, hf, array_length(hf));
     proto_register_subtree_array(ett, array_length(ett));
+    expert_cp2179 = expert_register_protocol(proto_cp2179);
+    expert_register_field_array(expert_cp2179, ei, array_length(ei));
 
     /* Register required preferences for CP2179 Encapsulated-over-TCP decoding */
     cp2179_module = prefs_register_protocol(proto_cp2179, NULL);

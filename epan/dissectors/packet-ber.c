@@ -68,6 +68,12 @@
  * XXX - Max nesting in the ASN.1 plugin is 32. Should they match?
  */
 #define BER_MAX_NESTING 500
+/* Nesting limit for the unknown BER dissector; each level adds tree levels,
+   so stay well below the tree depth limit. */
+#define BER_MAX_UNKNOWN_NESTING 100
+/* Nesting limit for walking indefinite length encodings in try_get_ber_length(),
+   which re-walks the contents at every level. */
+#define BER_MAX_INDEF_NESTING 100
 
 void proto_register_ber(void);
 void proto_reg_handoff_ber(void);
@@ -167,6 +173,7 @@ static expert_field ei_ber_wrong_tag_in_tagged_type;
 static expert_field ei_ber_universal_tag_unknown;
 static expert_field ei_ber_no_oid;
 static expert_field ei_ber_nesting_too_deep;
+static expert_field ei_ber_unknown_nesting;
 static expert_field ei_ber_syntax_not_implemented;
 static expert_field ei_ber_oid_not_implemented;
 static expert_field ei_ber_value_too_many_bytes;
@@ -303,29 +310,6 @@ static unsigned num_oid_users;
 static non_const_value_string syntax_names[MAX_SYNTAX_NAMES+1] = {
     {0, ""},
     {0, NULL}
-};
-
-static const fragment_items octet_string_frag_items = {
-    /* Fragment subtrees */
-    &ett_ber_fragment,
-    &ett_ber_fragments,
-    /* Fragment fields */
-    &hf_ber_fragments,
-    &hf_ber_fragment,
-    &hf_ber_fragment_overlap,
-    &hf_ber_fragment_overlap_conflicts,
-    &hf_ber_fragment_multiple_tails,
-    &hf_ber_fragment_too_long_fragment,
-    &hf_ber_fragment_error,
-    &hf_ber_fragment_count,
-    /* Reassembled in field */
-    &hf_ber_reassembled_in,
-    /* Reassembled length field */
-    &hf_ber_reassembled_length,
-    /* Reassembled data field */
-    NULL,
-    /* Tag */
-    "OCTET STRING fragments"
 };
 
 void
@@ -818,9 +802,10 @@ try_dissect_unknown_ber(packet_info *pinfo, tvbuff_t *tvb, volatile unsigned off
     proto_item        *pi;
     asn1_ctx_t         asn1_ctx;
 
-    if (nest_level > BER_MAX_NESTING) {
-        /* Assume that we have a malformed packet. */
-        THROW(ReportedBoundsError);
+    if (nest_level > BER_MAX_UNKNOWN_NESTING) {
+        /* Stop well before the tree depth limit is reached. */
+        proto_tree_add_expert_remaining(tree, pinfo, &ei_ber_unknown_nesting, tvb, offset);
+        return tvb_reported_length(tvb);
     }
 
     start_offset = offset;
@@ -1329,7 +1314,7 @@ try_get_ber_length(tvbuff_t *tvb, unsigned offset, uint32_t *length, bool *ind, 
     tmp_length = 0;
     tmp_ind    = false;
 
-    if (nest_level > BER_MAX_NESTING) {
+    if (nest_level > BER_MAX_INDEF_NESTING) {
         /* Assume that we have a malformed packet. */
         THROW(ReportedBoundsError);
     }
@@ -1454,8 +1439,6 @@ proto_tree_add_debug_text(tree, "dissect BER length %d, offset %d (remaining %d)
     return offset;
 }
 
-static reassembly_table octet_segment_reassembly_table;
-
 static unsigned
 dissect_ber_constrained_octet_string_impl(bool implicit_tag, asn1_ctx_t *actx, proto_tree *tree, tvbuff_t *tvb, unsigned offset, int32_t min_len, int32_t max_len, int hf_id, tvbuff_t **out_tvb, unsigned nest_level, unsigned encoding);
 
@@ -1463,13 +1446,12 @@ static unsigned
 // NOLINTNEXTLINE(misc-no-recursion)
 reassemble_octet_string(asn1_ctx_t *actx, proto_tree *tree, int hf_id, tvbuff_t *tvb, unsigned offset, uint32_t con_len, bool ind, tvbuff_t **out_tvb, unsigned nest_level)
 {
-    fragment_head *fd_head         = NULL;
     tvbuff_t      *next_tvb        = NULL;
     tvbuff_t      *reassembled_tvb = NULL;
-    uint16_t       dst_ref         = 0;
-    int            start_offset    = offset;
-    bool       fragment        = true;
-    bool       firstFragment   = true;
+    tvbuff_t      *composite_tvb   = NULL;
+    unsigned       start_offset    = offset;
+    bool           fragment        = true;
+    bool           firstFragment   = true;
 
     if (nest_level > BER_MAX_NESTING) {
         /* Assume that we have a malformed packet. */
@@ -1484,10 +1466,12 @@ reassemble_octet_string(asn1_ctx_t *actx, proto_tree *tree, int hf_id, tvbuff_t 
     if (con_len == 0) /* Zero encodings (8.7.3) */
         return offset;
 
-    /* not sure we need this */
-    actx->pinfo->fragmented = true;
-
-    while(!fd_head) {
+    /*
+     * Gather the segments in a composite tvb that belongs to this packet;
+     * nothing is kept across packets, and nested constructed strings only
+     * reference their inner segments instead of copying them.
+     */
+    while (fragment) {
 
         offset = dissect_ber_constrained_octet_string_impl(false, actx, NULL,
                 tvb, offset, NO_BOUND, NO_BOUND, hf_id, &next_tvb, nest_level + 1, 0);
@@ -1524,43 +1508,39 @@ reassemble_octet_string(asn1_ctx_t *actx, proto_tree *tree, int hf_id, tvbuff_t 
             break;
         }
 
-
         if (tvb_reported_length(next_tvb) < 1) {
-            /* Don't cause an assertion in the reassembly code. */
+            /* Composite tvbs cannot hold empty segments. */
             THROW(ReportedBoundsError);
         }
-        fd_head = fragment_add_seq_next(&octet_segment_reassembly_table,
-                                        next_tvb, 0, actx->pinfo,
-                                        (dst_ref | nest_level << 16), NULL,
-                                        tvb_reported_length(next_tvb),
-                                        fragment);
+        if (tvb_captured_length(next_tvb) < tvb_reported_length(next_tvb)) {
+            /* A composite tvb skips members that are not captured (it
+             * would end up shorter than reported); the reassembly code
+             * used before also threw here when it copied the segment. */
+            THROW(BoundsError);
+        }
+        if (composite_tvb == NULL)
+            composite_tvb = tvb_new_composite();
+        tvb_composite_append(composite_tvb, next_tvb);
 
         firstFragment = false;
     }
 
-    if (fd_head) {
-        if (fd_head->next) {
-            /* not sure I really want to do this here - should be nearer the application where we can give it a better name*/
-            proto_tree *next_tree;
-            proto_item *frag_tree_item;
+    if (composite_tvb) {
+        tvb_composite_finalize(composite_tvb);
+        reassembled_tvb = composite_tvb;
 
-            reassembled_tvb = tvb_new_chain(next_tvb, fd_head->tvb_data);
-
+        /* Only the outermost string gets a data source and a tree item */
+        if (nest_level == 0) {
             add_new_data_source(actx->pinfo, reassembled_tvb, "Reassembled OCTET STRING");
             /* Some callers pass -1 and only want the reassembled tvb */
             if (hf_id > 0) {
                 actx->created_item = proto_tree_add_item(tree, hf_id, reassembled_tvb, 0, -1, ENC_BIG_ENDIAN);
-                next_tree = proto_item_add_subtree (actx->created_item, ett_ber_reassembled_octet_string);
-                show_fragment_seq_tree(fd_head, &octet_string_frag_items, next_tree, actx->pinfo, reassembled_tvb, &frag_tree_item);
             }
         }
     }
 
     if (out_tvb)
         *out_tvb = reassembled_tvb;
-
-    /* again - not sure we need this */
-    actx->pinfo->fragmented = false;
 
     return offset;
 
@@ -4579,6 +4559,7 @@ proto_register_ber(void)
         { &ei_ber_error_length, { "ber.error.length", PI_MALFORMED, PI_WARN, "BER Error: length is not valid", EXPFILL }},
         { &ei_ber_wrong_tag_in_tagged_type, { "ber.error.wrong_tag_in_tagged_type", PI_MALFORMED, PI_WARN, "BER Error: Wrong tag in tagged type", EXPFILL }},
         { &ei_ber_universal_tag_unknown, { "ber.error.universal_tag_unknown", PI_MALFORMED, PI_WARN, "BER Error: can not handle universal", EXPFILL }},
+        { &ei_ber_unknown_nesting, { "ber.error.unknown_nesting", PI_UNDECODED, PI_WARN, "BER: unknown BER nested too deeply", EXPFILL }},
         { &ei_ber_nesting_too_deep, { "ber.error.nesting_too_deep", PI_UNDECODED, PI_WARN, "BER: OID callbacks nested too deeply", EXPFILL }},
         { &ei_ber_no_oid, { "ber.error.no_oid", PI_MALFORMED, PI_WARN, "BER Error: No OID supplied to call_ber_oid_callback", EXPFILL }},
         { &ei_ber_oid_not_implemented, { "ber.error.oid_not_implemented", PI_UNDECODED, PI_WARN, "BER: Dissector for OID not implemented. Contact Wireshark developers if you want this supported", EXPFILL }},
@@ -4672,9 +4653,6 @@ proto_register_ber(void)
     syntax_table = g_hash_table_new_full(g_str_hash, g_str_equal, g_free, g_free); /* oid to syntax */
 
     register_ber_syntax_dissector("ASN.1", proto_ber, dissect_ber_syntax);
-
-    reassembly_table_register(&octet_segment_reassembly_table,
-                          &addresses_reassembly_table_functions);
 
     register_shutdown_routine(ber_shutdown);
 

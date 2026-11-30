@@ -1850,7 +1850,8 @@ get_ber_tlv_tag(tvbuff_t *tvb, int offset, uint32_t *tag, uint8_t *tag_size)
 		while (tvb_reported_length_remaining(tvb, offset) > 0) {
 			uint8_t tag_byte = tvb_get_uint8(tvb, offset++);
 			*tag = (*tag << 7) | (tag_byte & 0x7F);
-			(*tag_size)++;
+			if (*tag_size < UINT8_MAX)
+				(*tag_size)++;
 
 			if ((tag_byte & 0x80) == 0) {
 				break; /* Last tag byte */
@@ -1870,11 +1871,13 @@ get_ber_tlv_len(tvbuff_t *tvb, int offset, uint32_t *len, uint8_t *len_size)
 
 	if (*len & 0x80) {
 		int n = *len & 0x7F;
-		if (n > 4)
-			n = 4;
+		int i;
 		*len = 0;
-		while (n--) {
-			*len = (*len << 8) | tvb_get_uint8(tvb, offset++);
+		/* Consume all the length bytes, only the first 4 count */
+		for (i = 0; i < n; i++) {
+			uint8_t len_byte = tvb_get_uint8(tvb, offset++);
+			if (i < 4)
+				*len = (*len << 8) | len_byte;
 			(*len_size)++;
 		}
 	}
@@ -2453,9 +2456,15 @@ static void
 dissect_storage_data_command(tvbuff_t *tvb, int offset, int length, packet_info *pinfo,
 			     proto_tree *tree, proto_tree *sim_tree, gsm_sim_transaction_t *gsm_sim_trans)
 {
-	bool last_block = gsm_sim_trans->cmd_p1 & 0x80; /* Block chaining bit */
-	uint32_t frag_number = gsm_sim_trans->cmd_p2;   /* Block number */
+	bool last_block;
+	uint32_t frag_number;
 	tvbuff_t *subtvb;
+
+	if (!gsm_sim_trans || !gsm_sim_trans->related_trans)
+		return;
+
+	last_block = gsm_sim_trans->cmd_p1 & 0x80; /* Block chaining bit */
+	frag_number = gsm_sim_trans->cmd_p2;       /* Block number */
 
 	if (frag_number == 0 && last_block) {
 		/* No reassembly needed. */

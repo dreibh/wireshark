@@ -934,22 +934,35 @@ gcp_cmd_t* gcp_cmd(gcp_msg_t* m, gcp_trx_t* t, gcp_ctx_t* c, gcp_cmd_type_t type
     return cmd;
 }
 
+/* Limits on the work done per message for the Info column and the
+ * context tracking, so that long per-context lists are not walked in full
+ * for every message. */
+#define GCP_MAX_TERMS_SHOWN 64
+#define GCP_MAX_LIST_WALK 1000
+#define GCP_MAX_CTX_ENTRIES_SHOWN 100
+
 gcp_term_t* gcp_cmd_add_term(gcp_msg_t* m, gcp_trx_t* tr, gcp_cmd_t* c, gcp_term_t* t, gcp_wildcard_t wildcard, packet_info *pinfo, bool persistent) {
     gcp_terms_t* ct;
     gcp_terms_t* ct2;
-
-    static gcp_term_t all_terms = {"$",(const uint8_t*)"",1,GCP_TERM_TYPE_UNKNOWN,NULL,NULL,NULL};
+    unsigned walked;
 
     if ( !c ) return NULL;
 
     if ( wildcard == GCP_WILDCARD_CHOOSE) {
-        return &all_terms;
+        /* A per-packet copy, so that callers can fill it in (e.g. Annex C
+         * BIR and NSAP) without writing into shared state. */
+        gcp_term_t* all_terms = wmem_new0(pinfo->pool, gcp_term_t);
+        all_terms->str = "$";
+        all_terms->buffer = (const uint8_t*)"";
+        all_terms->len = 1;
+        all_terms->type = GCP_TERM_TYPE_UNKNOWN;
+        return all_terms;
     }
 
     if (persistent) {
         if ( c->msg->committed ) {
             if (wildcard == GCP_WILDCARD_ALL) {
-                for (ct = c->ctx->terms.next; ct; ct = ct->next) {
+                for (ct = c->ctx->terms.next, walked = 0; ct && walked < GCP_MAX_LIST_WALK; ct = ct->next, walked++) {
                     /* XXX not handling more wildcards in one msg */
                     if ( ct->term->start == m ) {
                         return ct->term;
@@ -957,7 +970,7 @@ gcp_term_t* gcp_cmd_add_term(gcp_msg_t* m, gcp_trx_t* tr, gcp_cmd_t* c, gcp_term
                 }
                 return NULL;
             } else {
-                for (ct = c->ctx->terms.next; ct; ct = ct->next) {
+                for (ct = c->ctx->terms.next, walked = 0; ct && walked < GCP_MAX_LIST_WALK; ct = ct->next, walked++) {
                     if ( g_str_equal(ct->term->str,t->str) ) {
                         return ct->term;
                     }
@@ -966,10 +979,14 @@ gcp_term_t* gcp_cmd_add_term(gcp_msg_t* m, gcp_trx_t* tr, gcp_cmd_t* c, gcp_term
             }
         } else {
 
-            for (ct = c->ctx->terms.next; ct; ct = ct->next) {
-                if ( g_str_equal(ct->term->str,t->str) || ct->term->start == m) {
+            for (ct = c->ctx->terms.next, walked = 0; ct && walked < GCP_MAX_LIST_WALK; ct = ct->next, walked++) {
+                if ( g_str_equal(ct->term->str,t->str) ) {
                     break;
                 }
+            }
+            if (ct && walked >= GCP_MAX_LIST_WALK) {
+                /* Not found within the bound: treat as a new termination */
+                ct = NULL;
             }
 
             if ( ! ct ) {
@@ -994,7 +1011,7 @@ gcp_term_t* gcp_cmd_add_term(gcp_msg_t* m, gcp_trx_t* tr, gcp_cmd_t* c, gcp_term
 
                     return ct->term;
                 } else {
-                    for (ct = c->ctx->terms.next; ct; ct = ct->next) {
+                    for (ct = c->ctx->terms.next, walked = 0; ct && walked < GCP_MAX_LIST_WALK; ct = ct->next, walked++) {
                         /* XXX not handling more wildcards in one msg */
                         if ( ct->term->buffer == NULL && tr->cmds->cmd->msg == ct->term->start ) {
                             ct->term->str = wmem_strdup(wmem_file_scope(), t->str);
@@ -1064,6 +1081,8 @@ gcp_term_t* gcp_cmd_add_term(gcp_msg_t* m, gcp_trx_t* tr, gcp_cmd_t* c, gcp_term
 static const char* gcp_cmd_to_str(gcp_cmd_t* c, wmem_allocator_t *scope, bool persistent) {
     const char* s;
     gcp_terms_t* term;
+    wmem_strbuf_t *sb;
+    unsigned n_terms = 0;
 
     if ( !c ) return "-";
 
@@ -1138,15 +1157,23 @@ static const char* gcp_cmd_to_str(gcp_cmd_t* c, wmem_allocator_t *scope, bool pe
             break;
     }
 
+    sb = wmem_strbuf_new(scope, s);
+
     for (term = c->terms.next; term; term = term->next) {
-        s = wmem_strdup_printf(scope, "%s %s", s, term->term->str);
+        if (++n_terms > GCP_MAX_TERMS_SHOWN) {
+            wmem_strbuf_append(sb, " ...");
+            break;
+        }
+        wmem_strbuf_append_c(sb, ' ');
+        wmem_strbuf_append(sb, term->term->str);
     }
 
     if (c->error) {
-        s = wmem_strdup_printf(scope, "%s Error=%i", s, c->error);
+        wmem_strbuf_append_printf(sb, " Error=%i", c->error);
     }
 
-    s = wmem_strdup_printf(scope, "%s }", s);
+    wmem_strbuf_append(sb, " }");
+    s = wmem_strbuf_finalize(sb);
 
     if (persistent) {
         /* FIXME: this method has a side-effect but is buried deep within an apparently side-effect free string helper */
@@ -1161,6 +1188,7 @@ static const char* gcp_cmd_to_str(gcp_cmd_t* c, wmem_allocator_t *scope, bool pe
 static const char * gcp_trx_to_str(gcp_msg_t* m, gcp_trx_t* t, wmem_allocator_t *scope, bool persistent) {
     wmem_strbuf_t *s;
     gcp_cmd_msg_t* c;
+    unsigned walked;
 
     if ( !m || !t ) return "-";
 
@@ -1171,7 +1199,7 @@ static const char * gcp_trx_to_str(gcp_msg_t* m, gcp_trx_t* t, wmem_allocator_t 
         if (t->cmds->cmd->ctx) {
             wmem_strbuf_append_printf(s, " C %x {", t->cmds->cmd->ctx->id);
 
-            for (c = t->cmds; c; c = c->next) {
+            for (c = t->cmds, walked = 0; c && walked < GCP_MAX_LIST_WALK; c = c->next, walked++) {
                 if (c->cmd->msg == m) {
                     wmem_strbuf_append_c(s, ' ');
                     wmem_strbuf_append(s, gcp_cmd_to_str(c->cmd, scope, persistent));
@@ -1218,10 +1246,11 @@ void gcp_analyze_msg(proto_tree* gcp_tree, packet_info* pinfo, tvbuff_t* gcp_tvb
     gcp_ctxs_t contexts = {NULL,NULL};
     gcp_ctxs_t* ctx_node;
     gcp_cmd_msg_t* c;
+    unsigned walked;
 
 
     for (t = m->trxs; t; t = t->next) {
-        for (c = t->trx->cmds; c; c = c->next) {
+        for (c = t->trx->cmds, walked = 0; c && walked < GCP_MAX_LIST_WALK; c = c->next, walked++) {
             gcp_ctx_t* ctx = c->cmd->ctx;
 
             for (ctx_node = contexts.next; ctx_node; ctx_node = ctx_node->next) {
@@ -1250,8 +1279,14 @@ void gcp_analyze_msg(proto_tree* gcp_tree, packet_info* pinfo, tvbuff_t* gcp_tvb
         if (ctx->cmds) {
             proto_tree* history_tree = proto_tree_add_subtree(ctx_tree,gcp_tvb,0,0,ids->ett.ctx_cmds,NULL,"[ Command History ]");
 
-            for (c = ctx->cmds; c; c = c->next) {
-                proto_item* cmd_item = proto_tree_add_uint(history_tree,ids->hf.ctx_cmd,gcp_tvb,0,0,c->cmd->msg->framenum);
+            for (c = ctx->cmds, walked = 0; c; c = c->next, walked++) {
+                proto_item* cmd_item;
+                if (walked >= GCP_MAX_CTX_ENTRIES_SHOWN) {
+                    proto_tree_add_subtree_format(history_tree, gcp_tvb, 0, 0, ids->ett.ctx_cmds, NULL,
+                        "[ Command history truncated to the first %u commands ]", GCP_MAX_CTX_ENTRIES_SHOWN);
+                    break;
+                }
+                cmd_item = proto_tree_add_uint(history_tree,ids->hf.ctx_cmd,gcp_tvb,0,0,c->cmd->msg->framenum);
                 if (c->cmd->str) proto_item_append_text(cmd_item,"  %s ",c->cmd->str);
                 proto_item_set_generated(cmd_item);
                 if (c->cmd->error) {
@@ -1263,7 +1298,12 @@ void gcp_analyze_msg(proto_tree* gcp_tree, packet_info* pinfo, tvbuff_t* gcp_tvb
         if (( ctx_term = ctx->terms.next )) {
             proto_tree* terms_tree = proto_tree_add_subtree(ctx_tree,gcp_tvb,0,0,ids->ett.ctx_terms,NULL,"[ Terminations Used ]");
 
-            for (; ctx_term; ctx_term = ctx_term->next ) {
+            for (walked = 0; ctx_term; ctx_term = ctx_term->next, walked++ ) {
+                if (walked >= GCP_MAX_CTX_ENTRIES_SHOWN) {
+                    proto_tree_add_subtree_format(terms_tree, gcp_tvb, 0, 0, ids->ett.ctx_terms, NULL,
+                        "[ Terminations truncated to the first %u ]", GCP_MAX_CTX_ENTRIES_SHOWN);
+                    break;
+                }
                 if ( ctx_term->term && ctx_term->term->str) {
                     proto_item* pi = proto_tree_add_string(terms_tree,ids->hf.ctx_term,gcp_tvb,0,0,ctx_term->term->str);
                     proto_tree* term_tree = proto_item_add_subtree(pi,ids->ett.ctx_term);
@@ -1965,11 +2005,10 @@ extern void h248_param_PkgdName(proto_tree* tree, tvbuff_t* tvb, packet_info* pi
     proto_tree *package_tree=NULL;
     uint16_t name_major, name_minor;
     const h248_package_t* pkg = NULL;
-    unsigned offset = 0;
     asn1_ctx_t asn1_ctx;
     asn1_ctx_init(&asn1_ctx, ASN1_ENC_BER, true, pinfo);
 
-    offset = dissect_ber_octet_string(false, &asn1_ctx, tree, tvb, offset, hfid , &new_tvb);
+    dissect_ber_octet_string(false, &asn1_ctx, tree, tvb, 0, hfid , &new_tvb);
 
     if (new_tvb) {
         /* this field is always 4 bytes  so just read it into two integers */
@@ -1986,10 +2025,10 @@ extern void h248_param_PkgdName(proto_tree* tree, tvbuff_t* tvb, packet_info* pi
             const char* strval;
 
             package_tree = proto_item_add_subtree(asn1_ctx.created_item, ett_packagename);
-            proto_tree_add_uint_format(package_tree, hf_h248_pkg_name, tvb, offset-4, 2, name_major,
+            proto_tree_add_uint_format(package_tree, hf_h248_pkg_name, new_tvb, 0, 2, name_major,
                 "%s (0x%04x)", val_to_str_const(0, pkg->param_names, "Unknown Package"), name_major);
 
-            pi = proto_tree_add_uint(package_tree, hf_248_pkg_param, tvb, offset-2, 2, name_minor);
+            pi = proto_tree_add_uint(package_tree, hf_248_pkg_param, new_tvb, 2, 2, name_minor);
 
             if (pkg->signal_names && ( strval = try_val_to_str(name_minor, pkg->signal_names) )) {
                 strval = wmem_strdup_printf(pinfo->pool, "%s (%d)",strval,name_minor);
@@ -2238,12 +2277,12 @@ static unsigned dissect_h248_PkgdName(bool implicit_tag, tvbuff_t *tvb, unsigned
 
         if(tree){
             package_tree = proto_item_add_subtree(actx->created_item, ett_packagename);
-            proto_tree_add_uint_format(package_tree, hf_h248_pkg_name, tvb, offset-4, 2, name_major,
+            proto_tree_add_uint_format(package_tree, hf_h248_pkg_name, new_tvb, 0, 2, name_major,
                 "PkgName: %s (0x%04x)", val_to_str_const(0, pkg->param_names, "Unknown Package"), name_major);
         }
 
         {
-            proto_item* pi = proto_tree_add_uint(package_tree, hf_248_pkg_param, tvb, offset-2, 2, name_minor);
+            proto_item* pi = proto_tree_add_uint(package_tree, hf_248_pkg_param, new_tvb, 2, 2, name_minor);
             const char* strval;
 
             if (pkg->param_names && ( strval = try_val_to_str(name_minor, pkg->param_names) )) {
@@ -2286,7 +2325,7 @@ static unsigned dissect_h248_EventName(bool implicit_tag, tvbuff_t *tvb, unsigne
         if(tree){
             package_tree = proto_item_add_subtree(actx->created_item, ett_packagename);
         }
-        proto_tree_add_uint_format(package_tree, hf_h248_pkg_name, tvb, offset-4, 2, name_major,
+        proto_tree_add_uint_format(package_tree, hf_h248_pkg_name, new_tvb, 0, 2, name_major,
             "%s (0x%04x)", val_to_str_const(0, pkg->param_names, "Unknown Package"), name_major);
 
         curr_info.pkg = pkg;
@@ -2306,7 +2345,7 @@ static unsigned dissect_h248_EventName(bool implicit_tag, tvbuff_t *tvb, unsigne
         curr_info.evt = evt;
 
         {
-            proto_item* pi = proto_tree_add_uint(package_tree, hf_h248_event_code, tvb, offset-2, 2, name_minor);
+            proto_item* pi = proto_tree_add_uint(package_tree, hf_h248_event_code, new_tvb, 2, 2, name_minor);
             const char* strval;
 
             if (pkg->event_names && ( strval = try_val_to_str(name_minor, pkg->event_names) )) {
@@ -2351,7 +2390,7 @@ static unsigned dissect_h248_SignalName(bool implicit_tag , tvbuff_t *tvb, unsig
         if(tree){
             package_tree = proto_item_add_subtree(actx->created_item, ett_packagename);
         }
-        proto_tree_add_uint_format(package_tree, hf_h248_pkg_name, tvb, offset-4, 2, name_major,
+        proto_tree_add_uint_format(package_tree, hf_h248_pkg_name, new_tvb, 0, 2, name_major,
             "%s (0x%04x)", val_to_str_const(0, pkg->param_names, "Unknown Package"), name_major);
 
         if (pkg->signals) {
@@ -2371,7 +2410,7 @@ static unsigned dissect_h248_SignalName(bool implicit_tag , tvbuff_t *tvb, unsig
         }
 
         {
-            proto_item* pi = proto_tree_add_uint(package_tree, hf_h248_signal_code, tvb, offset-2, 2, name_minor);
+            proto_item* pi = proto_tree_add_uint(package_tree, hf_h248_signal_code, new_tvb, 2, 2, name_minor);
             const char* strval;
 
             if (pkg->signal_names && ( strval = try_val_to_str(name_minor, pkg->signal_names) )) {
@@ -6004,6 +6043,12 @@ dissect_h248(tvbuff_t *tvb, packet_info *pinfo, proto_tree *tree, void* data _U_
     curr_info.sig = NULL;
     curr_info.stat = NULL;
     curr_info.par = NULL;
+
+    /* Do not carry decoding state over from the previous packet */
+    h248_version = 0;
+    packageandid = 0;
+    error_code = 0;
+    wild_card = 0xFF;
 
     /* Check if it is actually a text-based H.248 encoding, which we
        dissect with the "megaco" dissector in Wireshark.  (Both

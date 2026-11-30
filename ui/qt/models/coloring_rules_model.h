@@ -157,6 +157,9 @@ public:
      */
     bool writeColors(QString& err);
 
+    /** @brief The profile's coloring rules file, or else its legacy colorfilters file. @return The path. */
+    QString ownFilePath() const;
+
     /**
      * @brief Retrieves the item flags for a given index.
      * @param index The model index to query.
@@ -256,10 +259,10 @@ public:
     bool copyRow(int dst_row, int src_row);
 
 protected:
-    QList<ColoringRuleItem*> readInherited(profile_inherit_e mode) override;
-    void leavingInheritMode(profile_inherit_e mode) override;
+    QList<ColoringRuleItem*> readInherited() override;
+    void includeParentAboutToChange() override;
     QColor iconColor(const ColoringRuleItem *rule) const override { return rule->foreground_; }
-    void enteredInheritMode(profile_inherit_e mode) override;
+    void includeParentChanged() override;
 
 private:
     /**
@@ -272,13 +275,6 @@ private:
      * @return A pointer to the created GSList structure.
      */
     struct _GSList *createColorFilterList();
-
-    /**
-     * @brief Creates a GSList of color filters from rule items.
-     * @param rules The rule items.
-     * @return A pointer to the created GSList structure.
-     */
-    struct _GSList *createColorFilterList(const QList<ColoringRuleItem*> &rules);
 
     //Save off the conversation colors, do not include in dialog
     /** @brief Saved list of conversation colors (excluded from dialog). */
@@ -293,9 +289,6 @@ private:
     /** @brief List of rows currently involved in a drag-and-drop operation. */
     QList<int> dragDropRows_;
 
-    /** @brief The profile's coloring rules file, or else its legacy colorfilters file. @return The path. */
-    QString ownFilePath() const;
-
     /** @brief Whether the profile's file has rules, which an empty file may replace. @return true if so. */
     bool ownFileHasRules() const;
 
@@ -305,7 +298,7 @@ private:
     /** @brief Set if the profile has a coloring rules file. */
     bool own_file_exists_;
 
-    /** @brief The unchanged default rules, while the rules are inherited. */
+    /** @brief The unchanged default rules, while the parent profiles are included. */
     QList<ColoringRuleItem*> default_rules_;
 };
 

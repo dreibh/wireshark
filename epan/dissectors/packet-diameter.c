@@ -456,10 +456,31 @@ diameterstat_packet(void *pss, packet_info *pinfo, epan_dissect_t *edt _U_, cons
 
 /* Special decoding of some AVPs */
 
+/* Skip "name: " in a filled item label; a fake item has an empty label. */
+static char *
+diameter_label_value(char *label)
+{
+	char *p = strstr(label, ": ");
+
+	return p ? p + 2 : label;
+}
+
+/* The header fields are registered lazily (proto_register_prefix). The
+ * AVP dissectors reached through the dissector tables, for example from
+ * Exported PDU, may run before that has happened. */
+static void
+diameter_load_fields(void)
+{
+	if (hf_diameter_code <= 0)
+		proto_registrar_get_byname("diameter.code");
+}
+
 static int
 dissect_diameter_vendor_id(tvbuff_t *tvb, packet_info *pinfo _U_, proto_tree *tree, void *data _U_)
 {
 	unsigned offset = 0;
+
+	diameter_load_fields();
 
 	proto_tree_add_item(tree, hf_diameter_vendor_id, tvb, 0, 4, ENC_BIG_ENDIAN);
 
@@ -472,7 +493,7 @@ dissect_diameter_session_id(tvbuff_t *tvb, packet_info *pinfo _U_, proto_tree *t
 {
 	int length = tvb_reported_length(tvb);
 
-	if (gbl_diameter_session_imsi) {
+	if (gbl_diameter_session_imsi && data) {
 		diam_sub_dis_t *diam_sub_dis = (diam_sub_dis_t*)data;
 		diam_sub_dis->session_id = (const char *)tvb_get_string_enc(pinfo->pool, tvb, 0, length, ENC_UTF_8|ENC_BIG_ENDIAN);
 	}
@@ -500,6 +521,8 @@ dissect_diameter_3gpp_crbn(tvbuff_t *tvb, packet_info *pinfo, proto_tree *tree _
 	int length = tvb_reported_length(tvb);
 	diam_sub_dis_t *diam_sub_dis_inf = (diam_sub_dis_t*)data;
 
+	if (!diam_sub_dis_inf)
+		return 0;
 	add_group_str(pinfo, diam_sub_dis_inf, "CRBN=%s", tvb_get_string_enc(pinfo->pool, tvb, 0, length, ENC_UTF_8|ENC_BIG_ENDIAN));
 	return length;
 }
@@ -527,7 +550,7 @@ dissect_diameter_3gpp2_exp_res(tvbuff_t *tvb, packet_info *pinfo, proto_tree *tr
 		pi = proto_tree_add_item(tree, hf_diameter_3gpp2_exp_res, tvb, 0, 4, ENC_BIG_ENDIAN);
 		diam_sub_dis->avp_str = (char *)wmem_alloc(pinfo->pool, ITEM_LABEL_LENGTH+1);
 		proto_item_fill_label(PITEM_FINFO(pi), diam_sub_dis->avp_str, NULL);
-		diam_sub_dis->avp_str = strstr(diam_sub_dis->avp_str,": ")+2;
+		diam_sub_dis->avp_str = diameter_label_value(diam_sub_dis->avp_str);
 	}
 
 	return 4;
@@ -542,7 +565,7 @@ dissect_diameter_other_vendor_exp_res(diam_ctx_t *c, tvbuff_t *tvb, proto_tree *
 		pi = proto_tree_add_item(tree, hf_diameter_other_vendor_exp_res, tvb, 0, 4, ENC_BIG_ENDIAN);
 		diam_sub_dis->avp_str = (char *)wmem_alloc(c->pinfo->pool, ITEM_LABEL_LENGTH+1);
 		proto_item_fill_label(PITEM_FINFO(pi), diam_sub_dis->avp_str, NULL);
-		diam_sub_dis->avp_str = strstr(diam_sub_dis->avp_str,": ")+2;
+		diam_sub_dis->avp_str = diameter_label_value(diam_sub_dis->avp_str);
 	}
 }
 
@@ -554,6 +577,7 @@ dissect_diameter_base_framed_ipv6_prefix(tvbuff_t *tvb, packet_info *pinfo, prot
 	uint32_t prefix_len, prefix_len_bytes;
 	proto_item *pi;
 
+	diameter_load_fields();
 	proto_tree_add_item(tree, hf_framed_ipv6_prefix_reserved, tvb, 0, 1, ENC_BIG_ENDIAN);
 	pi = proto_tree_add_item_ret_uint(tree, hf_framed_ipv6_prefix_length, tvb, 1, 1, ENC_BIG_ENDIAN, &prefix_len);
 
@@ -579,7 +603,8 @@ dissect_diameter_base_framed_ipv6_prefix(tvbuff_t *tvb, packet_info *pinfo, prot
 			value.bytes[prefix_len_bytes - 1] &= (uint8_t)(0xff << (8 - (prefix_len % 8)));
 		proto_tree_add_ipv6(tree, hf_framed_ipv6_prefix_ipv6, tvb, 2, prefix_len_bytes, &value);
 		set_address(&addr, AT_IPv6, 16, value.bytes);
-		diam_sub_dis->avp_str = wmem_strdup_printf(pinfo->pool, "%s/%u", address_to_str(pinfo->pool, &addr), prefix_len);
+		if (diam_sub_dis)
+			diam_sub_dis->avp_str = wmem_strdup_printf(pinfo->pool, "%s/%u", address_to_str(pinfo->pool, &addr), prefix_len);
 	}
 
 	return prefix_len_bytes+2;
@@ -678,7 +703,9 @@ dissect_diameter_mip6_feature_vector(tvbuff_t *tvb, packet_info *pinfo _U_, prot
 
 	uint32_t application_id = 0;
 	diam_sub_dis_t *diam_sub_dis_inf = (diam_sub_dis_t*)data;
-	DISSECTOR_ASSERT(diam_sub_dis_inf);
+	if (!diam_sub_dis_inf)
+		return 0;
+	diameter_load_fields();
 
 	application_id = diam_sub_dis_inf->application_id;
 
@@ -709,6 +736,10 @@ dissect_diameter_result_code(tvbuff_t *tvb, packet_info *pinfo _U_, proto_tree *
 	diam_sub_dis_t *diam_sub_dis_inf = (diam_sub_dis_t*)data;
 	uint32_t result_code;
 
+	if (!diam_sub_dis_inf)
+		return 0;
+	diameter_load_fields();
+
 	if (!diam_sub_dis_inf->dis_gouped) {
 		// Do not check length. This is done in function "unsigned32_avp"
 		pi = proto_tree_add_item(tree, hf_diameter_result_code_cmd_level, tvb, 0, 4, ENC_BIG_ENDIAN);
@@ -737,6 +768,8 @@ dissect_diameter_cc_total_octets(tvbuff_t *tvb, packet_info *pinfo, proto_tree *
 {
 	uint64_t total_octets = tvb_get_uint64(tvb, 0, ENC_BIG_ENDIAN);
 	diam_sub_dis_t *diam_sub_dis_inf = (diam_sub_dis_t*)data;
+	if (!diam_sub_dis_inf)
+		return 0;
 	add_group_str(pinfo, diam_sub_dis_inf, "Total-Octets=%" PRIu64, total_octets);
 
 	return 8;
@@ -748,6 +781,8 @@ dissect_diameter_rating_group(tvbuff_t *tvb, packet_info *pinfo, proto_tree *tre
 {
 	uint32_t rg = tvb_get_uint32(tvb, 0, ENC_BIG_ENDIAN);
 	diam_sub_dis_t *diam_sub_dis_inf = (diam_sub_dis_t*)data;
+	if (!diam_sub_dis_inf)
+		return 0;
 	add_group_str(pinfo, diam_sub_dis_inf, "RG=%u", rg);
 
 	return 4;
@@ -759,6 +794,8 @@ dissect_diameter_subscription_id(tvbuff_t *tvb _U_, packet_info *pinfo _U_, prot
 {
 	/* Just reset our global subscription-id-type variable */
 	diam_sub_dis_t *diam_sub_dis_inf = (diam_sub_dis_t*)data;
+	if (!diam_sub_dis_inf)
+		return 0;
 	diam_sub_dis_inf->subscription_id_type = SUBSCRIPTION_ID_TYPE_UNKNOWN;
 
 	return 0;
@@ -769,6 +806,8 @@ static int
 dissect_diameter_subscription_id_type(tvbuff_t *tvb, packet_info *pinfo _U_, proto_tree *tree _U_, void *data)
 {
 	diam_sub_dis_t *diam_sub_dis_inf = (diam_sub_dis_t*)data;
+	if (!diam_sub_dis_inf)
+		return 0;
 	diam_sub_dis_inf->subscription_id_type = tvb_get_ntohl(tvb, 0);
 
 	return 0;
@@ -780,8 +819,12 @@ dissect_diameter_subscription_id_data(tvbuff_t *tvb, packet_info *pinfo, proto_t
 {
 	uint32_t str_len;
 	diam_sub_dis_t *diam_sub_dis_inf = (diam_sub_dis_t*)data;
-	uint32_t subscription_id_type = diam_sub_dis_inf->subscription_id_type;
+	uint32_t subscription_id_type;
 	const char *id_data = NULL;
+
+	if (!diam_sub_dis_inf)
+		return 0;
+	subscription_id_type = diam_sub_dis_inf->subscription_id_type;
 
 	switch (subscription_id_type) {
 	case SUBSCRIPTION_ID_TYPE_IMSI:
@@ -808,6 +851,8 @@ dissect_diameter_user_equipment_info(tvbuff_t *tvb _U_, packet_info *pinfo _U_, 
 {
 	/* Just reset our global subscription-id-type variable */
 	diam_sub_dis_t *diam_sub_dis_inf = (diam_sub_dis_t*)data;
+	if (!diam_sub_dis_inf)
+		return 0;
 	diam_sub_dis_inf->user_equipment_info_type = USER_EQUIPMENT_INFO_TYPE_UNKNOWN;
 
 	return 0;
@@ -819,6 +864,8 @@ static int
 dissect_diameter_user_equipment_info_type(tvbuff_t *tvb, packet_info *pinfo _U_, proto_tree *tree _U_, void *data)
 {
 	diam_sub_dis_t *diam_sub_dis_inf = (diam_sub_dis_t*)data;
+	if (!diam_sub_dis_inf)
+		return 0;
 	diam_sub_dis_inf->user_equipment_info_type = tvb_get_ntohl(tvb, 0);
 
 	return 0;
@@ -831,7 +878,12 @@ dissect_diameter_user_equipment_info_value(tvbuff_t *tvb, packet_info *pinfo, pr
 {
 	uint32_t len;
 	diam_sub_dis_t *diam_sub_dis_inf = (diam_sub_dis_t*)data;
-	uint32_t user_equipment_info_type = diam_sub_dis_inf->user_equipment_info_type;
+	uint32_t user_equipment_info_type;
+
+	if (!diam_sub_dis_inf)
+		return 0;
+	diameter_load_fields();
+	user_equipment_info_type = diam_sub_dis_inf->user_equipment_info_type;
 
 	switch (user_equipment_info_type) {
 	case USER_EQUIPMENT_INFO_TYPE_IMEISV:
@@ -1214,7 +1266,7 @@ address_rfc_avp(diam_ctx_t *c, diam_avp_t *a, tvbuff_t *tvb, diam_sub_dis_t *dia
 	if (c->tree) {
 		label = (char *)wmem_alloc(c->pinfo->pool, ITEM_LABEL_LENGTH+1);
 		proto_item_fill_label(PITEM_FINFO(pi), label, NULL);
-		label = strstr(label,": ")+2;
+		label = diameter_label_value(label);
 	}
 
 	return label;
@@ -1261,7 +1313,7 @@ time_avp(diam_ctx_t *c, diam_avp_t *a, tvbuff_t *tvb, diam_sub_dis_t *diam_sub_d
 		label = (char *)wmem_alloc(c->pinfo->pool, ITEM_LABEL_LENGTH+1);
 		pi = proto_tree_add_item(c->tree, (a->hf_value), tvb, 0, 4, ENC_TIME_SECS_NTP|ENC_BIG_ENDIAN);
 		proto_item_fill_label(PITEM_FINFO(pi), label, NULL);
-		label = strstr(label,": ")+2;
+		label = diameter_label_value(label);
 	}
 
 	return label;
@@ -1295,7 +1347,7 @@ address_radius_avp(diam_ctx_t *c, diam_avp_t *a, tvbuff_t *tvb, diam_sub_dis_t *
 	if (c->tree) {
 		label = (char *)wmem_alloc(c->pinfo->pool, ITEM_LABEL_LENGTH+1);
 		proto_item_fill_label(PITEM_FINFO(pi), label, NULL);
-		label = strstr(label,": ")+2;
+		label = diameter_label_value(label);
 	}
 
 	return label;
@@ -1310,7 +1362,7 @@ simple_avp(diam_ctx_t *c, diam_avp_t *a, tvbuff_t *tvb, diam_sub_dis_t *diam_sub
 		proto_item *pi = proto_tree_add_item(c->tree,a->hf_value,tvb,0,tvb_reported_length(tvb),ENC_BIG_ENDIAN);
 		label = (char *)wmem_alloc(c->pinfo->pool, ITEM_LABEL_LENGTH+1);
 		proto_item_fill_label(PITEM_FINFO(pi), label, NULL);
-		label = strstr(label,": ")+2;
+		label = diameter_label_value(label);
 	}
 
 	return label;
@@ -1325,7 +1377,7 @@ utf8_avp(diam_ctx_t *c, diam_avp_t *a, tvbuff_t *tvb, diam_sub_dis_t *diam_sub_d
 		proto_item *pi = proto_tree_add_item(c->tree,a->hf_value,tvb,0,tvb_reported_length(tvb),ENC_UTF_8|ENC_BIG_ENDIAN);
 		label = (char *)wmem_alloc(c->pinfo->pool, ITEM_LABEL_LENGTH+1);
 		proto_item_fill_label(PITEM_FINFO(pi), label, NULL);
-		label = strstr(label,": ")+2;
+		label = diameter_label_value(label);
 	}
 
 	return label;
@@ -1344,7 +1396,7 @@ integer32_avp(diam_ctx_t *c, diam_avp_t *a, tvbuff_t *tvb, diam_sub_dis_t *diam_
 			pi= proto_tree_add_item(c->tree, a->hf_value, tvb, 0, length, ENC_BIG_ENDIAN);
 			label = (char *)wmem_alloc(c->pinfo->pool, ITEM_LABEL_LENGTH+1);
 			proto_item_fill_label(PITEM_FINFO(pi), label, NULL);
-			label = strstr(label,": ")+2;
+			label = diameter_label_value(label);
 		}
 	}
 	else {
@@ -1372,7 +1424,7 @@ integer64_avp(diam_ctx_t *c, diam_avp_t *a, tvbuff_t *tvb, diam_sub_dis_t *diam_
 			pi= proto_tree_add_item(c->tree, a->hf_value, tvb, 0, length, ENC_BIG_ENDIAN);
 			label = (char *)wmem_alloc(c->pinfo->pool, ITEM_LABEL_LENGTH+1);
 			proto_item_fill_label(PITEM_FINFO(pi), label, NULL);
-			label = strstr(label,": ")+2;
+			label = diameter_label_value(label);
 		}
 	}
 	else {
@@ -1400,7 +1452,7 @@ unsigned32_avp(diam_ctx_t *c, diam_avp_t *a, tvbuff_t *tvb, diam_sub_dis_t *diam
 			diam_sub_dis_inf->item = pi = proto_tree_add_item(c->tree, a->hf_value, tvb, 0, length, ENC_BIG_ENDIAN);
 			label = (char *)wmem_alloc(c->pinfo->pool, ITEM_LABEL_LENGTH+1);
 			proto_item_fill_label(PITEM_FINFO(pi), label, NULL);
-			label = strstr(label,": ")+2;
+			label = diameter_label_value(label);
 		}
 	}
 	else {
@@ -1428,7 +1480,7 @@ unsigned64_avp(diam_ctx_t *c, diam_avp_t *a, tvbuff_t *tvb, diam_sub_dis_t *diam
 			diam_sub_dis_inf->item = pi = proto_tree_add_item(c->tree, a->hf_value, tvb, 0, length, ENC_BIG_ENDIAN);
 			label = (char *)wmem_alloc(c->pinfo->pool, ITEM_LABEL_LENGTH+1);
 			proto_item_fill_label(PITEM_FINFO(pi), label, NULL);
-			label = strstr(label,": ")+2;
+			label = diameter_label_value(label);
 		}
 	}
 	else {
@@ -1456,7 +1508,7 @@ float32_avp(diam_ctx_t *c, diam_avp_t *a, tvbuff_t *tvb, diam_sub_dis_t *diam_su
 			pi= proto_tree_add_item(c->tree,a->hf_value, tvb, 0, length, ENC_BIG_ENDIAN);
 			label = (char *)wmem_alloc(c->pinfo->pool, ITEM_LABEL_LENGTH+1);
 			proto_item_fill_label(PITEM_FINFO(pi), label, NULL);
-			label = strstr(label,": ")+2;
+			label = diameter_label_value(label);
 		}
 	}
 	else {
@@ -1484,7 +1536,7 @@ float64_avp(diam_ctx_t *c, diam_avp_t *a, tvbuff_t *tvb, diam_sub_dis_t *diam_su
 			pi= proto_tree_add_item(c->tree, a->hf_value, tvb, 0, length, ENC_BIG_ENDIAN);
 			label = (char *)wmem_alloc(c->pinfo->pool, ITEM_LABEL_LENGTH+1);
 			proto_item_fill_label(PITEM_FINFO(pi), label, NULL);
-			label = strstr(label,": ")+2;
+			label = diameter_label_value(label);
 		}
 	}
 	else {
@@ -1570,6 +1622,20 @@ static int * const diameter_flags_fields[] = {
 	NULL
 };
 
+/* Find the latest request with these identifiers at or before the frame in
+ * the last key element. */
+static diameter_req_ans_pair_t *
+diameter_find_request(wmem_tree_t *pdus_tree, wmem_tree_key_t *key, uint32_t hop_by_hop_id, uint32_t end_to_end_id)
+{
+	diameter_req_ans_pair_t *pair;
+
+	pair = (diameter_req_ans_pair_t *)wmem_tree_lookup32_array_le(pdus_tree, key);
+	/* A less-or-equal lookup can land on other identifiers. */
+	if (pair && (pair->hop_by_hop_id != hop_by_hop_id || pair->end_to_end_id != end_to_end_id))
+		return NULL;
+	return pair;
+}
+
 static int
 dissect_diameter_common(tvbuff_t *tvb, packet_info *pinfo, proto_tree *tree, void *data _U_)
 {
@@ -1582,12 +1648,12 @@ dissect_diameter_common(tvbuff_t *tvb, packet_info *pinfo, proto_tree *tree, voi
 	int offset;
 	const char *cmd_str;
 	uint32_t cmd;
-	uint32_t hop_by_hop_id, end_to_end_id;
+	uint32_t hop_by_hop_id, end_to_end_id, frame_key;
 	conversation_t *conversation;
 	diameter_conv_info_t *diameter_conv_info;
 	diameter_req_ans_pair_t *diameter_pair = NULL;
 	wmem_tree_t *pdus_tree;
-	wmem_tree_key_t key[3];
+	wmem_tree_key_t key[4];
 	proto_item *it;
 	nstime_t ns;
 	diam_sub_dis_t *diam_sub_dis_inf = wmem_new0(pinfo->pool, diam_sub_dis_t);
@@ -1672,8 +1738,14 @@ dissect_diameter_common(tvbuff_t *tvb, packet_info *pinfo, proto_tree *tree, voi
 	key[0].key = &hop_by_hop_id;
 	key[1].length = 1;
 	key[1].key = &end_to_end_id;
-	key[2].length = 0;
-	key[2].key = NULL;
+	/* The frame number is part of the key, so that a request or answer
+	 * is matched with the same frame on every pass, even when the
+	 * hop-by-hop and end-to-end identifiers are reused. */
+	frame_key = pinfo->num;
+	key[2].length = 1;
+	key[2].key = &frame_key;
+	key[3].length = 0;
+	key[3].key = NULL;
 
 	if (!pinfo->fd->visited) {
 		if (flags_bits & DIAM_FLAGS_R) {
@@ -1689,8 +1761,8 @@ dissect_diameter_common(tvbuff_t *tvb, packet_info *pinfo, proto_tree *tree, voi
 			diameter_pair->req_time = pinfo->abs_ts;
 			wmem_tree_insert32_array(pdus_tree, key, (void *)diameter_pair);
 		} else {
-			/* This is a answer */
-			diameter_pair = (diameter_req_ans_pair_t *)wmem_tree_lookup32_array(pdus_tree, key);
+			/* This is a answer, use the latest request up to this frame */
+			diameter_pair = diameter_find_request(pdus_tree, key, hop_by_hop_id, end_to_end_id);
 
 			/* Request should be earlier in the trace than this answer. */
 			if (diameter_pair && !diameter_pair->ans_frame && diameter_pair->req_frame < pinfo->num) {
@@ -1698,7 +1770,7 @@ dissect_diameter_common(tvbuff_t *tvb, packet_info *pinfo, proto_tree *tree, voi
 			}
 		}
 	} else {
-		diameter_pair = (diameter_req_ans_pair_t *)wmem_tree_lookup32_array(pdus_tree, key);
+		diameter_pair = diameter_find_request(pdus_tree, key, hop_by_hop_id, end_to_end_id);
 	}
 
 	if (!diameter_pair) {

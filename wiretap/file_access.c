@@ -20,6 +20,7 @@
 #include <wsutil/file_util.h>
 #include <wsutil/file_compressed.h>
 #include <wsutil/tempfile.h>
+#include <wsutil/please_report_bug.h>
 #ifdef HAVE_PLUGINS
 #include <wsutil/plugins.h>
 #endif
@@ -755,6 +756,35 @@ try_one_open(wtap *wth, const struct open_info *candidate, int *err, char **err_
 	 * It's ok for this to copy a NULL.
 	 */
 	wth->wslua_data = candidate->wslua_data;
+
+	/* We don't require that an open routine ensure that *err
+	 * be non-zero before returning WTAP_OPEN_NOT_MINE; they
+	 * may be returning WTAP_OPEN_NOT_MINE because they tried
+	 * reading something from the beginning of the file, but
+	 * failed becasue the file wasn't large enough to contain
+	 * it, so *err would be WTAP_ERR_SHORT_READ.
+	 *
+	 * So reset *err; don't let the next routine take a leftover
+	 * error for one of its own.
+	 */
+	*err = 0;
+
+	/* Clear *err_info as well. No routine should return
+	 * WTAP_OPEN_NOT_MINE as a result of anything that's
+	 * a hard error of the sort that would call for an
+	 * information string.
+	 *
+	 * We know this from a buggy routine, so don't free err_info
+	 * in case it's a stale pointer too. A leak is better than a
+	 * double-free.
+	 *
+	 * XXX - should we save the return value of the open routine,
+	 * and then, after it returns, check to make sure it didn't
+	 * set *err to anything other than WTAP_ERR_SHORT_READ, and
+	 * to make sure that it didn't set *err_info, and report that,
+	 * to indicate that the open routine may have a bug?
+	 */
+	*err_info = NULL;
 
 	return candidate->open_routine(wth, err, err_info);
 }

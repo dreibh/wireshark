@@ -94,6 +94,7 @@ static int ett_block;
 static int ett_blocks;
 
 static expert_field ei_retransmitted;
+static expert_field ei_coap_length_too_large;
 
 static COAP_COMMON_LIST_T(dissect_coap_hf);
 
@@ -446,9 +447,15 @@ find_or_create_conversation_noaddrb(packet_info *pinfo, bool request)
 	return conv;
 }
 
-static int
+static unsigned
 coap_get_opt_uint(tvbuff_t *tvb, int offset, int length)
 {
+	if (length > 4) {
+		/* Longer than any defined uint option: use the four
+		 * low-order bytes, the value is in network byte order. */
+		offset += length - 4;
+		length = 4;
+	}
 	switch (length) {
 	case 0:
 		return 0;
@@ -461,7 +468,7 @@ coap_get_opt_uint(tvbuff_t *tvb, int offset, int length)
 	case 4:
 		return (unsigned)tvb_get_ntohl(tvb, offset);
 	default:
-		return -1;
+		return 0;
 	}
 }
 
@@ -1123,7 +1130,7 @@ dissect_coap_options_main(tvbuff_t *tvb, packet_info *pinfo, proto_tree *coap_tr
 		break;
 	case COAP_OPT_SIZE2:
 		dissect_coap_opt_uint(tvb, item, subtree, offset,
-		    opt_length, dissect_hf->hf.opt_block_size);
+		    opt_length, dissect_hf->hf.opt_size2);
 		break;
 	case COAP_OPT_OCF_CONTENT:
 		dissect_coap_opt_ocf_version(tvb, item, subtree, offset,
@@ -1282,10 +1289,18 @@ dissect_coap_payload(tvbuff_t *tvb, packet_info *pinfo, proto_tree *coap_tree, p
 	if (result == 0) {
 		/*
 		 * That either failed or we didn't try it.
-		 * Now try the regular media type table.
+		 * Now try the regular media type table. It is keyed by the
+		 * media type without its parameters, which are passed on
+		 * in the media_str of the content info.
 		 */
+		const char *media_type = coap_ctype_str_dis;
+		const char *params = strchr(coap_ctype_str_dis, ';');
+		if (params) {
+			media_type = wmem_strndup(pinfo->pool, coap_ctype_str_dis, params - coap_ctype_str_dis);
+			content_info.media_str = params + 1;
+		}
 		dissector_try_string_with_data(media_type_dissector_table,
-		    coap_ctype_str_dis, payload_tvb, pinfo, parent_tree, true,
+		    media_type, payload_tvb, pinfo, parent_tree, true,
 		    &content_info);
 	}
 	if (coinfo->object_security && !oscore) {
@@ -1294,7 +1309,7 @@ dissect_coap_payload(tvbuff_t *tvb, packet_info *pinfo, proto_tree *coap_tree, p
 	}
 }
 
-static uint32_t
+static uint64_t
 coap_frame_length(tvbuff_t *tvb, unsigned offset, int *size)
 {
 	/*
@@ -1326,8 +1341,18 @@ coap_frame_length(tvbuff_t *tvb, unsigned offset, int *size)
 			return 0;
 		}
 		*size = 5;
-		return tvb_get_ntohl(tvb, offset + 1) + 65805;
+		/* 32 bit length plus 65805 does not fit in 32 bits */
+		return tvb_get_ntohl(tvb, offset + 1) + UINT64_C(65805);
 	}
+}
+
+/* Block transfers between the same addresses are told apart by the
+ * resource and the direction of the block option */
+static uint32_t
+coap_block_id(packet_info *pinfo, coap_info *coinfo)
+{
+	char *uri = wmem_strdup_printf(pinfo->pool, "%s%s", wmem_strbuf_get_str(coinfo->uri_host_strbuf), wmem_strbuf_get_str(coinfo->uri_path_strbuf));
+	return g_str_hash(uri) + coinfo->block_option;
 }
 
 static int
@@ -1344,6 +1369,7 @@ dissect_coap_message(tvbuff_t *tvb, packet_info *pinfo, proto_tree *parent_tree,
 	uint8_t           code_class;
 	uint32_t          mid = 0;
 	unsigned          coap_length;
+	uint64_t          frame_length;
 	char             *coap_token_str;
 	coap_info        *coinfo;
 	conversation_t   *conversation;
@@ -1385,7 +1411,7 @@ dissect_coap_message(tvbuff_t *tvb, packet_info *pinfo, proto_tree *parent_tree,
 	coap_length = tvb_reported_length(tvb);
 	if (parent_protocol == PARENT_TCP_TLS) {
 		token_len = tvb_get_uint8(tvb, offset) & 0xf;
-		coap_length = coap_frame_length(tvb, offset, &length_size);
+		frame_length = coap_frame_length(tvb, offset, &length_size);
 		if (length_size < 0) {
 			pinfo->desegment_offset = offset;
 			pinfo->desegment_len = DESEGMENT_ONE_MORE_SEGMENT;
@@ -1396,7 +1422,14 @@ dissect_coap_message(tvbuff_t *tvb, packet_info *pinfo, proto_tree *parent_tree,
 		 * (1 to 4 bytes), the Code (1 byte) and token length (normally 0 to 8
 		 * bytes), plus everything afterwards.
 		 */
-		coap_length += 1 + token_len + length_size;
+		frame_length += 1 + token_len + length_size;
+		if (frame_length > UINT32_MAX) {
+			/* Does not fit in the 32 bit length used below */
+			col_set_str(pinfo->cinfo, COL_PROTOCOL, "CoAP");
+			proto_tree_add_expert_remaining(parent_tree, pinfo, &ei_coap_length_too_large, tvb, offset);
+			return tvb_captured_length(tvb);
+		}
+		coap_length = (unsigned)frame_length;
 		if (coap_length > tvb_reported_length_remaining(tvb, offset)) {
 			pinfo->desegment_offset = offset;
 			pinfo->desegment_len = coap_length - tvb_reported_length_remaining(tvb, offset);
@@ -1472,9 +1505,9 @@ dissect_coap_message(tvbuff_t *tvb, packet_info *pinfo, proto_tree *parent_tree,
 	coap_token_str = NULL;
 
 	if (token_len > 0) {
-		/* This has to be file scope as the token string is stored in the map
-		 * for conversation lookup */
-		coap_token_str = tvb_bytes_to_str_punct(wmem_file_scope(), tvb, offset, token_len, ' ');
+		/* Only a copy made when a transaction is inserted in the map
+		 * is file scope, so that re-dissection does not grow it */
+		coap_token_str = tvb_bytes_to_str_punct(pinfo->pool, tvb, offset, token_len, ' ');
 		proto_tree_add_item(coap_tree, hf_coap_token,
 				    tvb, offset, token_len, ENC_NA);
 		offset += token_len;
@@ -1483,7 +1516,7 @@ dissect_coap_message(tvbuff_t *tvb, packet_info *pinfo, proto_tree *parent_tree,
 		coap_trans_key = coap_token_str;
 	} else {
 		/* Use the message id for transaction key */
-		coap_trans_key = wmem_strdup_printf(wmem_file_scope(), "%u", mid);
+		coap_trans_key = wmem_strdup_printf(pinfo->pool, "%u", mid);
 	}
 
 	/* process options */
@@ -1510,6 +1543,17 @@ dissect_coap_message(tvbuff_t *tvb, packet_info *pinfo, proto_tree *parent_tree,
 		/* Try and look up a matching token. If it's the first
 		 * sight of a request, there shouldn't be one */
 		coap_trans = (coap_transaction *)wmem_map_lookup(ccinfo->messages, coap_trans_key);
+		if (coap_trans && PINFO_FD_VISITED(pinfo) && (code_class >= 2) && (code_class <= 5)) {
+			/* The transaction may have been created by a request that
+			 * comes after this response. Use it only if the first pass
+			 * matched this response to it. */
+			coap_request_response *rr = (coap_request_response *)wmem_map_lookup(coap_trans->req_rsp, GINT_TO_POINTER(mid));
+			if (!rr ||
+			    !((rr->req_frame != 0 && rr->req_frame < pinfo->num) ||
+			      (rr->rsp_frame != 0 && rr->rsp_frame <= pinfo->num))) {
+				coap_trans = NULL;
+			}
+		}
 		if (!coap_trans) {
 			if ((!PINFO_FD_VISITED(pinfo)) && (code_class == 0)) {
 				/* New request - log it */
@@ -1534,8 +1578,11 @@ dissect_coap_message(tvbuff_t *tvb, packet_info *pinfo, proto_tree *parent_tree,
 					if (coinfo->oscore_info->piv) {
 						coap_trans->oscore_info->request_piv = (uint8_t *) wmem_memdup(wmem_file_scope(), coinfo->oscore_info->request_piv, coinfo->oscore_info->request_piv_len);
 					}
+					/* piv points into pinfo->pool memory */
+					coap_trans->oscore_info->piv = NULL;
+					coap_trans->oscore_info->piv_len = 0;
 				}
-				wmem_map_insert(ccinfo->messages, coap_trans_key, (void *)coap_trans);
+				wmem_map_insert(ccinfo->messages, wmem_strdup(wmem_file_scope(), coap_trans_key), (void *)coap_trans);
 			}
 		} else {
 			if ((code_class >= 2) && (code_class <= 5)) {
@@ -1602,7 +1649,7 @@ dissect_coap_message(tvbuff_t *tvb, packet_info *pinfo, proto_tree *parent_tree,
 			proto_item_set_generated(pi);
 
 			fragment_head *frag_msg = fragment_add_seq_check(&coap_block_reassembly_table, tvb, offset,
-									 pinfo, 0, NULL, coinfo->block_number,
+									 pinfo, coap_block_id(pinfo, coinfo), NULL, coinfo->block_number,
 									 coap_length - offset, coinfo->block_mflag);
 			payload_tvb = process_reassembled_data(tvb, offset, pinfo, "Reassembled CoAP blocks",
 								      frag_msg, &coap_block_frag_items, NULL, coap_tree);
@@ -1865,6 +1912,10 @@ proto_register_coap(void)
 		{ &ei_retransmitted,
 		  { "coap.retransmitted", PI_SEQUENCE, PI_NOTE,
 		    "Retransmitted", EXPFILL }
+		},
+		{ &ei_coap_length_too_large,
+		  { "coap.length_too_large", PI_MALFORMED, PI_ERROR,
+		    "Message length too large", EXPFILL }
 		},
 		COAP_COMMON_EI_LIST(dissect_coap_hf, "coap")
 	};

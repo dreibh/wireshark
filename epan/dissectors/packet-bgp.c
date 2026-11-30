@@ -8170,12 +8170,21 @@ static int decode_bgp_mup_nlri(proto_tree *tree, tvbuff_t *tvb, unsigned offset,
 
 
 /*
+ * Decide the add-path heuristic once per MP_REACH/MP_UNREACH attribute
+ * instead of once per NLRI, each run walks all the remaining NLRI.
+ * add_path points to -1 (not decided yet), 0 or 1; NULL means no caching.
+ */
+#define BGP_ADD_PATH_ONCE(cache, expr) \
+    (((cache) != NULL && *(cache) >= 0) ? *(cache) : \
+     ((cache) != NULL ? (*(cache) = ((expr) ? 1 : 0)) : (expr)))
+
+/*
  * Decode a multiprotocol prefix
  */
 static int
 decode_prefix_MP(proto_tree *tree, int hf_path_id, int hf_addr4, int hf_addr6,
                  uint16_t afi, uint8_t safi, int tlen, tvbuff_t *tvb, unsigned offset,
-                 const char *tag, packet_info *pinfo)
+                 const char *tag, packet_info *pinfo, int *add_path)
 {
     int                 start_offset = offset;
     proto_item          *ti;
@@ -8215,7 +8224,7 @@ decode_prefix_MP(proto_tree *tree, int hf_path_id, int hf_addr4, int hf_addr6,
                 end = offset + tlen;
 
                 /* Heuristic to detect if IPv4 prefix are using Path Identifiers */
-                if( detect_add_path_prefix4(tvb, offset, end) ) {
+                if (BGP_ADD_PATH_ONCE(add_path, detect_add_path_prefix4(tvb, offset, end))) {
                     /* IPv4 prefixes with Path Id */
                     total_length = decode_path_prefix4(tree, pinfo, hf_path_id, hf_addr4, tvb, offset, tag);
                 } else {
@@ -8228,7 +8237,7 @@ decode_prefix_MP(proto_tree *tree, int hf_path_id, int hf_addr4, int hf_addr6,
             case SAFNUM_MPLS_LABEL:
                 end = offset + tlen;
                 /* Heuristic to detect if IPv4 prefix are using Path Identifiers */
-                if( detect_add_path_prefix46(tvb, offset, end, 255) ) {
+                if (BGP_ADD_PATH_ONCE(add_path, detect_add_path_prefix46(tvb, offset, end, 255))) {
                     /* snarf path identifier */
                     path_identifier = tvb_get_ntohl(tvb, offset);
                     offset += 4;
@@ -8395,7 +8404,7 @@ decode_prefix_MP(proto_tree *tree, int hf_path_id, int hf_addr4, int hf_addr6,
             case SAFNUM_LAB_VPNUNIMULC:
                 end = offset + tlen;
                 /* Heuristic to detect if IPv4 prefix are using Path Identifiers */
-                if (detect_add_path_prefix46(tvb, offset, end, 255)) {
+                if (BGP_ADD_PATH_ONCE(add_path, detect_add_path_prefix46(tvb, offset, end, 255))) {
                     /* snarf path identifier */
                     offset += 4;
                     total_length += 4;
@@ -8448,7 +8457,7 @@ decode_prefix_MP(proto_tree *tree, int hf_path_id, int hf_addr4, int hf_addr6,
             case SAFNUM_BGP_MUP:
                 end = offset + tlen;
                 /* Heuristic to detect if BGP-MUP NLRI are using Path Identifiers */
-                if (detect_add_path_bgp_mup(tvb, offset, end)) {
+                if (BGP_ADD_PATH_ONCE(add_path, detect_add_path_bgp_mup(tvb, offset, end))) {
                     /* snarf path identifier */
                     proto_tree_add_item(tree, hf_path_id, tvb, offset, 4, ENC_BIG_ENDIAN);
                     offset += 4;
@@ -8477,7 +8486,7 @@ decode_prefix_MP(proto_tree *tree, int hf_path_id, int hf_addr4, int hf_addr6,
                 end = offset + tlen;
 
                 /* Heuristic to detect if IPv6 prefix are using Path Identifiers */
-                if( detect_add_path_prefix6(tvb, offset, end) ) {
+                if (BGP_ADD_PATH_ONCE(add_path, detect_add_path_prefix6(tvb, offset, end))) {
                     /* IPv6 prefixes with Path Id */
                     total_length = decode_path_prefix6(tree, pinfo, hf_path_id, hf_addr6, tvb, offset, tag);
                 } else {
@@ -8490,7 +8499,7 @@ decode_prefix_MP(proto_tree *tree, int hf_path_id, int hf_addr4, int hf_addr6,
             case SAFNUM_MPLS_LABEL:
                 end = offset + tlen;
                 /* Heuristic to detect if IPv6 prefix are using Path Identifiers */
-                if( detect_add_path_prefix46(tvb, offset, end, 255) ) {
+                if (BGP_ADD_PATH_ONCE(add_path, detect_add_path_prefix46(tvb, offset, end, 255))) {
                     /* snarf path identifier */
                     path_identifier = tvb_get_ntohl(tvb, offset);
                     offset += 4;
@@ -8603,7 +8612,7 @@ decode_prefix_MP(proto_tree *tree, int hf_path_id, int hf_addr4, int hf_addr6,
             case SAFNUM_BGP_MUP:
                 end = offset + tlen;
                 /* Heuristic to detect if BGP-MUP NLRI are using Path Identifiers */
-                if (detect_add_path_bgp_mup(tvb, offset, end)) {
+                if (BGP_ADD_PATH_ONCE(add_path, detect_add_path_bgp_mup(tvb, offset, end))) {
                     /* snarf path identifier */
                     proto_tree_add_item(tree, hf_path_id, tvb, offset, 4, ENC_BIG_ENDIAN);
                     offset += 4;
@@ -8619,7 +8628,7 @@ decode_prefix_MP(proto_tree *tree, int hf_path_id, int hf_addr4, int hf_addr6,
             case SAFNUM_LAB_VPNUNIMULC:
                 end = offset + tlen;
                 /* Heuristic to detect if IPv6 prefix are using Path Identifiers */
-                if (detect_add_path_prefix46(tvb, offset, end, 255)) {
+                if (BGP_ADD_PATH_ONCE(add_path, detect_add_path_prefix46(tvb, offset, end, 255))) {
                     /* snarf path identifier */
                     offset += 4;
                     total_length += 4;
@@ -8700,12 +8709,18 @@ decode_prefix_MP(proto_tree *tree, int hf_path_id, int hf_addr4, int hf_addr6,
                     proto_tree_add_item(tree, hf_bgp_bgpad_pe_addr, tvb, offset+10, 4, ENC_BIG_ENDIAN);
                 }else{ /* VPLS-BGP */
 
+                    if (plen < 17) {
+                        proto_tree_add_expert_format(tree, pinfo, &ei_bgp_length_invalid, tvb, offset, 2,
+                                                     "VPLS NLRI length %u invalid (< 17)", plen);
+                        return -1;
+                    }
                     proto_tree_add_item(tree, hf_bgp_vplsbgp_ce_id, tvb, offset+10, 2, ENC_BIG_ENDIAN);
 
                     proto_tree_add_item(tree, hf_bgp_vplsbgp_labelblock_offset, tvb, offset+12, 2, ENC_BIG_ENDIAN);
                     proto_tree_add_item(tree, hf_bgp_vplsbgp_labelblock_size, tvb, offset+14, 2, ENC_BIG_ENDIAN);
                     stack_strbuf = wmem_strbuf_create(pinfo->pool);
-                    decode_MPLS_stack(tvb, offset + 16, stack_strbuf);
+                    /* Only walk the label stack inside this NLRI */
+                    decode_MPLS_stack(tvb_new_subset_length(tvb, offset + 16, plen - 14), 0, stack_strbuf);
                     proto_tree_add_string(tree, hf_bgp_vplsbgp_labelblock_base, tvb, offset+16, plen-14, wmem_strbuf_get_str(stack_strbuf));
 
                 }
@@ -10617,9 +10632,9 @@ static void dissect_bgp_bier_tlv(proto_tree *tree, tvbuff_t *tvb, packet_info *p
  * Dissect BGP path attributes
  *
  */
-void
+static void
 // NOLINTNEXTLINE(misc-no-recursion)
-dissect_bgp_path_attr(proto_tree *subtree, tvbuff_t *tvb, uint16_t path_attr_len, unsigned tvb_off, packet_info *pinfo)
+dissect_bgp_path_attr_list(proto_tree *subtree, tvbuff_t *tvb, uint16_t path_attr_len, unsigned tvb_off, packet_info *pinfo)
 {
     uint8_t       bgpa_flags;                 /* path attributes          */
     uint8_t       bgpa_type;
@@ -11025,6 +11040,12 @@ dissect_bgp_path_attr(proto_tree *subtree, tvbuff_t *tvb, uint16_t path_attr_len
                         off += snpa_length;
                     }
                 }
+                if (off > tlen) {
+                    proto_tree_add_expert_format(subtree2, pinfo, &ei_bgp_length_invalid, tvb, o + i + aoff, tlen,
+                                                 "SNPA length %u exceeds the attribute length %u", off, tlen);
+                    aoff = aoff_save;
+                    break;
+                }
                 tlen -= off;
                 aoff += off;
 
@@ -11035,15 +11056,21 @@ dissect_bgp_path_attr(proto_tree *subtree, tvbuff_t *tvb, uint16_t path_attr_len
                     if (af != AFNUM_IP && af != AFNUM_IP6 && af != AFNUM_AFI_FOR_L2VPN_INFORMATION && af != AFNUM_BGP_LS) {
                         proto_tree_add_expert(subtree3, pinfo, &ei_bgp_unknown_afi, tvb, o + i + aoff, tlen);
                     } else {
+                        int add_path = -1;
                         while (tlen > 0) {
                             advance = decode_prefix_MP(subtree3,
                                                        hf_bgp_nlri_path_id,
                                                        hf_bgp_mp_reach_nlri_ipv4_prefix,
                                                        hf_bgp_mp_reach_nlri_ipv6_prefix,
                                                        af, saf, tlen,
-                                                       tvb, o + i + aoff, "MP Reach NLRI", pinfo);
+                                                       tvb, o + i + aoff, "MP Reach NLRI", pinfo, &add_path);
                             if (advance < 0)
                                 break;
+                            if ((unsigned)advance > tlen) {
+                                proto_tree_add_expert_format(subtree3, pinfo, &ei_bgp_length_invalid, tvb, o + i + aoff, tlen,
+                                                             "NLRI length %d exceeds the attribute length %u", advance, tlen);
+                                break;
+                            }
                             tlen -= advance;
                             aoff += advance;
                         }
@@ -11060,6 +11087,11 @@ dissect_bgp_path_attr(proto_tree *subtree, tvbuff_t *tvb, uint16_t path_attr_len
                                     o + i + aoff+2, 1, ENC_BIG_ENDIAN);
                 save_afi_safi_data(pinfo, (uint16_t)af, (uint8_t)saf);
 
+                if (tlen < 3) {
+                    proto_tree_add_expert_format(subtree2, pinfo, &ei_bgp_length_invalid, tvb, o + i + aoff, tlen,
+                                                 "Attribute length %u too short for MP_UNREACH_NLRI", tlen);
+                    break;
+                }
                 ti = proto_tree_add_item(subtree2, hf_bgp_update_path_attribute_mp_unreach_nlri, tvb, o + i + aoff + 3, tlen - 3, ENC_NA);
                 subtree3 = proto_item_add_subtree(ti, ett_bgp_mp_unreach_nlri);
 
@@ -11067,6 +11099,7 @@ dissect_bgp_path_attr(proto_tree *subtree, tvbuff_t *tvb, uint16_t path_attr_len
                 tlen -= 3;
                 aoff += 3;
                 if (tlen > 0) {
+                    int add_path = -1;
 
                     while (tlen > 0) {
                         advance = decode_prefix_MP(subtree3,
@@ -11074,9 +11107,14 @@ dissect_bgp_path_attr(proto_tree *subtree, tvbuff_t *tvb, uint16_t path_attr_len
                                                    hf_bgp_mp_unreach_nlri_ipv4_prefix,
                                                    hf_bgp_mp_unreach_nlri_ipv6_prefix,
                                                    af, saf, tlen,
-                                                   tvb, o + i + aoff, "MP Unreach NLRI", pinfo);
+                                                   tvb, o + i + aoff, "MP Unreach NLRI", pinfo, &add_path);
                         if (advance < 0)
                             break;
+                        if ((unsigned)advance > tlen) {
+                            proto_tree_add_expert_format(subtree3, pinfo, &ei_bgp_length_invalid, tvb, o + i + aoff, tlen,
+                                                         "NLRI length %d exceeds the attribute length %u", advance, tlen);
+                            break;
+                        }
                         tlen -= advance;
                         aoff += advance;
                     }
@@ -11393,6 +11431,11 @@ dissect_bgp_path_attr(proto_tree *subtree, tvbuff_t *tvb, uint16_t path_attr_len
                                     NULL
                                     };
 
+                                if (encaps_tunnel_sublen < 1) {
+                                    proto_tree_add_expert_format(subtree6, pinfo, &ei_bgp_length_invalid, tvb, q, 0,
+                                                                 "Segment List sub-TLV length %u too short", encaps_tunnel_sublen);
+                                    break;
+                                }
                                 proto_tree_add_item(subtree6, hf_bgp_update_encaps_tunnel_subtlv_segment_list_reserved, tvb, q, 1, ENC_BIG_ENDIAN);
                                 q += 1;
                                 encaps_tunnel_sublen -= 1;
@@ -11402,6 +11445,12 @@ dissect_bgp_path_attr(proto_tree *subtree, tvbuff_t *tvb, uint16_t path_attr_len
                                 while (encaps_tunnel_sublen > 2) {
                                     segment_subtlv_type = tvb_get_uint8(tvb, q);
                                     segment_subtlv_length = tvb_get_uint8(tvb, q + 1);
+                                    if ((unsigned)segment_subtlv_length + 2 > encaps_tunnel_sublen) {
+                                        proto_tree_add_expert_format(subtree7, pinfo, &ei_bgp_length_invalid, tvb, q, encaps_tunnel_sublen,
+                                                                     "Segment sub-TLV length %u exceeds the Segment List length", segment_subtlv_length);
+                                        q += encaps_tunnel_sublen;
+                                        break;
+                                    }
                                     subtree8 = proto_tree_add_subtree_format(subtree7, tvb, q, segment_subtlv_length + 2,
                                             ett_bgp_segment_list, NULL, "SubTLV: %s", val_to_str_const(segment_subtlv_type,
                                             bgp_sr_policy_list_type, "Unknown"));
@@ -11750,6 +11799,11 @@ dissect_bgp_path_attr(proto_tree *subtree, tvbuff_t *tvb, uint16_t path_attr_len
                                 }
                                 break;
                             case TUNNEL_SUBTLV_POLICY_CP_NAME:
+                                if (encaps_tunnel_sublen < 1) {
+                                    proto_tree_add_expert_format(subtree6, pinfo, &ei_bgp_length_invalid, tvb, q, 0,
+                                                                 "Sub-TLV length %u too short", encaps_tunnel_sublen);
+                                    break;
+                                }
                                 proto_tree_add_item(subtree6, hf_bgp_update_encaps_tunnel_subtlv_policy_cp_name_reserved, tvb, q, 1, ENC_BIG_ENDIAN);
                                 q += 1;
                                 proto_tree_add_item(subtree6, hf_bgp_update_encaps_tunnel_subtlv_policy_cp_name_name, tvb, q,
@@ -11757,6 +11811,11 @@ dissect_bgp_path_attr(proto_tree *subtree, tvbuff_t *tvb, uint16_t path_attr_len
                                 q += (encaps_tunnel_sublen - 1);
                                 break;
                             case TUNNEL_SUBTLV_POLICY_NAME:
+                                if (encaps_tunnel_sublen < 1) {
+                                    proto_tree_add_expert_format(subtree6, pinfo, &ei_bgp_length_invalid, tvb, q, 0,
+                                                                 "Sub-TLV length %u too short", encaps_tunnel_sublen);
+                                    break;
+                                }
                                 proto_tree_add_item(subtree6, hf_bgp_update_encaps_tunnel_subtlv_policy_name_reserved, tvb, q, 1, ENC_BIG_ENDIAN);
                                 q += 1;
                                 proto_tree_add_item(subtree6, hf_bgp_update_encaps_tunnel_subtlv_policy_name_name, tvb, q,
@@ -12193,7 +12252,7 @@ dissect_bgp_path_attr(proto_tree *subtree, tvbuff_t *tvb, uint16_t path_attr_len
                     if (alen > 4) {
                         ti =  proto_tree_add_item(subtree2, hf_bgp_update_path_attributes, tvb, o+i+aoff+4, alen-4, ENC_NA);
                         attr_set_subtree = proto_item_add_subtree(ti, ett_bgp_attrs);
-                        dissect_bgp_path_attr(attr_set_subtree, tvb, alen-4, o+i+aoff+4, pinfo);
+                        dissect_bgp_path_attr_list(attr_set_subtree, tvb, alen-4, o+i+aoff+4, pinfo);
                     }
                 } else {
                     proto_tree_add_expert_format(subtree2, pinfo, &ei_bgp_length_invalid, tvb, o + i + aoff, alen,
@@ -12331,6 +12390,87 @@ dissect_bgp_path_attr(proto_tree *subtree, tvbuff_t *tvb, uint16_t path_attr_len
         i += alen + aoff;
     }
     decrement_dissection_depth(pinfo);
+}
+
+/*
+ * Forget what the previous BGP message of this frame, or the previous
+ * pass over it, left behind: the Encapsulation community tunnel type, the
+ * AFI/SAFI and the LINK_STATE position.
+ */
+static void
+reset_bgp_attr_state(packet_info *pinfo)
+{
+    path_attr_data *pdata = load_path_attr_data(pinfo);
+    afi_safi_data *adata = load_afi_safi_data(pinfo);
+
+    if (pdata) {
+        memset(pdata, 0, sizeof(*pdata));
+    }
+    if (adata) {
+        memset(adata, 0, sizeof(*adata));
+    }
+    p_remove_proto_data(pinfo->pool, pinfo, proto_bgp, LINK_STATE_DATA_KEY);
+}
+
+/*
+ * The attributes have no fixed order on the wire, but the decoding of the
+ * NLRI and of the communities depends on the AFI/SAFI of MP_[UN]REACH_NLRI
+ * and on the Encapsulation community. Look for them before decoding so that
+ * the output does not depend on the attribute order or on the pass.
+ */
+static void
+prescan_bgp_path_attr(packet_info *pinfo, tvbuff_t *tvb, unsigned path_attr_len, unsigned tvb_off)
+{
+    unsigned i = 0;
+
+    while (i + 3 <= path_attr_len && tvb_bytes_exist(tvb, tvb_off + i, 3)) {
+        uint8_t  flags = tvb_get_uint8(tvb, tvb_off + i);
+        uint8_t  type = tvb_get_uint8(tvb, tvb_off + i + 1);
+        unsigned alen, aoff;
+
+        if (flags & BGP_ATTR_FLAG_EXTENDED_LENGTH) {
+            if (i + 4 > path_attr_len || !tvb_bytes_exist(tvb, tvb_off + i, 4))
+                return;
+            alen = tvb_get_ntohs(tvb, tvb_off + i + BGP_SIZE_OF_PATH_ATTRIBUTE);
+            aoff = BGP_SIZE_OF_PATH_ATTRIBUTE + 2;
+        } else {
+            alen = tvb_get_uint8(tvb, tvb_off + i + BGP_SIZE_OF_PATH_ATTRIBUTE);
+            aoff = BGP_SIZE_OF_PATH_ATTRIBUTE + 1;
+        }
+        if (aoff + alen > path_attr_len - i || !tvb_bytes_exist(tvb, tvb_off + i + aoff, alen))
+            return;
+
+        if ((type == BGPTYPE_MP_REACH_NLRI || type == BGPTYPE_MP_UNREACH_NLRI) && alen >= 3) {
+            save_afi_safi_data(pinfo, tvb_get_ntohs(tvb, tvb_off + i + aoff),
+                                      tvb_get_uint8(tvb, tvb_off + i + aoff + 2));
+        } else if (type == BGPTYPE_EXTENDED_COMMUNITY) {
+            unsigned k;
+            for (k = 0; k + 8 <= alen; k += 8) {
+                if (tvb_get_uint8(tvb, tvb_off + i + aoff + k) == BGP_EXT_COM_TYPE_HIGH_TR_OPAQUE &&
+                    tvb_get_uint8(tvb, tvb_off + i + aoff + k + 1) == BGP_EXT_COM_STYPE_OPA_ENCAP) {
+                    save_path_attr_encaps_tunnel_type(pinfo, tvb_get_ntohs(tvb, tvb_off + i + aoff + k + 6));
+                }
+            }
+        }
+        i += aoff + alen;
+    }
+}
+
+/*
+ * Dissect BGP path attributes
+ */
+void
+dissect_bgp_path_attr(proto_tree *subtree, tvbuff_t *tvb, uint16_t path_attr_len, unsigned tvb_off, packet_info *pinfo)
+{
+    proto_item *ti;
+    proto_tree *subtree3;
+    int         advance;
+
+    reset_bgp_attr_state(pinfo);
+    prescan_bgp_path_attr(pinfo, tvb, path_attr_len, tvb_off);
+
+    dissect_bgp_path_attr_list(subtree, tvb, path_attr_len, tvb_off, pinfo);
+
     {
         /* FF: postponed BGPTYPE_LINK_STATE_ATTR dissection */
         link_state_data *data = load_link_state_data(pinfo);
@@ -12346,7 +12486,9 @@ dissect_bgp_path_attr(proto_tree *subtree, tvbuff_t *tvb, uint16_t path_attr_len
             }
         }
     }
+    p_remove_proto_data(pinfo->pool, pinfo, proto_bgp, LINK_STATE_DATA_KEY);
 }
+
 /*
  * Dissect a BGP UPDATE message.
  */
@@ -12378,7 +12520,7 @@ dissect_bgp_update(tvbuff_t *tvb, proto_tree *tree, packet_info *pinfo)
         end = o + len;
 
         /* Heuristic to detect if IPv4 prefix are using Path Identifiers */
-        if( detect_add_path_prefix4(tvb, o, end) ) {
+        if (detect_add_path_prefix4(tvb, o, end)) {
             /* IPv4 prefixes with Path Id */
             while (o < end) {
                 i = decode_path_prefix4(subtree, pinfo, hf_bgp_nlri_path_id, hf_bgp_withdrawn_prefix, tvb, o,
@@ -12411,6 +12553,11 @@ dissect_bgp_update(tvbuff_t *tvb, proto_tree *tree, packet_info *pinfo)
         o += 2 + len;
 
         /* NLRI */
+        if (o > hlen) {
+            proto_tree_add_expert_format(tree, pinfo, &ei_bgp_length_invalid, tvb, o - 2 - len, 2,
+                                         "Total path attribute length %u exceeds the message length", len);
+            return;
+        }
         len = hlen - o;
 
         /* parse prefixes */
@@ -12590,6 +12737,7 @@ example 2
     /* SAFI */
     proto_tree_add_item_ret_uint(tree, hf_bgp_route_refresh_safi, tvb, p, 1, ENC_BIG_ENDIAN, &safi);
     p++;
+    reset_bgp_attr_state(pinfo);
     save_afi_safi_data(pinfo, (uint16_t)afi, (uint8_t)safi);
 
     if ( hlen == BGP_HEADER_SIZE + 4 )
@@ -12636,6 +12784,10 @@ example 2
                     p++;
                     continue;
                 }
+                if (pend - p < 8) {
+                    expert_add_info_format(pinfo, ti1, &ei_bgp_length_invalid, "ORF entry exceeds the ORF length");
+                    break;
+                }
                 proto_tree_add_item(subtree1, hf_bgp_route_refresh_orf_entry_match, tvb, p, 1, ENC_BIG_ENDIAN);
                 p++;
 
@@ -12651,6 +12803,10 @@ example 2
                 advance = decode_prefix4(subtree1, pinfo, NULL, hf_bgp_route_refresh_orf_entry_ip, tvb, p, "ORF");
                 if (advance < 0)
                         break;
+                if (advance > pend - p) {
+                    expert_add_info_format(pinfo, ti1, &ei_bgp_length_invalid, "ORF entry prefix exceeds the ORF length");
+                    break;
+                }
                 entrylen = 7 + 1 + advance;
 
                 proto_item_set_len(ti1, entrylen);

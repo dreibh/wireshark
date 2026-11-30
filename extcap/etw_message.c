@@ -23,7 +23,7 @@ ULONGLONG g_num_events;
 * length attribute, the size is inferred from the data type. The length will be zero for variable
 * length, null-terminated strings and structures.
 */
-static DWORD GetPropertyLength(PEVENT_RECORD pEvent, PTRACE_EVENT_INFO pInfo, USHORT i, PUSHORT PropertyLength)
+static DWORD GetPropertyLength(PEVENT_RECORD pEvent, PTRACE_EVENT_INFO pInfo, ULONG i, PUSHORT PropertyLength)
 {
     DWORD status = ERROR_SUCCESS;
     PROPERTY_DATA_DESCRIPTOR DataDescriptor = { 0 };
@@ -82,7 +82,7 @@ static DWORD GetPropertyLength(PEVENT_RECORD pEvent, PTRACE_EVENT_INFO pInfo, US
             }
             else
             {
-                ws_debug("Event %d Unexpected length of 0 for intype %d and outtype %d", g_num_events,
+                ws_debug("Event %llu Unexpected length of 0 for intype %d and outtype %d", g_num_events,
                     pInfo->EventPropertyInfoArray[i].nonStructType.InType,
                     pInfo->EventPropertyInfoArray[i].nonStructType.OutType);
 
@@ -95,7 +95,7 @@ cleanup:
     return status;
 }
 
-static DWORD GetArraySize(PEVENT_RECORD pEvent, PTRACE_EVENT_INFO pInfo, USHORT i, PUSHORT ArraySize)
+static DWORD GetArraySize(PEVENT_RECORD pEvent, PTRACE_EVENT_INFO pInfo, ULONG i, PUSHORT ArraySize)
 {
     DWORD status = ERROR_SUCCESS;
     PROPERTY_DATA_DESCRIPTOR DataDescriptor = { 0 };
@@ -160,7 +160,7 @@ cleanup:
 }
 
 
-PBYTE extract_property(PEVENT_RECORD pEvent, PTRACE_EVENT_INFO pInfo, DWORD PointerSize, USHORT i, PBYTE pUserData, PBYTE pEndOfUserData, PROPERTY_KEY_VALUE* pExtract)
+PBYTE extract_property(PEVENT_RECORD pEvent, PTRACE_EVENT_INFO pInfo, DWORD PointerSize, ULONG i, PBYTE pUserData, PBYTE pEndOfUserData, PROPERTY_KEY_VALUE* pExtract)
 {
     TDHSTATUS status = ERROR_SUCCESS;
     USHORT PropertyLength = 0;
@@ -227,12 +227,12 @@ PBYTE extract_property(PEVENT_RECORD pEvent, PTRACE_EVENT_INFO pInfo, DWORD Poin
                 LastMember = pInfo->EventPropertyInfoArray[i].structType.StructStartIndex +
                     pInfo->EventPropertyInfoArray[i].structType.NumOfStructMembers;
 
-                for (USHORT j = pInfo->EventPropertyInfoArray[i].structType.StructStartIndex; j < LastMember; j++)
+                for (ULONG j = pInfo->EventPropertyInfoArray[i].structType.StructStartIndex; j < LastMember; j++)
                 {
                     pUserData = extract_property(pEvent, pInfo, PointerSize, j, pUserData, pEndOfUserData, pExtract);
                     if (NULL == pUserData)
                     {
-                        StringCbPrintf(pExtract->value, sizeof(pExtract->value), L"%s: extract_property of member %d failed 0x%x", pExtract->key, j, status);
+                        StringCbPrintf(pExtract->value, sizeof(pExtract->value), L"%s: extract_property of member %lu failed 0x%x", pExtract->key, j, status);
                         break;
                     }
                 }
@@ -283,7 +283,7 @@ PBYTE extract_property(PEVENT_RECORD pEvent, PTRACE_EVENT_INFO pInfo, DWORD Poin
                     if (oversize_formatted_data == NULL)
                     {
                         status = ERROR_OUTOFMEMORY;
-                        StringCbPrintf(pExtract->value, sizeof(pExtract->value), L"%s: Allocate FormattedData memory (size %d) for array item %d failed 0x%x", pExtract->key, formatted_data_size, k, status);
+                        StringCbPrintf(pExtract->value, sizeof(pExtract->value), L"%s: Allocate FormattedData memory (size %lu) for array item %d failed 0x%x", pExtract->key, formatted_data_size, k, status);
                         break;
                     }
 
@@ -359,7 +359,7 @@ BOOL get_event_information(PEVENT_RECORD pEvent, PTRACE_EVENT_INFO* pInfo)
         *pInfo = (TRACE_EVENT_INFO*)g_malloc(BufferSize);
         if (*pInfo == NULL)
         {
-            ws_debug("Event %d GetEventInformation Failed to allocate memory for event info (size=%lu).", g_num_events, BufferSize);
+            ws_debug("Event %llu GetEventInformation Failed to allocate memory for event info (size=%lu).", g_num_events, BufferSize);
             goto Exit;
         }
         /* Retrieve the event metadata. */

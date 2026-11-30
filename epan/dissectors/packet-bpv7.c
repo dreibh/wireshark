@@ -170,7 +170,12 @@ static const val64_string status_report_reason_vals[] = {
 enum {
     /// The last bundle in the frame (as a bp_bundle_t*)
     PROTO_DATA_BUNDLE = 1,
+    /// Base key for the persistent bundle of a frame layer, plus the layer number
+    PROTO_DATA_BUNDLE_LAYER = 0x100,
 };
+
+/// Maximum number of related-frame references shown for one bundle identity
+#define BP_MAX_IDENT_REFS 100
 
 static int hf_bundle_head;
 static int hf_bundle_break;
@@ -646,26 +651,6 @@ void bp_bundle_free(wmem_allocator_t *alloc, bp_bundle_t *obj) {
     wmem_free(alloc, obj);
 }
 
-/** Function to match the GCompareFunc signature.
- */
-static int bp_bundle_frameloc_compare(const void *a, const void *b) {
-  const bp_bundle_t *aobj = a;
-  const bp_bundle_t *bobj = b;
-  if (aobj->frame_num < bobj->frame_num) {
-      return -1;
-  }
-  if (aobj->frame_num > bobj->frame_num) {
-      return 1;
-  }
-  if (aobj->layer_num < bobj->layer_num) {
-      return -1;
-  }
-  if (aobj->layer_num > bobj->layer_num) {
-      return 1;
-  }
-  return 0;
-}
-
 bp_bundle_ident_t * bp_bundle_ident_new(wmem_allocator_t *alloc, const bp_eid_t *src, const bp_creation_ts_t *ts, const uint64_t *off, const uint64_t *len) {
     DISSECTOR_ASSERT(src != NULL);
     DISSECTOR_ASSERT(ts != NULL);
@@ -773,7 +758,10 @@ static void label_type_field(const uint64_t *type_code, dissector_handle_t type_
  */
 static int dissect_eid_dtn(tvbuff_t *tvb, packet_info *pinfo, proto_tree *tree, void *data) {
     bp_eid_t *eid = (bp_eid_t *)data;
-    DISSECTOR_ASSERT(eid);
+    if (!eid) {
+        // Reached through a dissector table without context (e.g. Exported PDU)
+        return 0;
+    }
     wmem_allocator_t *alloc_eid = eid->alloc;
     int offset = 0;
     char *uribuf = NULL;
@@ -843,7 +831,10 @@ static int dissect_eid_dtn(tvbuff_t *tvb, packet_info *pinfo, proto_tree *tree, 
  */
 static int dissect_eid_ipn(tvbuff_t *tvb, packet_info *pinfo, proto_tree *tree, void *data) {
     bp_eid_t *eid = (bp_eid_t *)data;
-    DISSECTOR_ASSERT(eid);
+    if (!eid) {
+        // Reached through a dissector table without context (e.g. Exported PDU)
+        return 0;
+    }
     wmem_allocator_t *alloc_eid = eid->alloc;
     int offset = 0;
     char *uribuf = NULL;
@@ -1346,9 +1337,10 @@ static int dissect_block_canonical(tvbuff_t *tvb, packet_info *pinfo, proto_tree
         }
 
         uint64_t count = 1; // this block counts regardless of presence in the map
-        wmem_list_t *list_found = wmem_map_lookup(bundle->block_types, type_code);
+        wmem_list_t *list_found = (limit != UINT64_MAX) ? wmem_map_lookup(bundle->block_types, type_code) : NULL;
         if (list_found) {
-            for (wmem_list_frame_t *it = wmem_list_head(list_found); it;
+            // Only count up to the limit, a bundle can have many blocks of one type
+            for (wmem_list_frame_t *it = wmem_list_head(list_found); it && (count <= limit);
                     it = wmem_list_frame_next(it)) {
                 bp_block_canonical_t *block_found = wmem_list_frame_data(it);
                 if (block == block_found) {
@@ -1392,6 +1384,8 @@ static int dissect_block_canonical(tvbuff_t *tvb, packet_info *pinfo, proto_tree
     tvbuff_t *tvb_data = wscbor_require_bstr(wmem_file_scope(), chunk);
     field_ix++;
     block->data = tvb_data;
+    block->btsd_start = chunk->start + chunk->head_length;
+    block->btsd_end = chunk->start + chunk->data_length;
 
     proto_item_set_generated(
         proto_tree_add_cbor_strlen(tree_block, hf_canonical_data_size, pinfo, tvb, chunk)
@@ -1531,15 +1525,25 @@ static int dissect_carried_data(dissector_handle_t dissector, void *context, tvb
 /** Handle iteration over status subject set.
  *
  */
+typedef struct {
+    proto_tree *tree;
+    unsigned count;
+} status_ref_ctx_t;
+
 static void show_status_subj_ref(void *key, void *val _U_, void *data) {
     bp_bundle_ident_t *status_ident = key;
-    proto_tree *tree_bundle = data;
+    status_ref_ctx_t *ctx = data;
+    proto_tree *tree_bundle = ctx->tree;
+    if (ctx->count >= BP_MAX_IDENT_REFS) {
+        return;
+    }
     const wmem_list_t *subj_list = wmem_map_lookup(bp_history->bundles, status_ident);
     const wmem_list_frame_t *subj_it = subj_list ? wmem_list_head(subj_list) : NULL;
     const bp_bundle_t *subj_found = subj_it ? wmem_list_frame_data(subj_it) : NULL;
     if (subj_found) {
         proto_item *item_subj_ref = proto_tree_add_uint(tree_bundle, hf_bundle_status_ref, NULL, 0, 0, subj_found->frame_num);
         proto_item_set_generated(item_subj_ref);
+        ctx->count++;
     }
 }
 
@@ -1650,19 +1654,24 @@ static int dissect_bp(tvbuff_t *tvb, packet_info *pinfo, proto_tree *tree, void 
                 }
                 // show any retransmits
                 else if (seen_it) {
-                    for (seen_it = wmem_list_frame_next(seen_it); seen_it != NULL; seen_it = wmem_list_frame_next(seen_it)) {
+                    unsigned seen_count = 0;
+                    for (seen_it = wmem_list_frame_next(seen_it); tree_ident && seen_it != NULL && seen_count < BP_MAX_IDENT_REFS; seen_it = wmem_list_frame_next(seen_it)) {
                         const bp_bundle_t *seen_re = wmem_list_frame_data(seen_it);
                         if (seen_re && (seen_re->frame_num != pinfo->num)) {
                             proto_item *item_seen = proto_tree_add_uint(tree_ident, hf_bundle_retrans_seen, tvb, 0, 0, seen_re->frame_num);
                             proto_item_set_generated(item_seen);
+                            seen_count++;
                         }
                     }
                 }
 
                 // Indicate related status (may be multiple)
                 wmem_map_t *status_set = wmem_map_lookup(bp_history->admin_status, bundle->ident);
-                if (status_set) {
-                    wmem_map_foreach(status_set, show_status_subj_ref, tree_ident);
+                if (status_set && tree_ident) {
+                    // Without a tree there is nothing to show; with one, at most
+                    // BP_MAX_IDENT_REFS references are added
+                    status_ref_ctx_t ctx = { tree_ident, 0 };
+                    wmem_map_foreach(status_set, show_status_subj_ref, &ctx);
                 }
             }
             {
@@ -1742,6 +1751,7 @@ static int dissect_bp(tvbuff_t *tvb, packet_info *pinfo, proto_tree *tree, void 
     }
 
     // Extract pre-dissection block info
+    unsigned pyld_end = 0;
     for (wmem_list_frame_t *it = wmem_list_head(bundle->blocks); it;
             it = wmem_list_frame_next(it)) {
         bp_block_canonical_t *block = wmem_list_frame_data(it);
@@ -1753,7 +1763,9 @@ static int dissect_bp(tvbuff_t *tvb, packet_info *pinfo, proto_tree *tree, void 
 
             if (block->data) {
                 bundle->pyld_start = wmem_new(wmem_file_scope(), int);
-                *(bundle->pyld_start) = tvb_raw_offset(block->data) - tvb_raw_offset(tvb);
+                // The payload may be a composite of indefinite-length chunks
+                *(bundle->pyld_start) = block->btsd_start;
+                pyld_end = (block->btsd_end > block->btsd_start) ? (unsigned)block->btsd_end : (unsigned)block->btsd_start;
                 bundle->pyld_len = wmem_new(wmem_file_scope(), int);
                 *(bundle->pyld_len) = tvb_reported_length(block->data);
             }
@@ -1833,9 +1845,10 @@ static int dissect_bp(tvbuff_t *tvb, packet_info *pinfo, proto_tree *tree, void 
 
     if (bundle->pyld_start && bundle->pyld_len) {
         // Treat payload as non-protocol data
-        const unsigned trailer_start = *(bundle->pyld_start) + *(bundle->pyld_len);
         proto_item_set_len(item_bundle, *(bundle->pyld_start));
-        proto_tree_set_appendix(tree_bundle, tvb, trailer_start, offset - trailer_start);
+        if ((unsigned)offset > pyld_end) {
+            proto_tree_set_appendix(tree_bundle, tvb, pyld_end, (unsigned)offset - pyld_end);
+        }
     }
     else {
         proto_item_set_len(item_bundle, offset);
@@ -1851,10 +1864,13 @@ static int dissect_bp(tvbuff_t *tvb, packet_info *pinfo, proto_tree *tree, void 
             wmem_map_insert(bp_history->bundles, bundle->ident, found_list);
         }
 
-        const wmem_list_frame_t *found_it = wmem_list_find_custom(found_list, bundle, bp_bundle_frameloc_compare);
-        bp_bundle_t *found_item = found_it ? wmem_list_frame_data(found_it) : NULL;
+        // The bundle kept for this frame layer is found by key, not by
+        // searching the list of all bundles with the same identity
+        const uint32_t layer_key = PROTO_DATA_BUNDLE_LAYER + pinfo->curr_layer_num;
+        bp_bundle_t *found_item = PINFO_FD_VISITED(pinfo) ? p_get_proto_data(wmem_file_scope(), pinfo, proto_bp, layer_key) : NULL;
         if (!found_item) {
             wmem_list_append(found_list, bundle);
+            p_add_proto_data(wmem_file_scope(), pinfo, proto_bp, layer_key, bundle);
         }
         else {
             bp_bundle_free(wmem_file_scope(), bundle);
@@ -2288,12 +2304,14 @@ static void *fragment_bundle_ident_persistent_key(
     copy_address(&(key->src), &(ident->src));
     key->ts = ident->ts;
     if (ident->frag_offset) {
-        key->frag_offset = g_slice_new(uint64_t);
-        key->frag_offset = ident->frag_offset;
+        uint64_t *frag_offset = g_slice_new(uint64_t);
+        *frag_offset = *(ident->frag_offset);
+        key->frag_offset = frag_offset;
     }
     if (ident->total_len) {
-        key->total_len = g_slice_new(uint64_t);
-        key->total_len = ident->total_len;
+        uint64_t *total_len = g_slice_new(uint64_t);
+        *total_len = *(ident->total_len);
+        key->total_len = total_len;
     }
     return key;
 }

@@ -1898,11 +1898,10 @@ reassemble_continuation_state(tvbuff_t *tvb, packet_info *pinfo,
                     tid_request->chandle == chandle &&
                     tid_request->psm == psm &&
                     tid_request->tid == tid) {
-                tvbuff_t *next_tvb;
-
-                next_tvb = attribute_list_tvb(tvb, pinfo, tid_request->data);
-
-                if (new_tvb) *new_tvb = next_tvb;
+                /* Do not rebuild the list accumulated so far for every
+                 * partial response: that is quadratic in the number of
+                 * continued responses. Only the final response gets a
+                 * reassembled tvb; a partial one just shows its fragment. */
                 if (tid_request->continuation_state_length && is_first) *is_first = false;
 
                 if (uuid_array) *uuid_array = tid_request->uuid_array;
@@ -1978,38 +1977,6 @@ dissect_data_element(proto_tree *tree, proto_tree **next_tree,
 
     return offset;
 }
-
-static unsigned
-findUintAttribute(tvbuff_t *tvb, unsigned service_offset,
-        unsigned number_of_attributes, int attribute_id)
-{
-    unsigned result = 0;
-    unsigned search_length;
-    unsigned search_offset;
-    unsigned i_number_of_attributes;
-    uint16_t attribute;
-
-    search_offset = service_offset;
-    i_number_of_attributes = 0;
-
-    while (i_number_of_attributes < number_of_attributes) {
-        search_offset = get_type_length(tvb, search_offset, &search_length);
-        attribute = tvb_get_ntohs(tvb, search_offset);
-
-        search_offset += search_length;
-        search_offset = get_type_length(tvb, search_offset, &search_length);
-
-        if (attribute == attribute_id) {
-            result = get_uint_by_size(tvb, search_offset, 1);
-        }
-
-        search_offset += search_length;
-        i_number_of_attributes += 1;
-    }
-
-    return result;
-}
-
 
 static void
 dissect_protocol_descriptor_list(proto_tree *next_tree, tvbuff_t *tvb,
@@ -3128,7 +3095,7 @@ dissect_sdp_type(proto_tree *tree, packet_info *pinfo, tvbuff_t *tvb,
                 case 0x200:
                     proto_tree_add_item_ret_uint16(next_tree, hf_bip_goep_l2cap_psm, tvb, offset, 2, ENC_BIG_ENDIAN, &psm);
                     wmem_strbuf_append_printf(info_buf, "%u (0x%02x)", psm, psm);
-                    if (!pinfo->fd->visited)
+                    if (!pinfo->fd->visited && service_info)
                         save_channel(pinfo, BTSDP_L2CAP_PROTOCOL_UUID, psm, -1, service_info);
                     break;
                 case 0x312:
@@ -3585,8 +3552,10 @@ dissect_sdp_type(proto_tree *tree, packet_info *pinfo, tvbuff_t *tvb,
 
 static int
 dissect_sdp_service_attribute(proto_tree *tree, tvbuff_t *tvb, unsigned offset,
-        packet_info *pinfo, bluetooth_uuid_t uuid, unsigned service_offset,
-        service_info_t  *service_info, unsigned number_of_attributes, bool attribute_only)
+        packet_info *pinfo, bluetooth_uuid_t uuid,
+        int record_did_vendor_id, int record_did_vendor_id_source,
+        int record_hdp_data_exchange_specification,
+        service_info_t  *service_info, bool attribute_only)
 {
     proto_tree          *attribute_tree;
     proto_item          *attribute_item;
@@ -3618,11 +3587,11 @@ dissect_sdp_service_attribute(proto_tree *tree, tvbuff_t *tvb, unsigned offset,
             hfx_attribute_id = hf_service_attribute_id_did;
             profile_specific = "(DID) ";
 
-            /* Only the Vendor ID and Product ID need these; searching
-             * for every attribute would be quadratic. */
-            if (number_of_attributes > 1 && (id == 0x201 || id == 0x202)) {
-                service_did_vendor_id_source = findUintAttribute(tvb, service_offset, number_of_attributes, 0x205);
-                service_did_vendor_id = findUintAttribute(tvb, service_offset, number_of_attributes, 0x201);
+            /* Only the Vendor ID and Product ID need these. They are
+             * found once per record, not once per attribute. */
+            if (id == 0x201 || id == 0x202) {
+                service_did_vendor_id_source = record_did_vendor_id_source;
+                service_did_vendor_id = record_did_vendor_id;
             }
             break;
         case BTSDP_HID_SERVICE_UUID:
@@ -3686,8 +3655,8 @@ dissect_sdp_service_attribute(proto_tree *tree, tvbuff_t *tvb, unsigned offset,
             profile_specific = "(HDP) ";
 
             /* Only the Supported Features need this */
-            if (number_of_attributes > 1 && id == 0x200) {
-                service_hdp_data_exchange_specification = findUintAttribute(tvb, service_offset, number_of_attributes, 0x301);
+            if (id == 0x200) {
+                service_hdp_data_exchange_specification = record_hdp_data_exchange_specification;
             }
             break;
         case BTSDP_HSP_SERVICE_UUID:
@@ -3872,7 +3841,6 @@ dissect_attribute_id_list(proto_tree *tree, tvbuff_t *tvb, unsigned offset,
     proto_tree  *sub_tree;
     unsigned     start_offset;
     unsigned     previous_offset;
-    unsigned     service_offset;
     unsigned     bytes_to_go;
     bluetooth_uuid_t empty_uuid;
 
@@ -3886,12 +3854,11 @@ dissect_attribute_id_list(proto_tree *tree, tvbuff_t *tvb, unsigned offset,
     dissect_data_element(list_tree, &sub_tree, pinfo, tvb, offset);
 
     offset = get_type_length(tvb, offset, &bytes_to_go);
-    service_offset = offset;
     proto_item_set_len(list_item, offset - start_offset + bytes_to_go);
 
     previous_offset = offset;
     while (bytes_to_go > 0) {
-        offset = dissect_sdp_service_attribute(sub_tree, tvb, offset, pinfo, (uuid) ? *uuid : empty_uuid, service_offset, NULL, 1, true);
+        offset = dissect_sdp_service_attribute(sub_tree, tvb, offset, pinfo, (uuid) ? *uuid : empty_uuid, -1, -1, -1, NULL, true);
         bytes_to_go -= offset - previous_offset;
         previous_offset = offset;
     }
@@ -3925,7 +3892,11 @@ dissect_sdp_service_attribute_list(proto_tree *tree, tvbuff_t *tvb, unsigned off
     uint16_t         attribute;
     unsigned         element_length;
     unsigned         new_offset;
-    unsigned         service_offset;
+    unsigned         uuid_offset;
+    unsigned         uuid_end;
+    int              record_did_vendor_id = -1;
+    int              record_did_vendor_id_source = -1;
+    int              record_hdp_data_exchange_specification = -1;
     bluetooth_uuid_t uuid;
     wmem_tree_key_t  key[10];
     uint32_t         k_interface_id;
@@ -3958,21 +3929,52 @@ dissect_sdp_service_attribute_list(proto_tree *tree, tvbuff_t *tvb, unsigned off
         search_offset = get_type_length(tvb, search_offset, &search_length);
         attribute = tvb_get_ntohs(tvb, search_offset);
 
-        search_offset += search_length;
+        /* The lengths are 32 bits: do not let the offset wrap around */
+        if (ckd_add(&search_offset, search_offset, search_length))
+            THROW(ReportedBoundsError);
         search_offset = get_type_length(tvb, search_offset, &search_length);
 
         if (attribute == 0x01) {
-            new_offset = 0;
-            while (new_offset <= search_offset) {
-                new_offset = get_type_length(tvb, search_offset, &element_length);
+            /* ServiceClassIDList: collect every UUID in the sequence */
+            uuid_offset = search_offset;
+            if (ckd_add(&uuid_end, search_offset, search_length))
+                THROW(ReportedBoundsError);
+            while (uuid_offset < uuid_end) {
+                new_offset = get_type_length(tvb, uuid_offset, &element_length);
                 dissect_uuid(NULL, pinfo, tvb, new_offset, element_length, &uuid);
                 wmem_array_append_one(uuid_array, uuid);
-                new_offset += element_length;
+                if (ckd_add(&uuid_offset, new_offset, element_length))
+                    THROW(ReportedBoundsError);
             }
+        } else if (attribute == 0x201 || attribute == 0x205 || attribute == 0x301) {
+            /* Values needed to decode the DID and HDP attributes; look
+             * them up here, once per record. The last one wins. */
+            int value = 0;
+
+            if (tvb_captured_length_remaining(tvb, search_offset) >= 2)
+                value = tvb_get_ntohs(tvb, search_offset);
+            if (attribute == 0x201)
+                record_did_vendor_id = value;
+            else if (attribute == 0x205)
+                record_did_vendor_id_source = value;
+            else
+                record_hdp_data_exchange_specification = value;
         }
 
-        search_offset += search_length;
+        if (ckd_add(&search_offset, search_offset, search_length))
+            THROW(ReportedBoundsError);
         number_of_attributes += 1;
+    }
+
+    if (number_of_attributes > 1) {
+        /* An absent attribute reads as 0 */
+        if (record_did_vendor_id < 0) record_did_vendor_id = 0;
+        if (record_did_vendor_id_source < 0) record_did_vendor_id_source = 0;
+        if (record_hdp_data_exchange_specification < 0) record_hdp_data_exchange_specification = 0;
+    } else {
+        record_did_vendor_id = -1;
+        record_did_vendor_id_source = -1;
+        record_hdp_data_exchange_specification = -1;
     }
 
     uuid = get_specified_uuid(pinfo->pool, uuid_array);
@@ -4004,10 +4006,10 @@ dissect_sdp_service_attribute_list(proto_tree *tree, tvbuff_t *tvb, unsigned off
         service_info = NULL;
     }
 
-    service_offset = offset;
     while ((offset - start_offset) < len) {
         offset = dissect_sdp_service_attribute(next_tree, tvb, offset, pinfo,
-                uuid, service_offset, service_info, number_of_attributes, false);
+                uuid, record_did_vendor_id, record_did_vendor_id_source,
+                record_hdp_data_exchange_specification, service_info, false);
     }
 
     if (!pinfo->fd->visited && service_info) {
@@ -4161,6 +4163,7 @@ dissect_sdp_service_search_response(proto_tree *tree, tvbuff_t *tvb,
     proto_tree   *st;
     proto_item   *ti;
     uint16_t      current_count;
+    unsigned      handle_list_length;
     bool          is_first;
     bool          is_continued;
     tvbuff_t     *new_tvb;
@@ -4174,6 +4177,7 @@ dissect_sdp_service_search_response(proto_tree *tree, tvbuff_t *tvb,
     proto_tree_add_item_ret_uint16(tree, hf_ssr_current_count, tvb, offset, 2, ENC_BIG_ENDIAN, &current_count);
     offset += 2;
 
+    handle_list_length = current_count * 4U;
     ti = proto_tree_add_none_format(tree, hf_service_record_handle_list, tvb, offset,
                  current_count * 4, "Service Record Handle List [count = %u]", current_count);
     st = proto_item_add_subtree(ti, ett_btsdp_ssr);
@@ -4196,7 +4200,7 @@ dissect_sdp_service_search_response(proto_tree *tree, tvbuff_t *tvb,
     }
 
     reassemble_continuation_state(tvb, pinfo, offset, tid, false,
-            offset - current_count * 4, current_count * 4, PDU_TYPE_SERVICE_SEARCH,
+            offset - handle_list_length, handle_list_length, PDU_TYPE_SERVICE_SEARCH,
             &new_tvb, &is_first, &is_continued, &uuid_array, NULL, l2cap_data);
 
     if (is_continued)

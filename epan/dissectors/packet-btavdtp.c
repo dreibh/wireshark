@@ -1503,6 +1503,7 @@ dissect_btavdtp(tvbuff_t *tvb, packet_info *pinfo, proto_tree *tree, void *data)
     proto_tree       *signal_tree        = NULL;
     proto_item       *signal_item        = NULL;
     btl2cap_data_t   *l2cap_data;
+    int              previous_proto;
     int              offset = 0;
     int              i_sep         = 1;
     int              packet_type   = 0;
@@ -1543,9 +1544,12 @@ dissect_btavdtp(tvbuff_t *tvb, packet_info *pinfo, proto_tree *tree, void *data)
             goto LABEL_data;
     }
 
-    l2cap_data = (btl2cap_data_t *) data;
-    if (l2cap_data == NULL)
+    /* data is a btl2cap_data_t only when L2CAP called us; other callers
+       (for example through bluetooth.uuid) pass their own structures. */
+    previous_proto = GPOINTER_TO_INT(wmem_list_frame_data(wmem_list_frame_prev(wmem_list_tail(pinfo->layers))));
+    if (data == NULL || previous_proto != proto_btl2cap)
         goto LABEL_data;
+    l2cap_data = (btl2cap_data_t *) data;
 
     interface_id = l2cap_data->interface_id;
     adapter_id = l2cap_data->adapter_id;
@@ -1686,8 +1690,11 @@ dissect_btavdtp(tvbuff_t *tvb, packet_info *pinfo, proto_tree *tree, void *data)
                 key[5].length = 0;
                 key[5].key    = NULL;
 
-                key[2].length = 0;
-                key[2].key    = NULL;
+                /* Song positions are kept per connection */
+                key[2].length = 1;
+                key[2].key    = &chandle;
+                key[3].length = 0;
+                key[3].key    = NULL;
 
                 subtree = (wmem_tree_t *) wmem_tree_lookup32_array(btavrcp_song_positions, key);
                 song_position_data = (subtree) ? (btavrcp_song_position_data_t *) wmem_tree_lookup32_le(subtree, frame_number) : NULL;
@@ -1700,6 +1707,8 @@ dissect_btavdtp(tvbuff_t *tvb, packet_info *pinfo, proto_tree *tree, void *data)
 
                 key[2].length = 1;
                 key[2].key    = &chandle;
+                key[3].length = 1;
+                key[3].key    = &cid;
 
                 subtree = (wmem_tree_t *) wmem_tree_lookup32_array(media_packet_times, key);
                 previous_media_packet_info = (subtree) ? (media_packet_info_t *) wmem_tree_lookup32_le(subtree, frame_number - 1) : NULL;
@@ -1709,14 +1718,16 @@ dissect_btavdtp(tvbuff_t *tvb, packet_info *pinfo, proto_tree *tree, void *data)
                     cumulative_frame_duration = previous_media_packet_info->cumulative_frame_duration;
                     if (avrcp_song_position == -1.0)
                         avrcp_song_position = previous_media_packet_info->avrcp_song_position;
-                    else
+                    else if (!pinfo->fd->visited)
                         previous_media_packet_info->avrcp_song_position = avrcp_song_position;
                 } else {
                     if (avrcp_song_position == -1.0)
                         avrcp_song_position = 0.0;
                     first_abs_ts = pinfo->abs_ts;
                     cumulative_frame_duration = 0.0;
-                    sep_data.previous_media_packet_info = (media_packet_info_t *) wmem_new(wmem_epan_scope(), media_packet_info_t);
+                    /* The RTP stream setup keeps a copy of the codec info, with this
+                     * pointer, from the first pass, so it must live as long as the file. */
+                    sep_data.previous_media_packet_info = (media_packet_info_t *) wmem_new(pinfo->fd->visited ? pinfo->pool : wmem_file_scope(), media_packet_info_t);
                     sep_data.previous_media_packet_info->abs_ts = pinfo->abs_ts;
                     sep_data.previous_media_packet_info->first_abs_ts = first_abs_ts;
                     sep_data.previous_media_packet_info->cumulative_frame_duration = cumulative_frame_duration;
@@ -3088,7 +3099,7 @@ proto_register_btavdtp(void)
 void
 proto_reg_handoff_btavdtp(void)
 {
-    dissector_add_string("bluetooth.uuid", "19", btavdtp_handle);
+    dissector_add_string("bluetooth.uuid", "0019", btavdtp_handle);
 
     dissector_add_uint("btl2cap.psm", BTL2CAP_PSM_AVDTP, btavdtp_handle);
 

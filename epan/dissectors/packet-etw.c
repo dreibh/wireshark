@@ -19,6 +19,7 @@
 
 #include <epan/conversation.h>
 #include <epan/packet.h>
+#include <epan/expert.h>
 #include <wiretap/wtap.h>
 
 #include "packet-windows-common.h"
@@ -126,6 +127,9 @@ static int ett_etw_header_flags;
 static int ett_etw_event_property_types;
 static int ett_etw_tlvs;
 static int ett_etw_tlv;
+
+static expert_field ei_etw_bound_exceeded;
+static expert_field ei_etw_bad_pointer;
 
 static dissector_handle_t mbim_dissector;
 static e_guid_t mbim_net_providerid = { 0xA42FE227, 0xA7BF, 0x4483, {0xA5, 0x02, 0x6B, 0xCD, 0xA4, 0x28, 0xCD, 0x96} };
@@ -310,9 +314,17 @@ dissect_properties(tvbuff_t* tvb, packet_info* pinfo, proto_tree* edata_tree, ui
     proto_tree* prop_tree;
     uint32_t item_offset = offset;
     uint16_t item_key_length = 0, item_value_length = 0;
+    uint64_t total = 0;
+    unsigned avail = tvb_reported_length_remaining(tvb, offset) / 8;
 
     PROPERTY_KEY_VALUE prop;
     *propArray = wmem_array_new(allocator, sizeof(PROPERTY_KEY_VALUE));
+
+    /* The property table itself must fit in the record */
+    if (count > avail) {
+        expert_add_info(pinfo, edata_tree, &ei_etw_bound_exceeded);
+        count = avail;
+    }
 
     for (i = 0; i < count; i++)
     {
@@ -325,6 +337,17 @@ dissect_properties(tvbuff_t* tvb, packet_info* pinfo, proto_tree* edata_tree, ui
         offset += 2;
         proto_tree_add_item_ret_uint16(prop_tree, hf_etw_property_valuelen, tvb, offset, 2, ENC_LITTLE_ENDIAN, &item_value_length);
         offset += 2;
+
+        /* The key and value are read from an absolute offset in the record;
+         * the offset must be usable as an int, and the strings of all the
+         * properties together must not be longer than the record, or a
+         * table of properties pointing at the same large region converts
+         * that region over and over. */
+        total += (uint64_t)item_key_length + item_value_length;
+        if (item_offset > INT32_MAX || total > tvb_reported_length(tvb)) {
+            expert_add_info(pinfo, ti, &ei_etw_bound_exceeded);
+            break;
+        }
 
         proto_tree_add_item_ret_string(prop_tree, hf_etw_property_key, tvb, item_offset, item_key_length, ENC_LITTLE_ENDIAN | ENC_UTF_16, pinfo->pool, &prop.key);
         proto_tree_add_item_ret_string(prop_tree, hf_etw_property_value, tvb, item_offset + item_key_length, item_value_length, ENC_LITTLE_ENDIAN | ENC_UTF_16, pinfo->pool, &prop.value);
@@ -344,7 +367,7 @@ static int
 dissect_edata_tlvs(tvbuff_t* tvb, packet_info* pinfo, proto_tree* edata_tree, uint32_t offset, uint16_t extended_data_count, bool* is_tl)
 {
     uint16_t i;
-    proto_item* ti;
+    proto_item* ti, *ti_edata;
     proto_tree* edata_item_tree, *edata_item_data_tree, *edata_schematl_schema;
     uint64_t edata_off64;
     uint32_t edata_off = offset, edata_off_int;
@@ -352,7 +375,7 @@ dissect_edata_tlvs(tvbuff_t* tvb, packet_info* pinfo, proto_tree* edata_tree, ui
 
     for (i = 0; i < extended_data_count; i++)
     {
-        ti = proto_tree_add_item(edata_tree, hf_etw_edata, tvb, offset, 16, ENC_NA);
+        ti = ti_edata = proto_tree_add_item(edata_tree, hf_etw_edata, tvb, offset, 16, ENC_NA);
         edata_item_tree = proto_item_add_subtree(ti, ett_etw_edata);
 
         proto_tree_add_item(edata_item_tree, hf_etw_edata_reserved1, tvb, offset, 2, ENC_LITTLE_ENDIAN);
@@ -366,8 +389,12 @@ dissect_edata_tlvs(tvbuff_t* tvb, packet_info* pinfo, proto_tree* edata_tree, ui
         proto_tree_add_item_ret_uint64(edata_item_tree, hf_etw_edata_dataptr, tvb, offset, 8, ENC_LITTLE_ENDIAN, &edata_off64);
         offset += 8;
 
-        if (edata_off64 > UINT32_MAX)
-            continue; // should never happen, but to be safe
+        /* The pointer is used as an int offset, and edata_sz and the
+         * 8 byte steps below must not carry it past INT32_MAX */
+        if (edata_off64 > (uint64_t)INT32_MAX - UINT16_MAX - 16) {
+            expert_add_info(pinfo, ti_edata, &ei_etw_bad_pointer);
+            continue;
+        }
 
         edata_off = (uint32_t) edata_off64;
 
@@ -595,6 +622,10 @@ dissect_etw(tvbuff_t* tvb, packet_info* pinfo, proto_tree* tree _U_, void* data 
     // Now is the bunch of TLVs that include formatted stuff
     if (tlv_count > 0)
     {
+        /* Bound on the strings read from absolute offsets (SRC_ADDR and
+         * DST_ADDR): their lengths together must not exceed the record. */
+        uint64_t tlv_total = 0;
+
         etw_tlvs = proto_tree_add_subtree(etw_header, tvb, offset, tlv_count * 12, ett_etw_tlvs, NULL, "Extra Information");
 
         for (uint16_t i = 0; i < tlv_count; i++)
@@ -609,6 +640,12 @@ dissect_etw(tvbuff_t* tvb, packet_info* pinfo, proto_tree* tree _U_, void* data 
             offset += 4;
             proto_tree_add_item_ret_uint(etw_tlv, hf_etw_tlv_length, tvb, offset, 4, ENC_LITTLE_ENDIAN, &tlv_length);
             offset += 4;
+
+            /* The offset and length are used as int values below */
+            if (tlv_offset > INT32_MAX || tlv_length > INT32_MAX) {
+                expert_add_info(pinfo, etw_tlv, &ei_etw_bad_pointer);
+                continue;
+            }
 
             if (tlv_type == 0)
             {
@@ -635,6 +672,11 @@ dissect_etw(tvbuff_t* tvb, packet_info* pinfo, proto_tree* tree _U_, void* data 
             {
                 // TLV_SRC_ADDR
                 char* src_addr;
+                tlv_total += tlv_length;
+                if (tlv_total > tvb_reported_length(tvb)) {
+                    expert_add_info(pinfo, etw_tlv, &ei_etw_bound_exceeded);
+                    break;
+                }
                 proto_item_set_text(etw_tlv, "Extra Information Item (SRC_ADDR)");
                 proto_tree_add_item_ret_string(etw_tlv, hf_etw_src, tvb, tlv_offset, tlv_length, ENC_NA | ENC_ASCII, pinfo->pool, (const uint8_t**)&src_addr);
                 col_add_str(pinfo->cinfo, COL_DEF_SRC, src_addr);
@@ -643,6 +685,11 @@ dissect_etw(tvbuff_t* tvb, packet_info* pinfo, proto_tree* tree _U_, void* data 
             {
                 // TLV_DST_ADDR
                 char* dst_addr;
+                tlv_total += tlv_length;
+                if (tlv_total > tvb_reported_length(tvb)) {
+                    expert_add_info(pinfo, etw_tlv, &ei_etw_bound_exceeded);
+                    break;
+                }
                 proto_item_set_text(etw_tlv, "Extra Information Item (DST_ADDR)");
                 proto_tree_add_item_ret_string(etw_tlv, hf_etw_dst, tvb, tlv_offset, tlv_length, ENC_NA | ENC_ASCII, pinfo->pool, (const uint8_t**)&dst_addr);
                 col_add_str(pinfo->cinfo, COL_DEF_DST, dst_addr);
@@ -1205,6 +1252,15 @@ proto_register_etw(void)
     proto_etw = proto_register_protocol("Event Tracing for Windows", "ETW", "etw");
     proto_register_field_array(proto_etw, hf, array_length(hf));
     proto_register_subtree_array(ett, array_length(ett));
+
+    static ei_register_info ei[] = {
+        { &ei_etw_bound_exceeded, { "etw.bound_exceeded", PI_MALFORMED, PI_ERROR,
+            "Properties or strings are larger than the record", EXPFILL }},
+        { &ei_etw_bad_pointer, { "etw.bad_pointer", PI_MALFORMED, PI_ERROR,
+            "Data pointer is out of range", EXPFILL }},
+    };
+    expert_module_t* expert_etw = expert_register_protocol(proto_etw);
+    expert_register_field_array(expert_etw, ei, array_length(ei));
 
     etw_handle = register_dissector("etw", dissect_etw, proto_etw);
 }

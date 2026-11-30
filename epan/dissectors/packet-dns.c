@@ -187,21 +187,26 @@ static bool dns_qr_rt_a_statistics_enabled = true;       // a = Answer
 static bool dns_qr_rt_u_statistics_enabled = true;       // u = aUthority
 static bool dns_qr_rt_d_statistics_enabled = true;       // d = aDditional
 
-// storage to store ttls of each answer-authority-additional record and is
-// overwritten for each response
+// ttls of each answer-authority-additional record are stored per PDU, next to
+// the tap data (allocated from pinfo->pool), so that each PDU has its own
 #define TTL_MAXIMUM_ELEMENTS 4096
-static unsigned dns_qr_r_ra_ttls[TTL_MAXIMUM_ELEMENTS]; // ra = Answer array
-static unsigned dns_qr_r_ru_ttls[TTL_MAXIMUM_ELEMENTS]; // ru = aUthority array
-static unsigned dns_qr_r_rd_ttls[TTL_MAXIMUM_ELEMENTS]; // rd = aDditional array
-static unsigned dns_qr_r_ra_ttl_index; // ra = Answer index
-static unsigned dns_qr_r_ru_ttl_index; // ru = aUthority index
-static unsigned dns_qr_r_rd_ttl_index; // rd = aDditional index
+#define TTL_ARRAY_ANSWER     0 // Answer array
+#define TTL_ARRAY_AUTHORITY  1 // aUthority array
+#define TTL_ARRAY_ADDITIONAL 2 // aDditional array
 
-// pointers that point and index into context arrays, i.e., points to answer
-// array when processing an answer, points to authority array when processing an
-// authority and points to additional array when processing an additional
+typedef struct dns_tap_ttls {
+  struct DnsTap tap;                    // must be first (the tap data)
+  unsigned     *ttls[3];                // per array, NULL if not collected
+  unsigned      ttl_count[3];           // per array, number of stored ttls
+} dns_tap_ttls_t;
+
+// pointers that point into the arrays of the PDU being dissected, i.e., point
+// to the answer array when processing an answer, to the authority array when
+// processing an authority and to the additional array when processing an
+// additional
 static unsigned* p_dns_qr_r_rx_ttls;
 static unsigned* p_dns_qr_r_rx_ttl_index;
+static unsigned  dns_qr_r_rx_ttl_max;
 
 // forward declaration (definitions are called at each launch of statistics)
 static void qname_host_and_domain(char* name, int name_len, char* host, char* domain);
@@ -674,6 +679,7 @@ static int ett_dns_dnscrypt;
 
 static expert_field ei_dns_a_class_undecoded;
 static expert_field ei_dns_opt_bad_length;
+static expert_field ei_dns_a6_prefix_len;
 static expert_field ei_dns_depr_opc;
 static expert_field ei_ttl_high_bit_set;
 static expert_field ei_dns_tsig_alg;
@@ -1511,6 +1517,12 @@ expand_dns_name(wmem_allocator_t* scope, tvbuff_t *tvb, int offset, int max_len,
     if (max_len && offset - start_offset > max_len - 1) {
       break;
     }
+    if (len >= 0 && maxname <= 0) {
+      /* The consumed length is known (a pointer was followed) and the
+         name buffer is full: nothing more can be added, so stop instead
+         of walking labels and pointers whose result is discarded. */
+      break;
+    }
     component_len = tvb_get_uint8(tvb, offset);
     offset++;
     if (component_len == 0) {
@@ -1653,7 +1665,7 @@ expand_dns_name(wmem_allocator_t* scope, tvbuff_t *tvb, int offset, int max_len,
          * If we find a pointer to itself, it is a trivial loop. Otherwise if we
          * processed a large number of pointers, assume an indirect loop.
          */
-        if (indir_offset == offset + 2 || pointers_count > MAX_DNAME_LEN) {
+        if (indir_offset == offset - 2 || pointers_count > MAX_DNAME_LEN) {
           *name="<Name contains a pointer that loops>";
           *name_len = (unsigned)strlen(*name);
           if (len < min_len) {
@@ -1821,6 +1833,24 @@ rfc1876_angle(tvbuff_t *tvb, int offset, bool longitude)
   return buf;
 }
 
+/* Select the array that dissect_rr() stores the TTLs of the next records
+   in. At most "count" records follow, so no more than that is needed. */
+static void
+dns_set_ttl_array(packet_info *pinfo, dns_tap_ttls_t *tap_data, unsigned which, unsigned count)
+{
+  if (!dns_qr_statistics_enabled) {
+    return;
+  }
+  if (count > TTL_MAXIMUM_ELEMENTS) {
+    count = TTL_MAXIMUM_ELEMENTS;
+  }
+  tap_data->ttls[which] = wmem_alloc_array(pinfo->pool, unsigned, count);
+  tap_data->ttl_count[which] = 0;
+  p_dns_qr_r_rx_ttls = tap_data->ttls[which];
+  p_dns_qr_r_rx_ttl_index = &tap_data->ttl_count[which];
+  dns_qr_r_rx_ttl_max = count;
+}
+
 static int
 dissect_dns_query(tvbuff_t *tvb, int offset, int dns_data_offset,
   packet_info *pinfo, proto_tree *dns_tree, bool is_mdns,
@@ -1985,11 +2015,11 @@ add_rr_to_tree(proto_tree  *rr_tree, tvbuff_t *tvb, int offset,
   if (dns_qr_statistics_enabled && p_dns_qr_r_rx_ttls && p_dns_qr_r_rx_ttl_index) {
     // cap (or limit check) has been put in-place to avoid overflow
     // check https://gitlab.com/wireshark/wireshark/-/issues/19700
-    if (*p_dns_qr_r_rx_ttl_index < TTL_MAXIMUM_ELEMENTS) {
+    if (*p_dns_qr_r_rx_ttl_index < dns_qr_r_rx_ttl_max) {
       p_dns_qr_r_rx_ttls[(*p_dns_qr_r_rx_ttl_index)++] = ttl_value;
     }
     else {
-      ws_debug("index(%u) >= (%u)TTL_MAXIMUM_ELEMENTS", *p_dns_qr_r_rx_ttl_index, TTL_MAXIMUM_ELEMENTS);
+      ws_debug("index(%u) >= (%u)", *p_dns_qr_r_rx_ttl_index, dns_qr_r_rx_ttl_max);
     }
   }
   proto_item_append_text(ttl_item, " (%s)", unsigned_time_secs_to_str(pinfo->pool, ttl_value));
@@ -3498,6 +3528,11 @@ dissect_dns_answer(tvbuff_t *tvb, int offsetx, int dns_data_offset,
       a6_offset = cur_offset;
       pre_len = tvb_get_uint8(tvb, cur_offset);
       cur_offset++;
+      if (pre_len > 128) {
+        proto_tree_add_expert_format_remaining(rr_tree, pinfo, &ei_dns_a6_prefix_len, tvb, a6_offset,
+                                               "A6 prefix length %u is greater than 128", pre_len);
+        break;
+      }
       suf_len = 128 - pre_len;
       suf_octet_count = suf_len ? (suf_len - 1) / 8 + 1 : 0;
       /* Pad prefix */
@@ -3560,6 +3595,7 @@ dissect_dns_answer(tvbuff_t *tvb, int offsetx, int dns_data_offset,
       uint16_t optcode, optlen;
       proto_item *rropt, *rroptlen;
       proto_tree *rropt_tree;
+      int opt_end, rropt_len_end;
 
       while (rropt_len > 0) {
         optcode = tvb_get_ntohs(tvb, cur_offset);
@@ -3577,31 +3613,25 @@ dissect_dns_answer(tvbuff_t *tvb, int offsetx, int dns_data_offset,
         cur_offset += 2;
 
         proto_tree_add_item(rropt_tree, hf_dns_opt_data, tvb, cur_offset, optlen, ENC_NA);
+        opt_end = cur_offset + optlen;
+        rropt_len_end = rropt_len - optlen;
         switch(optcode) {
 
           case O_LLQ: /* Long-Lived Queries (RFC8764) */
           {
               if (optlen != 18) {
                   expert_add_info(pinfo, rroptlen, &ei_dns_opt_bad_length);
-                  cur_offset += optlen;
-                  rropt_len  -= optlen;
                   break;
               }
               proto_tree_add_item(rropt_tree, hf_dns_opt_llq_version, tvb, cur_offset, 2, ENC_BIG_ENDIAN);
               cur_offset += 2;
-              rropt_len  -= 2;
               proto_tree_add_item(rropt_tree, hf_dns_opt_llq_opcode, tvb, cur_offset, 2, ENC_BIG_ENDIAN);
               cur_offset += 2;
-              rropt_len  -= 2;
               proto_tree_add_item(rropt_tree, hf_dns_opt_llq_error, tvb, cur_offset, 2, ENC_BIG_ENDIAN);
               cur_offset += 2;
-              rropt_len  -= 2;
               proto_tree_add_item(rropt_tree, hf_dns_opt_llq_id, tvb, cur_offset, 8, ENC_BIG_ENDIAN);
               cur_offset += 8;
-              rropt_len  -= 8;
               proto_tree_add_item(rropt_tree, hf_dns_opt_llq_lease, tvb, cur_offset, 4, ENC_BIG_ENDIAN);
-              cur_offset += 4;
-              rropt_len  -= 4;
           }
           break;
 
@@ -3609,17 +3639,12 @@ dissect_dns_answer(tvbuff_t *tvb, int offsetx, int dns_data_offset,
           {
               if (optlen != 4 && optlen != 8) {
                   expert_add_info(pinfo, rroptlen, &ei_dns_opt_bad_length);
-                  cur_offset += optlen;
-                  rropt_len  -= optlen;
                   break;
               }
               proto_tree_add_item(rropt_tree, hf_dns_opt_ul_lease, tvb, cur_offset, 4, ENC_BIG_ENDIAN);
               cur_offset += 4;
-              rropt_len  -= 4;
               if (optlen == 8) { /* 8-byte variant: KEY-LEASE present */
                   proto_tree_add_item(rropt_tree, hf_dns_opt_ul_key_lease, tvb, cur_offset, 4, ENC_BIG_ENDIAN);
-                  cur_offset += 4;
-                  rropt_len  -= 4;
               }
           }
           break;
@@ -3630,8 +3655,6 @@ dissect_dns_answer(tvbuff_t *tvb, int offsetx, int dns_data_offset,
                   break; /* query: no data */
               }
               proto_tree_add_item(rropt_tree, hf_dns_opt_nsid, tvb, cur_offset, optlen, ENC_NA);
-              cur_offset += optlen;
-              rropt_len  -= optlen;
           }
           break;
 
@@ -3642,13 +3665,9 @@ dissect_dns_answer(tvbuff_t *tvb, int offsetx, int dns_data_offset,
               }
               if (optlen != 4) {
                   expert_add_info(pinfo, rroptlen, &ei_dns_opt_bad_length);
-                  cur_offset += optlen;
-                  rropt_len  -= optlen;
                   break;
               }
               proto_tree_add_item(rropt_tree, hf_dns_opt_edns_expire, tvb, cur_offset, 4, ENC_BIG_ENDIAN);
-              cur_offset += 4;
-              rropt_len  -= 4;
           }
           break;
 
@@ -3657,7 +3676,6 @@ dissect_dns_answer(tvbuff_t *tvb, int offsetx, int dns_data_offset,
             while (optlen != 0) {
               proto_tree_add_item(rropt_tree, hf_dns_opt_dau, tvb, cur_offset, 1, ENC_BIG_ENDIAN);
               cur_offset += 1;
-              rropt_len  -= 1;
               optlen -= 1;
             }
           }
@@ -3668,7 +3686,6 @@ dissect_dns_answer(tvbuff_t *tvb, int offsetx, int dns_data_offset,
             while (optlen != 0) {
               proto_tree_add_item(rropt_tree, hf_dns_opt_dhu, tvb, cur_offset, 1, ENC_BIG_ENDIAN);
               cur_offset += 1;
-              rropt_len  -= 1;
               optlen -= 1;
             }
           }
@@ -3679,7 +3696,6 @@ dissect_dns_answer(tvbuff_t *tvb, int offsetx, int dns_data_offset,
             while (optlen != 0) {
               proto_tree_add_item(rropt_tree, hf_dns_opt_n3u, tvb, cur_offset, 1, ENC_BIG_ENDIAN);
               cur_offset += 1;
-              rropt_len  -= 1;
               optlen -= 1;
             }
           }
@@ -3693,7 +3709,7 @@ dissect_dns_answer(tvbuff_t *tvb, int offsetx, int dns_data_offset,
           case O_CLIENT_SUBNET:
           {
             uint16_t family;
-            uint16_t addr_len = optlen - 4;
+            uint16_t addr_len;
             /* Initialize bytes, the largest member; {0} initializes only
              * the first member (always strictly true, made explicit in C23);
              * Clang 18, GCC 15 and later no longer clear the rest of the
@@ -3703,6 +3719,11 @@ dissect_dns_answer(tvbuff_t *tvb, int offsetx, int dns_data_offset,
               uint8_t bytes[16];
             } ip_addr = {.bytes = {0}};
 
+            if (optlen < 4) {
+              expert_add_info(pinfo, rroptlen, &ei_dns_opt_bad_length);
+              break;
+            }
+            addr_len = optlen - 4;
             proto_tree_add_item_ret_uint16(rropt_tree, hf_dns_opt_client_family, tvb, cur_offset, 2, ENC_BIG_ENDIAN, &family);
             cur_offset += 2;
             proto_tree_add_item(rropt_tree, hf_dns_opt_client_netmask, tvb, cur_offset, 1, ENC_BIG_ENDIAN);
@@ -3740,20 +3761,19 @@ dissect_dns_answer(tvbuff_t *tvb, int offsetx, int dns_data_offset,
           }
               break;
             }
-            cur_offset += (optlen - 4);
-            rropt_len  -= optlen;
           }
           break;
 
           case O_COOKIE:
           {
+            if (optlen < 8) {
+              expert_add_info(pinfo, rroptlen, &ei_dns_opt_bad_length);
+              break;
+            }
             proto_tree_add_item(rropt_tree, hf_dns_opt_cookie_client, tvb, cur_offset, 8, ENC_NA);
             cur_offset += 8;
-            rropt_len  -= 8;
             optlen -= 8;
             proto_tree_add_item(rropt_tree, hf_dns_opt_cookie_server, tvb, cur_offset, optlen, ENC_NA);
-            cur_offset += optlen;
-            rropt_len  -= optlen;
           }
           break;
 
@@ -3762,16 +3782,12 @@ dissect_dns_answer(tvbuff_t *tvb, int offsetx, int dns_data_offset,
             if (optlen == 2) {
               proto_tree_add_item(rropt_tree, hf_dns_opt_edns_tcp_keepalive_timeout, tvb, cur_offset, 2, ENC_BIG_ENDIAN);
             }
-            cur_offset += optlen;
-            rropt_len  -= optlen;
           }
           break;
 
           case O_PADDING:
           {
             proto_tree_add_item(rropt_tree, hf_dns_opt_padding, tvb, cur_offset, optlen, ENC_NA);
-            cur_offset += optlen;
-            rropt_len  -= optlen;
           }
           break;
 
@@ -3780,8 +3796,6 @@ dissect_dns_answer(tvbuff_t *tvb, int offsetx, int dns_data_offset,
             if (optlen) {
               proto_tree_add_item(rropt_tree, hf_dns_opt_chain_fqdn, tvb, cur_offset, optlen, ENC_ASCII);
             }
-            cur_offset += optlen;
-            rropt_len  -= optlen;
           }
           break;
 
@@ -3790,7 +3804,6 @@ dissect_dns_answer(tvbuff_t *tvb, int offsetx, int dns_data_offset,
             while (optlen >= 2) {
               proto_tree_add_item(rropt_tree, hf_dns_opt_key_tag, tvb, cur_offset, 2, ENC_BIG_ENDIAN);
               cur_offset += 2;
-              rropt_len  -= 2;
               optlen     -= 2;
             }
           }
@@ -3801,11 +3814,8 @@ dissect_dns_answer(tvbuff_t *tvb, int offsetx, int dns_data_offset,
             if (optlen >= 2) {
               proto_tree_add_item(rropt_tree, hf_dns_opt_ext_error_info_code, tvb, cur_offset, 2, ENC_BIG_ENDIAN);
               cur_offset += 2;
-              rropt_len  -= 2;
               if (optlen > 2) {
                 proto_tree_add_item(rropt_tree, hf_dns_opt_ext_error_extra_text, tvb, cur_offset, optlen - 2, ENC_UTF_8);
-                cur_offset += (optlen - 2);
-                rropt_len  -= (optlen - 2);
               }
             }
           }
@@ -3821,9 +3831,6 @@ dissect_dns_answer(tvbuff_t *tvb, int offsetx, int dns_data_offset,
                                     &dname, &dname_len);
             name_out = format_text(pinfo->pool, dname, dname_len);
             proto_tree_add_string(rropt_tree, hf_dns_opt_agent_domain, tvb, cur_offset, used_bytes, name_out);
-
-            cur_offset += used_bytes;
-            rropt_len  -= used_bytes;
           }
           break;
 
@@ -3833,21 +3840,15 @@ dissect_dns_answer(tvbuff_t *tvb, int offsetx, int dns_data_offset,
             if (optlen >= 2) {
               proto_tree_add_item(rropt_tree, hf_dns_opt_zoneversion_labelcount, tvb, cur_offset, 1, ENC_NA);
               cur_offset += 1;
-              rropt_len  -= 1;
               proto_tree_add_item_ret_uint(rropt_tree, hf_dns_opt_zoneversion_type, tvb, cur_offset, 1, ENC_NA, &type);
               cur_offset += 1;
-              rropt_len  -= 1;
               if (optlen > 2) {
                 switch (type) {
                   case DNS_ZONEVERSION_TYPE_SOA_SERIAL:
                     proto_tree_add_item(rropt_tree, hf_dns_opt_zoneversion_soa, tvb, cur_offset, 4, ENC_BIG_ENDIAN);
-                    cur_offset += 4;
-                    rropt_len  -= 4;
                     break;
                   default:
                     proto_tree_add_item(rropt_tree, hf_dns_opt_zoneversion_version, tvb, cur_offset, optlen - 2, ENC_NA);
-                    cur_offset += (optlen - 2);
-                    rropt_len  -= (optlen - 2);
                 }
               }
             }
@@ -3860,19 +3861,18 @@ dissect_dns_answer(tvbuff_t *tvb, int offsetx, int dns_data_offset,
             while (optlen >= 2) {
               proto_tree_add_item(rropt_tree, hf_dns_opt_mqtype, tvb, cur_offset, 2, ENC_BIG_ENDIAN);
               cur_offset += 2;
-              rropt_len  -= 2;
               optlen     -= 2;
             }
           }
           break;
 
           default:
-          {
-            cur_offset += optlen;
-            rropt_len  -= optlen;
-          }
-          break;
+            break;
         }
+        /* Continue with the next option at the end of this one,
+           whatever the option decoding consumed. */
+        cur_offset = opt_end;
+        rropt_len = rropt_len_end;
       }
     }
     break;
@@ -4981,6 +4981,7 @@ dissect_dns_common(tvbuff_t *tvb, packet_info *pinfo, proto_tree *tree,
   dns_transaction_t *dns_trans = NULL;
   wmem_tree_key_t    key[3];
   struct DnsTap     *dns_stats;
+  dns_tap_ttls_t    *dns_tap_data;
   wmem_list_t       *rr_types;
   uint16_t           qtype = 0;
   uint16_t           qclass = 0;
@@ -5301,19 +5302,23 @@ dissect_dns_common(tvbuff_t *tvb, packet_info *pinfo, proto_tree *tree,
   }
 
   rr_types = wmem_list_new(pinfo->pool);
+  dns_tap_data = wmem_new0(pinfo->pool, dns_tap_ttls_t);
+  p_dns_qr_r_rx_ttls = NULL;
+  p_dns_qr_r_rx_ttl_index = NULL;
 
   if (quest > 0) {
     /* If this is a response, don't add information about the queries
        to the summary, just add information about the answers. */
     cur_off += dissect_query_records(tvb, cur_off, dns_data_offset, quest, pinfo,
                                      dns_tree, isupdate, is_mdns, &is_multiple_responds);
-    dns_trans->multiple_responds = is_multiple_responds;
+    if (!PINFO_FD_VISITED(pinfo) && !(flags & F_RESPONSE)) {
+      dns_trans->multiple_responds = is_multiple_responds;
+    }
   }
 
   if (ans > 0) {
     // set answer array and its index
-    p_dns_qr_r_rx_ttls = dns_qr_r_ra_ttls;
-    p_dns_qr_r_rx_ttl_index = &dns_qr_r_ra_ttl_index;
+    dns_set_ttl_array(pinfo, dns_tap_data, TTL_ARRAY_ANSWER, ans);
     /* If this is a request, don't add information about the answers
        to the summary, just add information about the queries. */
     cur_off += dissect_answer_records(tvb, cur_off, dns_data_offset, ans,
@@ -5326,8 +5331,7 @@ dissect_dns_common(tvbuff_t *tvb, packet_info *pinfo, proto_tree *tree,
      additional records, to the summary. */
   if (auth > 0) {
     // set authority array and its index
-    p_dns_qr_r_rx_ttls = dns_qr_r_ru_ttls;
-    p_dns_qr_r_rx_ttl_index = &dns_qr_r_ru_ttl_index;
+    dns_set_ttl_array(pinfo, dns_tap_data, TTL_ARRAY_AUTHORITY, auth);
     cur_off += dissect_answer_records(tvb, cur_off, dns_data_offset, auth, dns_tree,
                                       (isupdate ? "Updates" :
                                        "Authoritative nameservers"),
@@ -5336,8 +5340,7 @@ dissect_dns_common(tvbuff_t *tvb, packet_info *pinfo, proto_tree *tree,
 
   if (add > 0) {
     // set additional array and its index
-    p_dns_qr_r_rx_ttls = dns_qr_r_rd_ttls;
-    p_dns_qr_r_rx_ttl_index = &dns_qr_r_rd_ttl_index;
+    dns_set_ttl_array(pinfo, dns_tap_data, TTL_ARRAY_ADDITIONAL, add);
     cur_off += dissect_answer_records(tvb, cur_off, dns_data_offset, add, dns_tree, "Additional records",
                                       pinfo, is_mdns, rr_types);
   }
@@ -5418,7 +5421,7 @@ dissect_dns_common(tvbuff_t *tvb, packet_info *pinfo, proto_tree *tree,
   } else if (is_llmnr) {
     /* TODO */
   } else {
-    dns_stats = wmem_new0(pinfo->pool, struct DnsTap);
+    dns_stats = &dns_tap_data->tap;
     dns_stats->packet_rcode = rcode;
     dns_stats->packet_opcode = opcode;
     dns_stats->packet_qr = flags >> 15;
@@ -5467,10 +5470,6 @@ dissect_dns_common(tvbuff_t *tvb, packet_info *pinfo, proto_tree *tree,
     else {
       ws_label_strcpy(dns_stats->source, sizeof(dns_stats->source), 0, (const uint8_t*)"n/a", 0);
     }
-    // resetting to zero for the next response
-    dns_qr_r_ra_ttl_index = 0;
-    dns_qr_r_ru_ttl_index = 0;
-    dns_qr_r_rd_ttl_index = 0;
     tap_queue_packet(dns_tap, pinfo, dns_stats);
   }
 }
@@ -5899,6 +5898,7 @@ static tap_packet_status dns_qr_stats_tree_packet(stats_tree* st, packet_info* p
   char buf[256];
   static int st_node = 1;
   const struct DnsTap* pi = (const struct DnsTap*)p;
+  const dns_tap_ttls_t* pt = (const dns_tap_ttls_t*)p;
 
   // t  = Total
   if (dns_qr_t_statistics_enabled) {
@@ -6494,32 +6494,29 @@ static tap_packet_status dns_qr_stats_tree_packet(stats_tree* st, packet_info* p
       // rt_a = Answers
       if (dns_qr_rt_a_statistics_enabled) {
         ws_debug("rt_a = Response-TTL_Answers\n");
-        unsigned ui_limit = pi->nanswers;
-        if (ui_limit > TTL_MAXIMUM_ELEMENTS) { // limit check to avoid overflow
-          ws_debug("rt_a = Response-TTL_Answers (answers(%u) > (%u)TTL_MAXIMUM_ELEMENTS) (iterating up to TTL_MAXIMUM_ELEMENTS)\n", ui_limit, TTL_MAXIMUM_ELEMENTS);
-          ui_limit = TTL_MAXIMUM_ELEMENTS;
-        }
+        // only the ttls stored while dissecting this PDU are valid
+        unsigned ui_limit = pt->ttls[0] ? pt->ttl_count[0] : 0;
         for (unsigned ui = 0; ui < ui_limit; ui++) {
           tick_stat_node(st, st_str_qr_rt_a_packets, st_node_qr_rt_packets, true);
-          if (dns_qr_r_ra_ttls[ui] == 0) {
+          if (pt->ttls[0][ui] == 0) {
             st_node = tick_stat_node(st, "zero", st_node_qr_rt_a_packets, true);
           }
-          else if (dns_qr_r_ra_ttls[ui] <= 60) {
+          else if (pt->ttls[0][ui] <= 60) {
             st_node = tick_stat_node(st, "<= minute", st_node_qr_rt_a_packets, true);
           }
-          else if (dns_qr_r_ra_ttls[ui] <= 3600) {
+          else if (pt->ttls[0][ui] <= 3600) {
             st_node = tick_stat_node(st, "<= hour", st_node_qr_rt_a_packets, true);
           }
-          else if (dns_qr_r_ra_ttls[ui] <= 86400) {
+          else if (pt->ttls[0][ui] <= 86400) {
             st_node = tick_stat_node(st, "<= day", st_node_qr_rt_a_packets, true);
           }
-          else if (dns_qr_r_ra_ttls[ui] <= 604800) {
+          else if (pt->ttls[0][ui] <= 604800) {
             st_node = tick_stat_node(st, "<= week", st_node_qr_rt_a_packets, true);
           }
-          else if (dns_qr_r_ra_ttls[ui] <= 2628000) {
+          else if (pt->ttls[0][ui] <= 2628000) {
             st_node = tick_stat_node(st, "<= month", st_node_qr_rt_a_packets, true);
           }
-          else if (dns_qr_r_ra_ttls[ui] <= 31536000) {
+          else if (pt->ttls[0][ui] <= 31536000) {
             st_node = tick_stat_node(st, "<= year", st_node_qr_rt_a_packets, true);
           }
           else {
@@ -6534,32 +6531,29 @@ static tap_packet_status dns_qr_stats_tree_packet(stats_tree* st, packet_info* p
       // rt_u = aUthority
       if (dns_qr_rt_u_statistics_enabled) {
         ws_debug("rt_u = Response-TTL_aUthority\n");
-        unsigned ui_limit = pi->nauthorities;
-        if (ui_limit > TTL_MAXIMUM_ELEMENTS) { // limit check to avoid overflow
-          ws_debug("rt_a = Response-TTL_Answers (authorities(%u) > (%u)TTL_MAXIMUM_ELEMENTS) (iterating up to TTL_MAXIMUM_ELEMENTS)\n", ui_limit, TTL_MAXIMUM_ELEMENTS);
-          ui_limit = TTL_MAXIMUM_ELEMENTS;
-        }
+        // only the ttls stored while dissecting this PDU are valid
+        unsigned ui_limit = pt->ttls[1] ? pt->ttl_count[1] : 0;
         for (unsigned ui = 0; ui < ui_limit; ui++) {
           tick_stat_node(st, st_str_qr_rt_u_packets, st_node_qr_rt_packets, true);
-          if (dns_qr_r_ru_ttls[ui] == 0) {
+          if (pt->ttls[1][ui] == 0) {
             st_node = tick_stat_node(st, "zero", st_node_qr_rt_u_packets, true);
           }
-          else if (dns_qr_r_ru_ttls[ui] <= 60) {
+          else if (pt->ttls[1][ui] <= 60) {
             st_node = tick_stat_node(st, "<= minute", st_node_qr_rt_u_packets, true);
           }
-          else if (dns_qr_r_ru_ttls[ui] <= 3600) {
+          else if (pt->ttls[1][ui] <= 3600) {
             st_node = tick_stat_node(st, "<= hour", st_node_qr_rt_u_packets, true);
           }
-          else if (dns_qr_r_ru_ttls[ui] <= 86400) {
+          else if (pt->ttls[1][ui] <= 86400) {
             st_node = tick_stat_node(st, "<= day", st_node_qr_rt_u_packets, true);
           }
-          else if (dns_qr_r_ru_ttls[ui] <= 604800) {
+          else if (pt->ttls[1][ui] <= 604800) {
             st_node = tick_stat_node(st, "<= week", st_node_qr_rt_u_packets, true);
           }
-          else if (dns_qr_r_ru_ttls[ui] <= 2628000) {
+          else if (pt->ttls[1][ui] <= 2628000) {
             st_node = tick_stat_node(st, "<= month", st_node_qr_rt_u_packets, true);
           }
-          else if (dns_qr_r_ru_ttls[ui] <= 31536000) {
+          else if (pt->ttls[1][ui] <= 31536000) {
             st_node = tick_stat_node(st, "<= year", st_node_qr_rt_u_packets, true);
           }
           else {
@@ -6574,32 +6568,29 @@ static tap_packet_status dns_qr_stats_tree_packet(stats_tree* st, packet_info* p
       // rt_d = aDditional
       if (dns_qr_rt_d_statistics_enabled) {
         ws_debug("rt_d = Response-TTL_aDditional\n");
-        unsigned ui_limit = pi->nadditionals;
-        if (ui_limit > TTL_MAXIMUM_ELEMENTS) { // limit check to avoid overflow
-          ws_debug("rt_a = Response-TTL_Answers (additionals(%u) > (%u)TTL_MAXIMUM_ELEMENTS) (iterating up to TTL_MAXIMUM_ELEMENTS)\n", ui_limit, TTL_MAXIMUM_ELEMENTS);
-          ui_limit = TTL_MAXIMUM_ELEMENTS;
-        }
+        // only the ttls stored while dissecting this PDU are valid
+        unsigned ui_limit = pt->ttls[2] ? pt->ttl_count[2] : 0;
         for (unsigned ui = 0; ui < ui_limit; ui++) {
           tick_stat_node(st, st_str_qr_rt_d_packets, st_node_qr_rt_packets, true);
-          if (dns_qr_r_rd_ttls[ui] == 0) {
+          if (pt->ttls[2][ui] == 0) {
             st_node = tick_stat_node(st, "zero", st_node_qr_rt_d_packets, true);
           }
-          else if (dns_qr_r_rd_ttls[ui] <= 60) {
+          else if (pt->ttls[2][ui] <= 60) {
             st_node = tick_stat_node(st, "<= minute", st_node_qr_rt_d_packets, true);
           }
-          else if (dns_qr_r_rd_ttls[ui] <= 3600) {
+          else if (pt->ttls[2][ui] <= 3600) {
             st_node = tick_stat_node(st, "<= hour", st_node_qr_rt_d_packets, true);
           }
-          else if (dns_qr_r_rd_ttls[ui] <= 86400) {
+          else if (pt->ttls[2][ui] <= 86400) {
             st_node = tick_stat_node(st, "<= day", st_node_qr_rt_d_packets, true);
           }
-          else if (dns_qr_r_rd_ttls[ui] <= 604800) {
+          else if (pt->ttls[2][ui] <= 604800) {
             st_node = tick_stat_node(st, "<= week", st_node_qr_rt_d_packets, true);
           }
-          else if (dns_qr_r_rd_ttls[ui] <= 2628000) {
+          else if (pt->ttls[2][ui] <= 2628000) {
             st_node = tick_stat_node(st, "<= month", st_node_qr_rt_d_packets, true);
           }
-          else if (dns_qr_r_rd_ttls[ui] <= 31536000) {
+          else if (pt->ttls[2][ui] <= 31536000) {
             st_node = tick_stat_node(st, "<= year", st_node_qr_rt_d_packets, true);
           }
           else {
@@ -8510,6 +8501,7 @@ proto_register_dns(void)
 
   static ei_register_info ei[] = {
     { &ei_dns_a_class_undecoded, { "dns.a.class.undecoded", PI_UNDECODED, PI_NOTE, "Undecoded class", EXPFILL }},
+    { &ei_dns_a6_prefix_len, { "dns.a6.prefix_len.invalid", PI_MALFORMED, PI_ERROR, "Invalid A6 prefix length", EXPFILL }},
     { &ei_dns_opt_bad_length, { "dns.rr.opt.bad_length", PI_MALFORMED, PI_ERROR, "Length too long for any type of IP address.", EXPFILL }},
     { &ei_dns_undecoded_option, { "dns.undecoded.type", PI_UNDECODED, PI_NOTE, "Undecoded option", EXPFILL }},
     { &ei_dns_depr_opc, { "dns.depr.opc", PI_PROTOCOL, PI_WARN, "Deprecated opcode", EXPFILL }},

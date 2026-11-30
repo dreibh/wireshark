@@ -121,9 +121,10 @@ public:
     /**
      * @brief Copies an existing row and inserts the copy.
      * @param original The model index of the row to copy.
+     * @param row The row to insert the copy at, after the own rows if -1.
      * @return The model index of the new copied row.
      */
-    QModelIndex copyRow(QModelIndex original);
+    QModelIndex copyRow(QModelIndex original, int row = -1);
 
     /**
      * @brief Moves a row from one position to another.
@@ -200,18 +201,18 @@ public:
     QModelIndex findRowForColumnContent(QVariant columnContent, int columnToCheckAgainst, int role = Qt::DisplayRole);
 
     /**
-     * @brief Selects where the records come from, reloading the inherited records.
-     * @param mode The inherit mode.
+     * @brief Selects whether the parent profiles are included, reloading the inherited records.
+     * @param include_parent Whether the parent profiles are included.
      * @param error Set to an error message on failure.
      * @return True if successful.
      */
-    bool setInheritMode(profile_inherit_e mode, QString &error);
+    bool setIncludeParent(bool include_parent, QString &error);
 
     /**
-     * @brief Where the records come from.
-     * @return The inherit mode.
+     * @brief Whether the parent profiles are included.
+     * @return true if inherited.
      */
-    profile_inherit_e inheritMode() const;
+    bool includesParent() const;
 
     /**
      * @brief The number of the profile's own records, which come first.
@@ -311,9 +312,6 @@ private:
 
     /** @brief Updates overridden_ whenever the rows change. */
     void followOverridden();
-
-    /** @brief The edit state of the own records, while hidden in PROFILE_INHERIT_PARENT_ONLY mode. */
-    QVector<bool> hidden_dirty_;
 
     /** @brief Vector tracking which records have been modified. */
     QVector<bool> dirty_records;

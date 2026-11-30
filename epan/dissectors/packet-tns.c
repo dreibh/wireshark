@@ -1477,6 +1477,7 @@ typedef struct _tns_call_t {
 	uint32_t lob_op;        /* TTI_LOBOPS operation */
 	uint32_t lob_locator_len; /* ... its source locator length */
 	bool lob_amount;        /* ... whether it sent an amount */
+	uint32_t lob_scn_len;   /* ... the number of SCN slots it sent */
 	uint8_t lob_flags[4];   /* ... its locator's flag bytes 1 to 4 */
 	bool lob_flags_known;
 } tns_call_t;
@@ -4718,17 +4719,22 @@ static int dissect_tns_piggyback_body(tvbuff_t *tvb, packet_info *pinfo, proto_t
 			/* End-to-end attributes: a flags word saying which changed,
 			 * then a (pointer, length) header for each attribute - some
 			 * never used - and finally the strings of those that have a
-			 * value, in the same order. */
+			 * value, in the same order. Below 12.1 there is no dbop,
+			 * and a string is its bytes alone, its length being in its
+			 * header. */
 			static int * const hfs[] = { &hf_tns_data_pgy_client_id, &hf_tns_data_pgy_module,
 				&hf_tns_data_pgy_action, NULL, &hf_tns_data_pgy_client_info, NULL, NULL,
 				&hf_tns_data_pgy_dbop };
 			int lens[array_length(hfs)];
+			unsigned fv = tns_field_version(pinfo);
+			bool framed = fv == 0 || fv >= TNS_FV_12_1;
+			unsigned num_attrs = framed ? array_length(hfs) : array_length(hfs) - 1;
 
 			offset += 2;                                   /* cidnam, cidser pointers */
 			start = offset;
 			offset += get_sb4_custom(tvb, offset, &v);
 			proto_tree_add_uint(tree, hf_tns_data_pgy_e2e_flags, tvb, start, offset - start, v);
-			for ( unsigned i = 0; i < array_length(hfs); i++ )
+			for ( unsigned i = 0; i < num_attrs; i++ )
 			{
 				uint8_t ptr = tvb_get_uint8(tvb, offset);
 				offset += 1;
@@ -4741,11 +4747,17 @@ static int dissect_tns_piggyback_body(tvbuff_t *tvb, packet_info *pinfo, proto_t
 					offset += get_sb4_custom(tvb, offset, &v);
 				}
 			}
-			for ( unsigned i = 0; i < array_length(hfs); i++ )
+			for ( unsigned i = 0; i < num_attrs; i++ )
 			{
 				const char *str = NULL;
 				if ( lens[i] <= 0 )
 					continue;
+				if ( !framed )
+				{
+					proto_tree_add_item(tree, *hfs[i], tvb, offset, lens[i], ENC_UTF_8);
+					offset += lens[i];
+					continue;
+				}
 				start = offset;
 				offset += get_dalc_custom(tvb, pinfo, offset, &str);
 				if ( str )
@@ -7125,19 +7137,25 @@ static int dissect_tns_message(tvbuff_t *tvb, int offset, packet_info *pinfo, pr
 						tvb, start, offset - start);
 					define_count = 0;
 				}
-				/* registration id (low half), the al8objlist / al8objlen /
-				 * al8blv pointers, al8blvl, the al8dnam pointer, al8dnaml
-				 * and the registration id's high half */
+				/* registration id (low half), the al8objlist and
+				 * al8objlen pointers */
 				offset += get_sb4_custom(tvb, offset, &v);
-				offset += 3;
-				offset += get_sb4_custom(tvb, offset, &v);
-				offset += 1;
-				offset += get_sb4_custom(tvb, offset, &v);
-				offset += get_sb4_custom(tvb, offset, &v);
-				/* 12.1 adds the per-row DML count block (a pointer, the
+				offset += 2;
+				/* 11g adds the al8blv pointer, al8blvl, the al8dnam
+				 * pointer, al8dnaml and the registration id's high
+				 * half; a session with a 10.2 server has none of them.
+				 * 12.1 adds the per-row DML count block (a pointer, the
 				 * execution count, a pointer), 12.2 the SQL signature and
 				 * SQL id fields, 12.2 ext 1 the chunk ids */
 				unsigned fv = tns_field_version(pinfo);
+				if ( fv == 0 || fv > TNS_FV_10_2 )
+				{
+					offset += 1;
+					offset += get_sb4_custom(tvb, offset, &v);
+					offset += 1;
+					offset += get_sb4_custom(tvb, offset, &v);
+					offset += get_sb4_custom(tvb, offset, &v);
+				}
 				if ( fv >= TNS_FV_12_1 )
 				{
 					offset += 1;
@@ -7281,16 +7299,15 @@ static int dissect_tns_message(tvbuff_t *tvb, int offset, packet_info *pinfo, pr
 							ett_tns_bind, &bind_item, "Bind %d: %s", i + 1,
 							val_to_str_const(btype, tns_data_types, "unknown"));
 						offset = dissect_tns_oac(tvb, pinfo, bind_tree, offset, &bcols[i]);
-						/* Below 12.1 the descriptor of a bind whose value
-						 * rides under a locator - a CLOB, BLOB, JSON or
-						 * VECTOR - carries a trailing byte the others
-						 * lack; 12.1 drops it, and from 12.2 every OAC
-						 * carries an oaccolid, which the OAC decoder
-						 * reads. */
-						if ( (btype == TNS_DATATYPE_CLOB || btype == TNS_DATATYPE_BLOB
-							|| btype == TNS_DATATYPE_JSON || btype == TNS_DATATYPE_VECTOR)
-							&& tns_field_version(pinfo) < TNS_FV_12_1 )
-							offset += 1;
+						/* A JSON or VECTOR bind comes from a 21c or later
+						 * client, so with the field version unknown its
+						 * descriptor has the oaccolid 12.2 adds. */
+						if ( (btype == TNS_DATATYPE_JSON || btype == TNS_DATATYPE_VECTOR)
+							&& tns_field_version(pinfo) == 0 )
+						{
+							int colid = 0;
+							offset += get_sb4_custom(tvb, offset, &colid);
+						}
 						proto_item_set_len(bind_item, offset - b_start);
 					}
 
@@ -7393,16 +7410,17 @@ static int dissect_tns_message(tvbuff_t *tvb, int offset, packet_info *pinfo, pr
 				 *   ub4 short source offset | ub4 short dest offset |
 				 *   ub1 charset pointer | ub1 short amount pointer |
 				 *   ub1 null-LOB pointer | ub4 operation |
-				 *   ub1 SCN array pointer | ub1 SCN array length |
+				 *   ub1 SCN array pointer | ub4 SCN array length |
 				 *   ub8 source offset | ub8 dest offset |
 				 *   ub1 amount pointer | 3 x ub2 array-LOB slots (fixed) |
 				 *   [locator] | [ub4 charset, CREATE_TEMP] |
-				 *   [0x0E and the data, WRITE] | [ub8 amount]
+				 *   [ub4 SCN slots] | [ub8 amount] |
+				 *   [0x0E and the data, WRITE]
 				 * The locator is as long as the source locator length says;
 				 * a temporary LOB's carries its own ub2 length prefix, which
 				 * that length counts. */
-				int v = 0, op = 0, loc_len = 0, start;
-				uint8_t src_ptr, charset_ptr, amount_ptr;
+				int v = 0, op = 0, loc_len = 0, scn_len = 0, start;
+				uint8_t src_ptr, charset_ptr, amount_ptr, scn_ptr;
 				uint64_t u = 0;
 
 				src_ptr = tvb_get_uint8(tvb, offset);
@@ -7420,8 +7438,12 @@ static int dissect_tns_message(tvbuff_t *tvb, int offset, packet_info *pinfo, pr
 				proto_tree_add_uint(data_tree, hf_tns_data_lob_op, tvb, start, offset - start, op);
 				col_append_fstr(pinfo->cinfo, COL_INFO, " [%s]",
 					val_to_str_const(op, tns_lob_ops, "unknown"));
-				/* scn-array pointer flag + length */
-				offset += 2;
+				/* SCN array pointer flag (ub1) and length (ub4) */
+				scn_ptr = tvb_get_uint8(tvb, offset);
+				offset += 1;
+				offset += get_sb4_custom(tvb, offset, &scn_len);
+				if ( !scn_ptr || scn_len < 0 )
+					scn_len = 0;
 				if ( op == TNS_LOB_OP_CREATE_TEMP )
 				{
 					/* A CREATE_TEMP has no source and no destination
@@ -7475,6 +7497,18 @@ static int dissect_tns_message(tvbuff_t *tvb, int offset, packet_info *pinfo, pr
 					offset += get_sb4_custom(tvb, offset, &v);
 					proto_tree_add_uint(data_tree, hf_tns_data_lob_charset, tvb, start, offset - start, v);
 				}
+				/* the SCN slots (ub4 each, skip): below 12.1 a
+				 * CREATE_TEMP sends one */
+				for ( int i = 0; i < scn_len && tvb_reported_length_remaining(tvb, offset) > 0; i++ )
+					offset += get_sb4_custom(tvb, offset, &v);
+				/* the amount: what a READ asks for, and below 12.1
+				 * what a WRITE writes, ahead of its data */
+				if ( amount_ptr )
+				{
+					start = offset;
+					offset += get_ub8_custom(tvb, offset, &u);
+					proto_tree_add_uint64(data_tree, hf_tns_data_lob_amount, tvb, start, offset - start, u);
+				}
 				if ( tvb_reported_length_remaining(tvb, offset) > 0
 					&& tvb_get_uint8(tvb, offset) == SQLNET_LOB_FILE_DF )
 				{
@@ -7487,17 +7521,12 @@ static int dissect_tns_message(tvbuff_t *tvb, int offset, packet_info *pinfo, pr
 					else if ( offset - start > 1 )
 						proto_tree_add_item(data_tree, hf_tns_data_lob_data, tvb, start + 1, offset - start - 1, ENC_NA);
 				}
-				if ( amount_ptr )
-				{
-					start = offset;
-					offset += get_ub8_custom(tvb, offset, &u);
-					proto_tree_add_uint64(data_tree, hf_tns_data_lob_amount, tvb, start, offset - start, u);
-				}
 				if ( call )
 				{
 					call->lob_op = (uint32_t)op;
 					call->lob_locator_len = src_ptr ? (uint32_t)loc_len : 0;
 					call->lob_amount = amount_ptr != 0;
+					call->lob_scn_len = (uint32_t)scn_len;
 					if ( src_ptr && loc_len >= TNS_LOB_LOC_FLAG_4 + 1 )
 					{
 						tvb_memcpy(tvb, call->lob_flags, locator_start + TNS_LOB_LOC_FLAG_1, 4);
@@ -7821,9 +7850,11 @@ static int dissect_tns_message(tvbuff_t *tvb, int offset, packet_info *pinfo, pr
 					/* A LOB operation's reply: the locator as the server
 					 * now sees it - as long as the one sent, and changed
 					 * by a mutating call - then per operation the new
-					 * temporary LOB's charset, the amount, or a boolean. */
+					 * temporary LOB's charset, the SCN slots and the
+					 * amount the call sent, or a boolean. */
 					uint64_t u = 0;
-					int start;
+					int start, v = 0;
+					unsigned fv = tns_field_version(pinfo);
 
 					if ( call->lob_locator_len > 0 )
 					{
@@ -7833,18 +7864,22 @@ static int dissect_tns_message(tvbuff_t *tvb, int offset, packet_info *pinfo, pr
 					}
 					if ( call->lob_op == TNS_LOB_OP_CREATE_TEMP )
 					{
-						int v = 0;
 						start = offset;
 						offset += get_sb4_custom(tvb, offset, &v);
 						proto_tree_add_uint(data_tree, hf_tns_data_lob_charset, tvb, start, offset - start, v);
-						offset += 1; /* trailing flags */
 					}
-					else if ( call->lob_amount )
+					for ( uint32_t i = 0; i < call->lob_scn_len && tvb_reported_length_remaining(tvb, offset) > 0; i++ )
+						offset += get_sb4_custom(tvb, offset, &v);
+					if ( call->lob_amount )
 					{
 						start = offset;
 						offset += get_ub8_custom(tvb, offset, &u);
 						proto_tree_add_uint64(data_tree, hf_tns_data_lob_amount, tvb, start, offset - start, u);
 					}
+					/* from 12.1 a new temporary LOB has a flag byte
+					 * after its charset */
+					if ( call->lob_op == TNS_LOB_OP_CREATE_TEMP && (fv == 0 || fv >= TNS_FV_12_1) )
+						offset += 1;
 					if ( call->lob_op == TNS_LOB_OP_IS_OPEN || call->lob_op == TNS_LOB_OP_FILE_EXISTS
 						|| call->lob_op == TNS_LOB_OP_FILE_ISOPEN )
 					{

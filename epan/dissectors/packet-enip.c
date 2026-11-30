@@ -1109,7 +1109,8 @@ enip_match_request( packet_info *pinfo, proto_tree *tree, enip_request_key_t *pr
    }
    else
    {
-      if ( request_val )
+      if ( request_val && prequest_key &&
+           (prequest_key->requesttype == ENIP_REQUEST_PACKET || prequest_key->requesttype == ENIP_RESPONSE_PACKET) )
          request_info = (enip_request_info_t *)wmem_tree_lookup32_le( request_val->frames, pinfo->num );
    }
 
@@ -1346,6 +1347,14 @@ enip_conv_info_t* get_conversation_info_one_direction(packet_info* pinfo, addres
       }
    }
 
+   /* No IP addresses (e.g. Exported PDU without IP tags): the I/O
+      conversations cannot be tracked. */
+   if ((dst_address->type != AT_IPv4 && dst_address->type != AT_IPv6) ||
+       (src_address->type != AT_IPv4 && src_address->type != AT_IPv6))
+   {
+      return NULL;
+   }
+
    ws_in6_addr ipv6_zero = {0};
    if ((connid_info->ipaddress.type == AT_NONE) ||
        ((connid_info->ipaddress.type == AT_IPv4) && ((*(const uint32_t*)connid_info->ipaddress.data)) == 0) ||
@@ -1353,6 +1362,11 @@ enip_conv_info_t* get_conversation_info_one_direction(packet_info* pinfo, addres
        (connid_info->type != CONN_TYPE_MULTICAST))
    {
       copy_address_wmem(wmem_file_scope(), &connid_info->ipaddress, dst_address);
+   }
+
+   if (connid_info->ipaddress.type != AT_IPv4 && connid_info->ipaddress.type != AT_IPv6)
+   {
+      return NULL;
    }
 
    address dest_address = ADDRESS_INIT_NONE;
@@ -1427,12 +1441,14 @@ static void enip_open_cip_connection( packet_info *pinfo, cip_conn_info_t* connI
       {
          /* check for O->T conversation */
          enip_conv_info_t* enip_info = get_conversation_info_one_direction(pinfo, &pinfo->dst, &pinfo->src, &(connInfo->O2T));
-         wmem_tree_insert32(enip_info->O2TConnIDs, connInfo->O2T.connID, (void*)conn_val);
+         if (enip_info)
+            wmem_tree_insert32(enip_info->O2TConnIDs, connInfo->O2T.connID, (void*)conn_val);
 
          /* Check if separate T->O conversation is necessary.  If either side is multicast
             or ports aren't equal, a separate conversation must be generated */
          enip_info = get_conversation_info_one_direction(pinfo, &pinfo->src, &pinfo->dst, &(connInfo->T2O));
-         wmem_tree_insert32(enip_info->T2OConnIDs, connInfo->T2O.connID, (void *)conn_val);
+         if (enip_info)
+            wmem_tree_insert32(enip_info->T2OConnIDs, connInfo->T2O.connID, (void *)conn_val);
       }
       else
       {
@@ -1491,7 +1507,7 @@ void enip_mark_connection_triad(packet_info *pinfo, const cip_connection_triad_t
    cip_conn_info_t* conn_val = (cip_conn_info_t*)wmem_map_lookup( enip_conn_hashtable, &conn_key );
    if ( conn_val )
    {
-      p_add_proto_data(wmem_file_scope(), pinfo, proto_enip, ENIP_CONNECTION_INFO, conn_val);
+      p_set_proto_data(wmem_file_scope(), pinfo, proto_enip, ENIP_CONNECTION_INFO, conn_val);
    }
 }
 
@@ -3322,7 +3338,7 @@ void display_fwd_open_connection_path(cip_conn_info_t* conn_info, proto_tree* tr
       return;
    }
 
-   tvbuff_t* tvbIOI = tvb_new_real_data((const uint8_t*)conn_info->pFwdOpenPathData, conn_info->FwdOpenPathLenBytes, conn_info->FwdOpenPathLenBytes);
+   tvbuff_t* tvbIOI = tvb_new_child_real_data(tvb, (const uint8_t*)conn_info->pFwdOpenPathData, conn_info->FwdOpenPathLenBytes, conn_info->FwdOpenPathLenBytes);
    if (tvbIOI)
    {
       proto_item* pi = NULL;
@@ -3330,7 +3346,6 @@ void display_fwd_open_connection_path(cip_conn_info_t* conn_info, proto_tree* tr
       proto_item_set_generated(pi);
 
       dissect_epath(tvbIOI, pinfo, epath_tree, pi, 0, conn_info->FwdOpenPathLenBytes, true, false, NULL, NULL, NO_DISPLAY, NULL, false);
-      tvb_free(tvbIOI);
    }
 }
 

@@ -40,6 +40,11 @@ void proto_reg_handoff_h223(void);
 static int proto_h223;
 static int proto_h223_bitswapped;
 
+/* The h223_vc_info of a subcircuit is kept under its own conversation proto
+ * data key, because proto_h223 is also the key of the h223_call_info of the
+ * call conversation and the two types must not be confused. */
+#define H223_VC_INFO_KEY proto_h223_bitswapped
+
 /* The following hf_* variables are used to hold the Wireshark IDs of
  * our header fields; they are filled out when we call
  * proto_register_field_array() in proto_register_h223()
@@ -108,6 +113,7 @@ static int ett_h223_al_payload;
 
 static expert_field ei_h223_al2_crc;
 static expert_field ei_h223_mux_sublist_empty;
+static expert_field ei_h223_unknown_vc;
 
 /* These are the handles of our subdissectors */
 static dissector_handle_t data_handle;
@@ -406,9 +412,9 @@ init_logical_channel( uint32_t start_frame, h223_call_info* call_info, int vc, i
         ws_debug("%d: Created new circuit %d for call %p VC %d", start_frame, circuit_id, call_info, vc);
 #endif
         vc_info = h223_vc_info_new( call_info );
-        conversation_add_proto_data( subcircuit, proto_h223, vc_info );
+        conversation_add_proto_data( subcircuit, H223_VC_INFO_KEY, vc_info );
     } else {
-        vc_info = (h223_vc_info *)conversation_get_proto_data( subcircuit, proto_h223 );
+        vc_info = (h223_vc_info *)conversation_get_proto_data( subcircuit, H223_VC_INFO_KEY );
     }
     if (vc_info)
         add_h223_lc_params( vc_info, direction, params, start_frame );
@@ -567,8 +573,8 @@ h223_set_mc( packet_info* pinfo, uint8_t mc, h223_mux_element* me)
 
     /* if this h245 pdu packet came from an h223 circuit, add the details on
      * the new mux entry */
-    if(circ) {
-        vc_info = (h223_vc_info *)conversation_get_proto_data(circ, proto_h223);
+    if(circ && (pinfo->p2p_dir == P2P_DIR_SENT || pinfo->p2p_dir == P2P_DIR_RECV)) {
+        vc_info = (h223_vc_info *)conversation_get_proto_data(circ, H223_VC_INFO_KEY);
         if (vc_info != NULL)
             add_h223_mux_element( &(vc_info->call_info->direction_data[pinfo->p2p_dir ? 0 : 1]), mc, me, pinfo->num );
     }
@@ -583,8 +589,8 @@ h223_add_lc( packet_info* pinfo, uint16_t lc, h223_lc_params* params )
 
     /* if this h245 pdu packet came from an h223 circuit, add the details on
      * the new channel */
-    if(circ) {
-        vc_info = (h223_vc_info *)conversation_get_proto_data(circ, proto_h223);
+    if(circ && (pinfo->p2p_dir == P2P_DIR_SENT || pinfo->p2p_dir == P2P_DIR_RECV)) {
+        vc_info = (h223_vc_info *)conversation_get_proto_data(circ, H223_VC_INFO_KEY);
         if (vc_info != NULL)
             init_logical_channel( pinfo->num, vc_info->call_info, lc, pinfo->p2p_dir, params );
     }
@@ -745,10 +751,10 @@ dissect_mux_sdu_fragment(tvbuff_t *volatile next_tvb, packet_info *pinfo,
         vc_tree = proto_item_add_subtree (vc_item, ett_h223_mux_vc);
 
         if( subcircuit == NULL ) {
-            ws_message( "Frame %d: Subcircuit id %d not found for call %p VC %d", pinfo->num,
-                       circuit_id, (void *)call_info, vc );
+            expert_add_info_format(pinfo, vc_item, &ei_h223_unknown_vc,
+                                   "Subcircuit %u not found for VC %u", circuit_id, vc);
         } else {
-            vc_info = (h223_vc_info *)conversation_get_proto_data(subcircuit, proto_h223);
+            vc_info = (h223_vc_info *)conversation_get_proto_data(subcircuit, H223_VC_INFO_KEY);
             if( vc_info != NULL ) {
                 lc_params = find_h223_lc_params( vc_info, pinfo->p2p_dir, pinfo->num );
             }
@@ -853,7 +859,7 @@ dissect_mux_payload_by_me_list( tvbuff_t *tvb, packet_info *pinfo,
     uint32_t sublist_len;
     int i;
     increment_dissection_depth(pinfo);
-    while ( me ) {
+    while ( me && offset < len ) {
         if ( me->sublist ) {
             if ( me->repeat_count == 0 ) {
                 sublist_len = mux_element_sublist_size(pinfo, me->sublist);
@@ -868,10 +874,17 @@ dissect_mux_payload_by_me_list( tvbuff_t *tvb, packet_info *pinfo,
                                                              ctype, circuit_id);
                 }
             } else {
-                for(i = 0; i < me->repeat_count; ++i)
+                /* Stop when the payload is used up or an iteration consumed
+                 * nothing: nested repeat counts (up to 65535 each) would
+                 * otherwise multiply into an endless walk. */
+                for (i = 0; i < me->repeat_count && offset < len; ++i) {
+                    uint32_t prev_offset = offset;
                     offset = dissect_mux_payload_by_me_list( tvb, pinfo, pkt_offset, pdu_tree,
                                                              call_info, me->sublist, offset, endOfMuxSdu,
                                                              ctype, circuit_id);
+                    if (offset == prev_offset)
+                        break;
+                }
             }
         } else {
             if ( me->repeat_count == 0 )
@@ -1402,7 +1415,8 @@ dissect_h223_bitswapped_circuit_data(tvbuff_t *tvb, packet_info *pinfo, proto_tr
 {
     iax2_dissector_info_t circuit_info;
 
-    DISSECTOR_ASSERT(data);
+    if (!data)
+        return 0;
     circuit_info = *((iax2_dissector_info_t*)data);
 
     dissect_h223_bitswapped_common(tvb, pinfo, tree, circuit_info.ctype, circuit_info.circuit_id);
@@ -1622,6 +1636,7 @@ void proto_register_h223 (void)
     static ei_register_info ei[] = {
         { &ei_h223_al2_crc, { "h223.bad_checksum", PI_CHECKSUM, PI_ERROR, "Bad checksum", EXPFILL }},
         { &ei_h223_mux_sublist_empty, { "h223.mux.sublist_empty", PI_MALFORMED, PI_ERROR, "Multiplex sublist has zero length", EXPFILL }},
+        { &ei_h223_unknown_vc, { "h223.mux.unknown_vc", PI_PROTOCOL, PI_WARN, "MUX-PDU for an unknown VC", EXPFILL }},
     };
 
     expert_module_t* expert_h223;

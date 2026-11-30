@@ -16,6 +16,7 @@
 
 
 #include <epan/packet.h>
+#include <epan/proto_data.h>
 #include <epan/expert.h>
 #include <epan/reassemble.h>
 #include <epan/crc16-tvb.h>
@@ -285,11 +286,101 @@ bool rs_correct_data(uint8_t *deinterleaved, uint8_t *output,
   return true;
 }
 
-/* Don't attempt reassembly if we have a huge number of fragments. */
-#define MAX_FRAGMENTS ((1 * 1024 * 1024) / sizeof(uint32_t))
+/* Don't attempt reassembly if we have a huge number of fragments.
+ * A real ensemble produces a few hundred fragments per AF packet at most
+ * (255 byte RS chunks interleaved over Fcount fragments of Plen bytes), so
+ * 4096 is generous; Fcount can be up to 2^24-1 in the header. */
+#define MAX_FRAGMENTS 4096
 /* If we missed more than this number of consecutive fragments,
    we don't attempt reassembly */
 #define MAX_FRAG_GAP  1000
+
+/* Per Pseq state, kept on the first pass only: how many fragments have
+ * been received and whether the recovery has been attempted. */
+typedef struct {
+  unsigned count;
+  bool fill_done;
+} dcp_pseq_state_t;
+
+static wmem_map_t *dcp_pseq_map;
+
+static uint64_t
+dcp_pseq_key(packet_info *pinfo, uint16_t seq)
+{
+  uint32_t h = add_address_to_hash(0, &pinfo->src);
+  h = add_address_to_hash(h, &pinfo->dst);
+  h ^= ((uint32_t)pinfo->srcport << 16) ^ pinfo->destport;
+  return ((uint64_t)h << 16) | seq;
+}
+
+static dcp_pseq_state_t *
+dcp_pseq_state(packet_info *pinfo, uint16_t seq)
+{
+  uint64_t key = dcp_pseq_key(pinfo, seq);
+  dcp_pseq_state_t *st;
+
+  if (dcp_pseq_map == NULL) {
+    dcp_pseq_map = wmem_map_new(wmem_file_scope(), g_int64_hash, g_int64_equal);
+  }
+  st = wmem_map_lookup(dcp_pseq_map, &key);
+  if (st == NULL) {
+    uint64_t *k = wmem_new(wmem_file_scope(), uint64_t);
+    *k = key;
+    st = wmem_new0(wmem_file_scope(), dcp_pseq_state_t);
+    wmem_map_insert(dcp_pseq_map, k, st);
+  }
+  return st;
+}
+
+static void
+dcp_pseq_cleanup(void)
+{
+  dcp_pseq_map = NULL;
+}
+
+/* What the one-time recovery attempt found, kept per frame so that later
+ * passes show the same expert info as the first one. */
+typedef struct {
+  unsigned outcome;   /* PFT_FILL_* */
+  unsigned value;
+} pft_fill_result_t;
+
+enum {
+  PFT_FILL_TRIED = 1,
+  PFT_FILL_TOO_MANY,
+  PFT_FILL_GAP
+};
+
+static void
+pft_fill_result_show(proto_tree *tree, packet_info *pinfo, tvbuff_t *tvb,
+                     const pft_fill_result_t *res, unsigned fcount, unsigned rx_min)
+{
+  switch (res->outcome) {
+  case PFT_FILL_TRIED:
+    proto_tree_add_expert_format_remaining(tree, pinfo, &ei_edcp_reassembly_info, tvb, 0, "want %u, got %u need %u",
+                                           fcount, res->value, rx_min);
+    break;
+  case PFT_FILL_TOO_MANY:
+    proto_tree_add_expert_format_remaining(tree, pinfo, &ei_edcp_reassembly, tvb, 0, "[Reassembly of %u fragments not attempted]", res->value);
+    break;
+  case PFT_FILL_GAP:
+    proto_tree_add_expert_format_remaining(tree, pinfo, &ei_edcp_reassembly, tvb, 0,
+        "[Missing %u consecutive packets. Don't attempt reassembly]", res->value);
+    break;
+  }
+}
+
+static void
+pft_fill_result_set(proto_tree *tree, packet_info *pinfo, tvbuff_t *tvb, unsigned outcome, unsigned value,
+                    unsigned fcount, unsigned rx_min)
+{
+  pft_fill_result_t *res = wmem_new(wmem_file_scope(), pft_fill_result_t);
+
+  res->outcome = outcome;
+  res->value = value;
+  p_add_proto_data(wmem_file_scope(), pinfo, proto_pft, 0, res);
+  pft_fill_result_show(tree, pinfo, tvb, res, fcount, rx_min);
+}
 
 static tvbuff_t *
 dissect_pft_fec_detailed(tvbuff_t * tvb, packet_info * pinfo, proto_tree * tree,
@@ -325,19 +416,42 @@ dissect_pft_fec_detailed(tvbuff_t * tvb, packet_info * pinfo, proto_tree * tree,
   decoded_size = fcount*plen;
   c_max = fcount*plen/(rsk+PFT_RS_P);  /* rounded down */
   rx_min = fcount - (c_max*PFT_RS_P/plen);
-  if (fdx)
+  if (fdx) {
+    if (!PINFO_FD_VISITED(pinfo) && dcp_pseq_map) {
+      /* Done with this Pseq; the number may be reused later. */
+      uint64_t key = dcp_pseq_key(pinfo, seq);
+      wmem_map_remove(dcp_pseq_map, &key);
+    }
     new_tvb = process_reassembled_data (tvb, offset, pinfo,
                                         "Reassembled DCP (ETSI)",
                                         fdx, &dcp_frag_items,
                                         NULL, tree);
-  else {
+  } else {
     unsigned fragments=0;
     uint32_t *got;
     fragment_item *fd;
     fragment_head *fd_head;
+    dcp_pseq_state_t *pseq;
 
     proto_tree_add_expert_format_remaining(tree, pinfo, &ei_edcp_reassembly_info, tvb, 0, "want %u, got %u need %u",
                            fcount, fragments, rx_min);
+    /* Count the fragments received for this Pseq on the first pass only,
+     * and do the (expensive) recovery exactly once, when enough fragments
+     * have arrived. Later fragments and later passes skip it; the
+     * reassembly table keeps the result. */
+    if (PINFO_FD_VISITED(pinfo)) {
+      const pft_fill_result_t *res = (const pft_fill_result_t *)p_get_proto_data(wmem_file_scope(), pinfo, proto_pft, 0);
+      if (res) {
+        pft_fill_result_show(tree, pinfo, tvb, res, fcount, rx_min);
+      }
+      return NULL;
+    }
+    pseq = dcp_pseq_state(pinfo, seq);
+    pseq->count++;
+    if (pseq->fill_done || pseq->count < rx_min) {
+      return NULL;
+    }
+    pseq->fill_done = true;
     got = wmem_alloc_array(pinfo->pool, uint32_t, fcount);
 
     /* make a list of the findex (offset) numbers of the fragments we have */
@@ -356,21 +470,20 @@ dissect_pft_fec_detailed(tvbuff_t * tvb, packet_info * pinfo, proto_tree * tree,
       uint8_t *dummy_data = (uint8_t*) wmem_alloc0 (pinfo->pool, plen);
       tvbuff_t *dummytvb = tvb_new_real_data(dummy_data, plen, plen);
       /* try and decode with missing fragments */
-      proto_tree_add_expert_format_remaining(tree, pinfo, &ei_edcp_reassembly_info, tvb, 0, "want %u, got %u need %u",
-                               fcount, fragments, rx_min);
+      unsigned outcome = PFT_FILL_TRIED, value = fragments;
       /* fill the fragment table with empty fragments */
       current_findex = 0;
       for(i=0; i<fragments; i++) {
         unsigned next_fragment_we_have = got[i];
         if (next_fragment_we_have > MAX_FRAGMENTS) {
-          proto_tree_add_expert_format_remaining(tree, pinfo, &ei_edcp_reassembly, tvb , 0, "[Reassembly of %u fragments not attempted]", next_fragment_we_have);
-          return NULL;
+          outcome = PFT_FILL_TOO_MANY;
+          value = next_fragment_we_have;
+          break;
         }
         if (next_fragment_we_have-current_findex > MAX_FRAG_GAP) {
-          proto_tree_add_expert_format_remaining(tree, pinfo, &ei_edcp_reassembly, tvb, 0,
-              "[Missing %u consecutive packets. Don't attempt reassembly]",
-              next_fragment_we_have-current_findex);
-          return NULL;
+          outcome = PFT_FILL_GAP;
+          value = next_fragment_we_have-current_findex;
+          break;
         }
         for(; current_findex<next_fragment_we_have; current_findex++) {
           frag = fragment_add_seq_check (&dcp_reassembly_table,
@@ -380,6 +493,10 @@ dissect_pft_fec_detailed(tvbuff_t * tvb, packet_info * pinfo, proto_tree * tree,
         current_findex++; /* skip over the fragment we have */
       }
       tvb_free(dummytvb);
+      pft_fill_result_set(tree, pinfo, tvb, outcome, value, fcount, rx_min);
+      if (outcome != PFT_FILL_TRIED) {
+        return NULL;
+      }
 
       if(frag)
         new_tvb = process_reassembled_data (tvb, offset, pinfo,
@@ -925,6 +1042,7 @@ proto_register_dcp_etsi (void)
   tpl_dissector_table = register_dissector_table("dcp-tpl.ptr",
             "DCP-TPL Protocol Type & Revision", proto_dcp_etsi, FT_STRING, STRING_CASE_SENSITIVE);
 
+  register_cleanup_routine(dcp_pseq_cleanup);
   reassembly_table_register (&dcp_reassembly_table,
                          &addresses_reassembly_table_functions);
 

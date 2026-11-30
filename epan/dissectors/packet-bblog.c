@@ -423,7 +423,7 @@ dissect_bblog_event(tvbuff_t *tvb, packet_info *pinfo, proto_tree *tree, void *d
         if (event_name != NULL) {
             col_append_str(pinfo->cinfo, COL_INFO, event_name);
         } else {
-            col_append_fstr(pinfo->cinfo, COL_INFO, "Unknown (flex1 0x%08x, flex2 0x%08x0)", flex1, flex2);
+            col_append_fstr(pinfo->cinfo, COL_INFO, "Unknown (flex1 0x%08x, flex2 0x%08x)", flex1, flex2);
         }
         break;
     }
@@ -590,6 +590,9 @@ dissect_bblog_binary_option(tvbuff_t *tvb, packet_info *pinfo,
     const uint8_t *custom_data;
     uint32_t type;
     struct nflx_tcpinfo tcpinfo;
+
+    if (cbo_data == NULL || cbo_data->optval == NULL)
+        return 0;
 
     custom_data_len = cbo_data->optval->custom_binaryval.data.custom_data_len;
     custom_data = cbo_data->optval->custom_binaryval.data.custom_data;

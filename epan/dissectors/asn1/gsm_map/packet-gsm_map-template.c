@@ -2347,8 +2347,9 @@ dissect_gsm_map(tvbuff_t *tvb, packet_info *pinfo, proto_tree *parent_tree, void
   proto_item  *item=NULL;
   proto_tree  *tree=NULL;
   /* Used for gsm_map TAP */
-  static      gsm_map_tap_rec_t tap_rec;
+  gsm_map_tap_rec_t *tap_rec;
   int         op_idx;
+  uint32_t    saved_opcode = opcode;
   asn1_ctx_t asn1_ctx;
   gsm_map_private_info_t *gsm_map_priv;
 
@@ -2361,6 +2362,7 @@ dissect_gsm_map(tvbuff_t *tvb, packet_info *pinfo, proto_tree *parent_tree, void
   gsm_map_priv = wmem_new0(pinfo->pool, gsm_map_private_info_t);
   gsm_map_priv->tcap_private = (struct tcap_private_t *)data;
   asn1_ctx.value_ptr = gsm_map_priv;
+  sms_encoding = SMS_ENCODING_NOT_SET;
 
   /* create display subtree for the protocol */
   item = proto_tree_add_item(parent_tree, proto_gsm_map, tvb, 0, -1, ENC_NA);
@@ -2370,22 +2372,37 @@ dissect_gsm_map(tvbuff_t *tvb, packet_info *pinfo, proto_tree *parent_tree, void
   try_val_to_str_idx(opcode, gsm_map_opr_code_strings, &op_idx);
 
   if (op_idx != -1) {
-    tap_rec.invoke = (gsmmap_pdu_type == 1) ? true : false;
-    tap_rec.opcode = opcode;
-    tap_rec.size = gsm_map_pdu_size;
+    tap_rec = wmem_new(pinfo->pool, gsm_map_tap_rec_t);
+    tap_rec->invoke = (gsmmap_pdu_type == 1) ? true : false;
+    tap_rec->opcode = opcode;
+    tap_rec->size = gsm_map_pdu_size;
 
-    tap_queue_packet(gsm_map_tap, pinfo, &tap_rec);
+    tap_queue_packet(gsm_map_tap, pinfo, tap_rec);
   }
+  opcode = saved_opcode;
 
   return tvb_captured_length(tvb);
 }
 
-/* Entry point for the BER OID registrations (reached from ACSE/PRES). The
- * data pointer they pass is not a tcap_private_t, so do not forward it. */
+/* Entry point for the BER OID registrations. TCAP finds its sub-dissector
+ * in the BER OID table and passes a tcap_private_t (used for the application
+ * context version and for matching results to their invokes), but ACSE and
+ * PRES pass their own private data: forward the data pointer only when TCAP
+ * called. */
 static int
-dissect_gsm_map_ber(tvbuff_t *tvb, packet_info *pinfo, proto_tree *tree, void *data _U_)
+dissect_gsm_map_ber(tvbuff_t *tvb, packet_info *pinfo, proto_tree *tree, void *data)
 {
-  return dissect_gsm_map(tvb, pinfo, tree, NULL);
+  int tcap_proto = proto_get_id_by_filter_name("tcap");
+  wmem_list_frame_t *prev = wmem_list_frame_prev(wmem_list_tail(pinfo->layers));
+
+  /* Skip the GSM MAP layers of the components before this one in the message */
+  while (prev != NULL && GPOINTER_TO_INT(wmem_list_frame_data(prev)) == proto_gsm_map)
+    prev = wmem_list_frame_prev(prev);
+
+  if (tcap_proto == -1 || prev == NULL ||
+      GPOINTER_TO_INT(wmem_list_frame_data(prev)) != tcap_proto)
+    data = NULL;
+  return dissect_gsm_map(tvb, pinfo, tree, data);
 }
 
 static int
@@ -2394,8 +2411,9 @@ dissect_gsm_map_sccp(tvbuff_t *tvb, packet_info *pinfo, proto_tree *parent_tree,
   proto_item  *item=NULL;
   proto_tree  *tree=NULL;
   /* Used for gsm_map TAP */
-  static      gsm_map_tap_rec_t tap_rec;
+  gsm_map_tap_rec_t *tap_rec;
   int         op_idx;
+  uint32_t    saved_opcode = opcode;
   asn1_ctx_t asn1_ctx;
   gsm_map_private_info_t *gsm_map_priv;
 
@@ -2408,6 +2426,7 @@ dissect_gsm_map_sccp(tvbuff_t *tvb, packet_info *pinfo, proto_tree *parent_tree,
   gsm_map_priv = wmem_new0(pinfo->pool, gsm_map_private_info_t);
   gsm_map_priv->sccp_msg_info = (sccp_msg_info_t *)data;
   asn1_ctx.value_ptr = gsm_map_priv;
+  sms_encoding = SMS_ENCODING_NOT_SET;
 
   /* create display subtree for the protocol */
   item = proto_tree_add_item(parent_tree, proto_gsm_map, tvb, 0, -1, ENC_NA);
@@ -2417,12 +2436,14 @@ dissect_gsm_map_sccp(tvbuff_t *tvb, packet_info *pinfo, proto_tree *parent_tree,
   try_val_to_str_idx(opcode, gsm_map_opr_code_strings, &op_idx);
 
   if (op_idx != -1) {
-    tap_rec.invoke = (gsmmap_pdu_type == 1) ? true : false;
-    tap_rec.opcode = opcode;
-    tap_rec.size = gsm_map_pdu_size;
+    tap_rec = wmem_new(pinfo->pool, gsm_map_tap_rec_t);
+    tap_rec->invoke = (gsmmap_pdu_type == 1) ? true : false;
+    tap_rec->opcode = opcode;
+    tap_rec->size = gsm_map_pdu_size;
 
-    tap_queue_packet(gsm_map_tap, pinfo, &tap_rec);
+    tap_queue_packet(gsm_map_tap, pinfo, tap_rec);
   }
+  opcode = saved_opcode;
 
   return tvb_captured_length(tvb);
 }
