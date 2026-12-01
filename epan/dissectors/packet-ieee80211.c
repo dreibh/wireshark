@@ -358,6 +358,9 @@ typedef enum {
   PASN_DATA_KEY,
   HE_CHANNEL_WIDTH_KEY,
   FRAME_TYPE_KEY,
+  EAPOL_MIC_LEN_KEY,
+  BEACON_PADDING_KEY,
+  TIMESTAMP_KEY,
   MLD_MAC_KEY,
   MLO_LINK_COUNT,
   MLO_LINK_ID_FIRST,
@@ -8812,6 +8815,7 @@ static expert_field ei_ieee80211_ff_anqp_nai_realm_eap_len;
 static expert_field ei_hs20_anqp_nai_hrq_length;
 static expert_field ei_ieee80211_extra_data;
 static expert_field ei_ieee80211_tag_data;
+static expert_field ei_ieee80211_tag_nesting;
 static expert_field ei_ieee80211_tdls_setup_confirm_malformed;
 static expert_field ei_ieee80211_ff_anqp_nai_field_len;
 static expert_field ei_ieee80211_rsn_pcs_count;
@@ -9082,7 +9086,21 @@ static int wlan_bssid_address_type = -1;
 static int wlan_ra_ta_address_type = -1;
 static int wlan_aid_address_type = -1;
 
-static int beacon_padding; /* beacon padding bug */
+/*
+ * The beacon padding bug workaround counts the SSID elements in the list of
+ * elements being dissected, keep the count with the packet.
+ */
+static unsigned
+get_beacon_padding(packet_info *pinfo)
+{
+  return GPOINTER_TO_UINT(p_get_proto_data(pinfo->pool, pinfo, proto_wlan, BEACON_PADDING_KEY));
+}
+
+static void
+set_beacon_padding(packet_info *pinfo, unsigned count)
+{
+  p_set_proto_data(pinfo->pool, pinfo, proto_wlan, BEACON_PADDING_KEY, GUINT_TO_POINTER(count));
+}
 
 /*
  * Check if we have an S1G STA
@@ -9990,11 +10008,11 @@ capture_ieee80211_common(const unsigned char * pd, int offset, int len,
          * Look at the Mesh Control subfield of the QoS field and at the
          * purported mesh flag fields.
          */
-        if (!BYTES_ARE_IN_FRAME(offset, hdr_length, 1))
+        if (!BYTES_ARE_IN_FRAME(offset + hdr_length, len, 1))
           return false;
 
-        mesh_flags = pd[hdr_length];
-        if (has_mesh_control(fcf, pletohu16(&pd[qosoff]), mesh_flags)) {
+        mesh_flags = pd[offset + hdr_length];
+        if (has_mesh_control(fcf, pletohu16(&pd[offset + qosoff]), mesh_flags)) {
           /* Yes, add the length of that in as well. */
           hdr_length += find_mesh_control_length(mesh_flags);
         }
@@ -10386,7 +10404,8 @@ dissect_advertisement_protocol_common(packet_info *pinfo, proto_tree *tree,
                                tvbuff_t *tvb, int offset, unsigned *type,
                                unsigned *subtype)
 {
-  uint8_t     tag_no = 0, tag_len, left;
+  uint8_t     tag_no = 0;
+  unsigned    tag_len, left;
   proto_item *item = NULL, *adv_item;
   proto_tree *adv_tree, *adv_tuple_tree;
 
@@ -10467,7 +10486,8 @@ dissect_advertisement_protocol_common(packet_info *pinfo, proto_tree *tree,
       left   -= 1;
       if (type)
         *type = ADV_PROTO_ID_VS;
-      if (len > left) {
+      /* The OUI and the subtype must fit in the vendor specific info */
+      if (len > left || len < 4) {
         expert_add_info_format(pinfo, item, &ei_ieee80211_tag_length,
                                "Vendor specific info length error");
         return 2 + tag_len;
@@ -10481,6 +10501,11 @@ dissect_advertisement_protocol_common(packet_info *pinfo, proto_tree *tree,
       offset += 1;
       left   -= 1;
       if (oui == OUI_WFA) {
+        if (left < 1) {
+          expert_add_info_format(pinfo, item, &ei_ieee80211_tag_length,
+                                 "Vendor specific info length error");
+          return 2 + tag_len;
+        }
         proto_tree_add_item(adv_tuple_tree, hf_ieee80211_dpp_subtype, tvb, offset, 1, ENC_NA);
         if (subtype && wfa_subtype == WFA_SUBTYPE_DPP) {
           *subtype = WFA_SUBTYPE_DPP;
@@ -10571,11 +10596,15 @@ dissect_anqp_capab_list(proto_tree *tree, tvbuff_t *tvb, packet_info *pinfo, int
         len--;
         switch (subtype) {
         case WFA_ANQP_SUBTYPE_HS20:
+          if (len < 2) {
+            expert_add_info(pinfo, tree, &ei_ieee80211_ff_anqp_capability);
+            return;
+          }
           proto_tree_add_item(vtree, hf_ieee80211_hs20_anqp_subtype, tvb, offset, 1, ENC_NA);
           proto_tree_add_item(vtree, hf_ieee80211_hs20_anqp_reserved, tvb, offset + 1, 1, ENC_NA);
           offset += 2;
           len -= 2;
-          dissect_hs20_anqp_hs_capability_list(vtree, tvb, offset, end);
+          dissect_hs20_anqp_hs_capability_list(vtree, tvb, offset, offset + len);
           break;
         default:
           proto_tree_add_item(vtree, hf_ieee80211_ff_anqp_capability_vendor,
@@ -10699,24 +10728,24 @@ dissect_anqp_network_auth_type_timestamp(proto_tree *tree, tvbuff_t *tvb, int of
                Octet 6: Seconds (0-59)
                Octet 7-8: Milliseconds (0-999)
                Octet 9: Reserved */
-    if ((offset + 10) < end) {
+    if ((offset + 10) <= end) {
       /* Enough bytes to dissect a timestamp */
       proto_tree_add_item(tree, hf_ieee80211_ff_anqp_nw_auth_type_ts_year,
                           tvb, offset, 2, ENC_LITTLE_ENDIAN);
       proto_tree_add_item(tree, hf_ieee80211_ff_anqp_nw_auth_type_ts_mon,
-                          tvb, offset, 1, ENC_NA);
+                          tvb, offset + 2, 1, ENC_NA);
       proto_tree_add_item(tree, hf_ieee80211_ff_anqp_nw_auth_type_ts_day,
-                          tvb, offset, 1, ENC_NA);
+                          tvb, offset + 3, 1, ENC_NA);
       proto_tree_add_item(tree, hf_ieee80211_ff_anqp_nw_auth_type_ts_hr,
-                          tvb, offset, 1, ENC_NA);
+                          tvb, offset + 4, 1, ENC_NA);
       proto_tree_add_item(tree, hf_ieee80211_ff_anqp_nw_auth_type_ts_min,
-                          tvb, offset, 1, ENC_NA);
+                          tvb, offset + 5, 1, ENC_NA);
       proto_tree_add_item(tree, hf_ieee80211_ff_anqp_nw_auth_type_ts_sec,
-                          tvb, offset, 1, ENC_NA);
+                          tvb, offset + 6, 1, ENC_NA);
       proto_tree_add_item(tree, hf_ieee80211_ff_anqp_nw_auth_type_ts_msec,
-                          tvb, offset, 2, ENC_LITTLE_ENDIAN);
+                          tvb, offset + 7, 2, ENC_LITTLE_ENDIAN);
       proto_tree_add_item(tree, hf_ieee80211_ff_anqp_nw_auth_type_ts_rsvd,
-                          tvb, offset, 1, ENC_NA);
+                          tvb, offset + 9, 1, ENC_NA);
       offset += 10;
     } else {
       /* Not enough bytes to dissect a timestamp */
@@ -11516,6 +11545,12 @@ dissect_hs20_osu_provider(proto_tree *tree, tvbuff_t *tvb,
       proto_tree *desc_duple = NULL;
       uint8_t serv_desc_len = tvb_get_uint8(tvb, offset);
 
+      /* The language code takes three octets */
+      if (serv_desc_len < 3) {
+        expert_add_info(pinfo, desc_tree, &ei_ieee80211_bad_length);
+        break;
+      }
+
       desc_duple = proto_tree_add_subtree_format(desc_tree, tvb, offset,
                                 1 + serv_desc_len,
                                 ett_hs20_osu_service_desc_tree, NULL,
@@ -11803,7 +11838,8 @@ dissect_hs20_anqp(tvbuff_t *tvb, packet_info *pinfo, proto_tree *tree, void *dat
   int offset = 0;
   anqp_info_dissector_data_t* anqp_data = (anqp_info_dissector_data_t*)data;
 
-  DISSECTOR_ASSERT(anqp_data);
+  if (!anqp_data)
+    return 0;
 
   subtype = tvb_get_uint8(tvb, offset);
   proto_item_append_text(tree, " - HS 2.0 %s",
@@ -12028,6 +12064,10 @@ dissect_anqp_info(proto_tree *tree, tvbuff_t *tvb, packet_info *pinfo, int offse
     }
     break;
   case ANQP_INFO_ANQP_VENDOR_SPECIFIC_LIST:
+    if (len < 3) {
+      expert_add_info(pinfo, tree, &ei_ieee80211_ff_anqp_info_length);
+      break;
+    }
     proto_tree_add_item_ret_uint(tree, hf_ieee80211_tag_oui, tvb, offset, 3, ENC_BIG_ENDIAN, &oui);
     offset += 3;
     vendor_tvb = tvb_new_subset_length(tvb, offset, len - 3);
@@ -12283,12 +12323,14 @@ dissect_gas_comeback_response(proto_tree *tree, tvbuff_t *tvb, packet_info *pinf
 /*              Dissect and add fixed mgmt fields to protocol tree           */
 /* ************************************************************************* */
 
-static uint64_t last_timestamp;
-
+/* Keep the timestamp of the frame for the Time Advertisement element. */
 static unsigned
-add_ff_timestamp(proto_tree *tree, tvbuff_t *tvb, packet_info *pinfo _U_, int offset)
+add_ff_timestamp(proto_tree *tree, tvbuff_t *tvb, packet_info *pinfo, int offset)
 {
-  last_timestamp = tvb_get_letoh64(tvb, offset);
+  uint64_t *timestamp = wmem_new(pinfo->pool, uint64_t);
+
+  *timestamp = tvb_get_letoh64(tvb, offset);
+  p_set_proto_data(pinfo->pool, pinfo, proto_wlan, TIMESTAMP_KEY, timestamp);
   proto_tree_add_item(tree, hf_ieee80211_ff_timestamp, tvb, offset, 8,
                       ENC_LITTLE_ENDIAN);
   return 8;
@@ -12353,7 +12395,7 @@ add_ff_cap_info(proto_tree *tree, tvbuff_t *tvb, packet_info *pinfo _U_, int off
     if (((tvb_get_letohs(tvb, offset) & 0x0003) == 0x1 &&
         (l_frame_type == MGT_BEACON || l_frame_type == MGT_PROBE_RESP)) ||
         l_frame_type == MGT_ASSOC_RESP || l_frame_type == MGT_REASSOC_RESP) {
-      p_add_proto_data(wmem_file_scope(), pinfo, proto_wlan, IS_AP_KEY, GINT_TO_POINTER(true));
+      p_set_proto_data(wmem_file_scope(), pinfo, proto_wlan, IS_AP_KEY, GINT_TO_POINTER(true));
     }
 
     proto_tree_add_bitmask_with_flags(tree, tvb, offset,
@@ -14668,12 +14710,12 @@ wnm_bss_trans_mgmt_query(proto_tree *tree, tvbuff_t *tvb, packet_info *pinfo, in
                         tvb, offset, left, ENC_NA);
 
     while (left > 0){
-      tmp_sublen = tvb_get_uint8(tvb, offset + 1);
-      if(add_tagged_field(pinfo, tree, tvb, offset, 0, ids, G_N_ELEMENTS(ids), NULL) == 0){
+      tmp_sublen = add_tagged_field(pinfo, tree, tvb, offset, 0, ids, G_N_ELEMENTS(ids), NULL);
+      if (tmp_sublen == 0) {
         break;
       }
-      left -= (tmp_sublen + 2);
-      offset += (tmp_sublen + 2);
+      left -= tmp_sublen;
+      offset += tmp_sublen;
     }
   }
 
@@ -14785,12 +14827,12 @@ wnm_bss_trans_mgmt_req(proto_tree *tree, tvbuff_t *tvb, packet_info *pinfo, int 
                         tvb, offset, left, ENC_NA);
 
     while (left > 0){
-      tmp_sublen = tvb_get_uint8(tvb, offset + 1);
-      if(add_tagged_field(pinfo, tree, tvb, offset, 0, ids, G_N_ELEMENTS(ids), NULL) == 0){
+      tmp_sublen = add_tagged_field(pinfo, tree, tvb, offset, 0, ids, G_N_ELEMENTS(ids), NULL);
+      if (tmp_sublen == 0) {
         break;
       }
-      left -= (tmp_sublen + 2);
-      offset += (tmp_sublen + 2);
+      left -= tmp_sublen;
+      offset += tmp_sublen;
     }
   }
 
@@ -14821,12 +14863,12 @@ wnm_bss_trans_mgmt_resp(proto_tree *tree, tvbuff_t *tvb, packet_info *pinfo, int
     proto_tree_add_item(tree, hf_ieee80211_ff_bss_transition_candidate_list_entries,
                         tvb, offset, left, ENC_NA);
     while (left > 0){
-      tmp_sublen = tvb_get_uint8(tvb, offset + 1);
-      if(add_tagged_field(pinfo, tree, tvb, offset, 0, ids, G_N_ELEMENTS(ids), NULL) == 0){
+      tmp_sublen = add_tagged_field(pinfo, tree, tvb, offset, 0, ids, G_N_ELEMENTS(ids), NULL);
+      if (tmp_sublen == 0) {
         break;
       }
-      left -= (tmp_sublen + 2);
-      offset += (tmp_sublen + 2);
+      left -= tmp_sublen;
+      offset += tmp_sublen;
     }
   }
 
@@ -17704,7 +17746,7 @@ add_ff_action_protected_eht(proto_tree *tree, tvbuff_t *tvb, packet_info *pinfo,
     ext_ids[0] = ETAG_TID_TO_LINK_MAPPING;
     offset += add_ff_dialog_token(tree, tvb, pinfo, offset);
 
-    status = tvb_get_ntohs(tvb, offset);
+    status = tvb_get_letohs(tvb, offset);
     offset += add_ff_status_code(tree, tvb, pinfo, offset);
     if (status == 134) {
       /* There should be one or two TID-To-Link mappings. */
@@ -20460,7 +20502,7 @@ ieee80211_frame_classifier(tvbuff_t *tvb, packet_info *pinfo _U_,
                            proto_tree *tree, int offset, int tag_len);
 
 static int
-dissect_qos_mgmt(tvbuff_t *tvb, packet_info *pinfo _U_, proto_tree *tree, void* data _U_)
+dissect_qos_mgmt(tvbuff_t *tvb, packet_info *pinfo, proto_tree *tree, void* data _U_)
 {
   int offset = 0;
   uint8_t attr_id;
@@ -20486,33 +20528,34 @@ dissect_qos_mgmt(tvbuff_t *tvb, packet_info *pinfo _U_, proto_tree *tree, void* 
 
     switch (attr_id) {
     case 1:
-      sub_tree = proto_tree_add_subtree(attr, tvb, offset, 1,
+      sub_tree = proto_tree_add_subtree(attr, tvb, offset, attr_len,
                           ett_qos_mgmt_dscp_policy_capabilities, NULL,
                           "Port Range");
-      proto_tree_add_item(sub_tree, hf_ieee80211_qos_mgmt_start_port_range,
-                          tvb, offset, 2, ENC_BIG_ENDIAN);
-      offset += 2;
-
-      proto_tree_add_item(sub_tree, hf_ieee80211_qos_mgmt_end_port_range, tvb,
-                          offset, 2, ENC_BIG_ENDIAN);
-      offset += 2;
+      if (attr_len < 4) {
+        expert_add_info(pinfo, sub_tree, &ei_ieee80211_bad_length);
+      } else {
+        proto_tree_add_item(sub_tree, hf_ieee80211_qos_mgmt_start_port_range,
+                            tvb, offset, 2, ENC_BIG_ENDIAN);
+        proto_tree_add_item(sub_tree, hf_ieee80211_qos_mgmt_end_port_range, tvb,
+                            offset + 2, 2, ENC_BIG_ENDIAN);
+      }
+      offset += attr_len;
       break;
     case 2:
       sub_tree = proto_tree_add_subtree(attr, tvb, offset, attr_len,
                           ett_qos_mgmt_dscp_policy, NULL,
                           "DSCP Policy");
-
-      proto_tree_add_item(sub_tree, hf_ieee80211_qos_mgmt_dscp_pol_id, tvb,
-                          offset, 1, ENC_NA);
-      offset += 1;
-
-      proto_tree_add_item(sub_tree, hf_ieee80211_qos_mgmt_dscp_pol_req_type,
-                          tvb, offset, 1, ENC_NA);
-      offset += 1;
-
-      proto_tree_add_item(sub_tree, hf_ieee80211_qos_mgmt_dscp_pol_dscp, tvb,
-                          offset, 1, ENC_NA);
-      offset += 1;
+      if (attr_len < 3) {
+        expert_add_info(pinfo, sub_tree, &ei_ieee80211_bad_length);
+      } else {
+        proto_tree_add_item(sub_tree, hf_ieee80211_qos_mgmt_dscp_pol_id, tvb,
+                            offset, 1, ENC_NA);
+        proto_tree_add_item(sub_tree, hf_ieee80211_qos_mgmt_dscp_pol_req_type,
+                            tvb, offset + 1, 1, ENC_NA);
+        proto_tree_add_item(sub_tree, hf_ieee80211_qos_mgmt_dscp_pol_dscp, tvb,
+                            offset + 2, 1, ENC_NA);
+      }
+      offset += attr_len;
       break;
     case 3:
       sub_tree = proto_tree_add_subtree(attr, tvb, offset, attr_len,
@@ -20877,11 +20920,17 @@ dissect_wfa_60g_ie(tvbuff_t *tvb, packet_info *pinfo, proto_tree *tree, void *da
   int offset = 0;
   uint8_t id;
   uint16_t len;
+  int attr_end;
   proto_tree *wf60g_tree;
   proto_item *attrs;
 
   while (offset < end) {
     if (end - offset < 2) {
+      expert_add_info_format(pinfo, tree, &ei_ieee80211_wfa_60g_attr_len_invalid, "Packet too short for Wi-Fi 60G attribute");
+      break;
+    }
+
+    if (end - offset < 3) {
       expert_add_info_format(pinfo, tree, &ei_ieee80211_wfa_60g_attr_len_invalid, "Packet too short for Wi-Fi 60G attribute");
       break;
     }
@@ -20894,29 +20943,32 @@ dissect_wfa_60g_ie(tvbuff_t *tvb, packet_info *pinfo, proto_tree *tree, void *da
     wf60g_tree = proto_item_add_subtree(attrs, ett_ieee80211_wfa_60g_attr);
     proto_tree_add_item(wf60g_tree, hf_ieee80211_wfa_60g_attr_id, tvb, offset, 1, ENC_BIG_ENDIAN);
     offset += 1;
-    proto_tree_add_item(wf60g_tree, hf_ieee80211_wfa_60g_attr_len, tvb, offset, 1, ENC_BIG_ENDIAN);
-    offset += 1;
+    proto_tree_add_item(wf60g_tree, hf_ieee80211_wfa_60g_attr_len, tvb, offset, 2, ENC_BIG_ENDIAN);
+    offset += 2;
 
+    attr_end = offset + len;
+    if (attr_end > end) {
+      expert_add_info_format(pinfo, tree, &ei_ieee80211_wfa_60g_attr_len_invalid, "Attribute length longer than the remaining data");
+      break;
+    }
 
     switch (id) {
     case WIFI_60G_ATTR_CAPABILITY:
-      if (len - offset < 7) {
+      if (len < 7) {
         expert_add_info_format(pinfo, tree, &ei_ieee80211_wfa_60g_attr_len_invalid, "Packet too short for 60G capability attribute");
         break;
       }
 
       proto_tree_add_item(wf60g_tree, hf_ieee80211_wfa_60g_attr_cap_sta_mac_addr, tvb, offset, 6, ENC_NA);
-      offset += 6;
-      proto_tree_add_item(wf60g_tree, hf_ieee80211_wfa_60g_attr_cap_recv_amsdu_frames, tvb, offset, 1, ENC_BIG_ENDIAN);
-      proto_tree_add_item(wf60g_tree, hf_ieee80211_wfa_60g_attr_cap_reserved, tvb, offset, 1, ENC_BIG_ENDIAN);
-      offset += 1;
+      proto_tree_add_item(wf60g_tree, hf_ieee80211_wfa_60g_attr_cap_recv_amsdu_frames, tvb, offset + 6, 1, ENC_BIG_ENDIAN);
+      proto_tree_add_item(wf60g_tree, hf_ieee80211_wfa_60g_attr_cap_reserved, tvb, offset + 6, 1, ENC_BIG_ENDIAN);
       break;
     default:
       proto_tree_add_expert_format(tree, pinfo, &ei_ieee80211_wfa_60g_unknown_attribute, tvb,
-                                         offset, len+2, "Unknown attribute ID (%u)", id);
+                                         offset, len, "Unknown attribute ID (%u)", id);
     }
 
-    offset += len;
+    offset = attr_end;
   }
   return offset;
 }
@@ -20945,8 +20997,8 @@ dissect_owe_transition_mode(tvbuff_t *tvb, packet_info *pinfo, proto_tree *tree,
   }
 
   proto_tree_add_item(tree, hf_ieee80211_wfa_ie_owe_ssid, tvb, offset, ssid_len, ENC_ASCII);
-  offset  += len;
-  len -= len;
+  offset  += ssid_len;
+  len -= ssid_len;
 
   if (len >= 2) {
     proto_tree_add_item(tree, hf_ieee80211_wfa_ie_owe_band_info, tvb, offset, 1, ENC_NA);
@@ -23958,11 +24010,17 @@ static uint16_t get_mic_len(uint32_t akm_suite) {
 
 static conversation_t *find_wlan_conversation_pinfo(packet_info *pinfo)
 {
+  conversation_t *conversation;
+  uint32_t srcport = pinfo->srcport, destport = pinfo->destport;
+
   /* HACK to avoid collision with conversation in EAP dissector */
   pinfo->srcport = GPOINTER_TO_UINT(
     p_get_proto_data(wmem_file_scope(), pinfo, proto_wlan, ASSOC_COUNTER_KEY));
   pinfo->destport = pinfo->srcport;
-  return find_conversation_pinfo(pinfo, 0);
+  conversation = find_conversation_pinfo(pinfo, 0);
+  pinfo->srcport = srcport;
+  pinfo->destport = destport;
+  return conversation;
 }
 
 static bool determine_nonce_is_set(tvbuff_t *tvb) {
@@ -24772,13 +24830,13 @@ dissect_channel_switch_wrapper(tvbuff_t *tvb, packet_info *pinfo _U_, proto_tree
         (4) Bandwidth Indication subelement
   */
   while (tag_len > 0){
-    tmp_sublen = tvb_get_uint8(tvb, offset + 1);
-    if (add_tagged_field_with_validation(pinfo, tree, tvb, offset, 0, ids,
-        G_N_ELEMENTS(ids), false, ext_ids, G_N_ELEMENTS(ext_ids), false, NULL) == 0) {
+    tmp_sublen = add_tagged_field_with_validation(pinfo, tree, tvb, offset, 0, ids,
+        G_N_ELEMENTS(ids), false, ext_ids, G_N_ELEMENTS(ext_ids), false, NULL);
+    if (tmp_sublen == 0) {
       break;
     }
-    tag_len -= (tmp_sublen + 2);
-    offset += (tmp_sublen + 2);
+    tag_len -= tmp_sublen;
+    offset += tmp_sublen;
   }
   return offset;
 }
@@ -26987,7 +27045,7 @@ static const value_string time_adv_timing_capab_vals[] = {
 };
 
 static int
-dissect_time_adv(tvbuff_t *tvb, packet_info *pinfo _U_, proto_tree *tree, void* data _U_)
+dissect_time_adv(tvbuff_t *tvb, packet_info *pinfo, proto_tree *tree, void* data _U_)
 {
   int offset = 0;
   uint8_t capab;
@@ -27051,7 +27109,8 @@ dissect_time_adv(tvbuff_t *tvb, packet_info *pinfo _U_, proto_tree *tree, void* 
     tm.tm_isdst = -1;
     t = mktime(&tm);
     if (t != -1) {
-      t += (time_t)(last_timestamp / 1000000);
+      const uint64_t *timestamp = (const uint64_t *)p_get_proto_data(pinfo->pool, pinfo, proto_wlan, TIMESTAMP_KEY);
+      t += (time_t)(timestamp ? *timestamp / 1000000 : 0);
       now = localtime(&t);
       if (now)
         proto_item_append_text(item,
@@ -27509,6 +27568,7 @@ dissect_multiple_bssid_ie(tvbuff_t *tvb, packet_info *pinfo, proto_tree *tree, v
   const uint8_t invalid_ext_ids[] = { ETAG_HE_CAPABILITIES, ETAG_HE_OPERATION,
     ETAG_HE_6GHZ_BAND_CAPABILITIES, ETAG_BSS_COLOR_CHANGE_ANNOUNCEMENT, ETAG_SPATIAL_REUSE_PARAMETER_SET };
   uint32_t s_offset, s_end;
+  tvbuff_t *profile_tvb;
 
   if (tag_len < 1)
   {
@@ -27544,11 +27604,17 @@ dissect_multiple_bssid_ie(tvbuff_t *tvb, packet_info *pinfo, proto_tree *tree, v
     case MULTIPLE_BSSID_SUBELEM_NO_BSSID_PROFILE:
       proto_tree_add_item(sub_tag_tree, hf_ieee80211_tag_multiple_bssid_subelem_nontrans_profile, tvb, offset, sub_tag_len, ENC_NA);
 
-      s_offset = offset;
-      s_end = offset + sub_tag_len;
-      beacon_padding = 0; /* this is for the beacon padding confused with ssid fix */
+      /*
+       * Dissect the elements of the profile on a subset limited to the
+       * subelement, so that an element cannot extend past its end and be
+       * dissected again as the next subelement.
+       */
+      profile_tvb = tvb_new_subset_length(tvb, offset, sub_tag_len);
+      s_offset = 0;
+      s_end = sub_tag_len;
+      set_beacon_padding(pinfo, 0); /* this is for the beacon padding confused with ssid fix */
       while (s_offset < s_end) {
-        int tlen = add_tagged_field_with_validation(pinfo, sub_tag_tree, tvb, s_offset, 0,
+        int tlen = add_tagged_field_with_validation(pinfo, sub_tag_tree, profile_tvb, s_offset, 0,
           invalid_ids, G_N_ELEMENTS(invalid_ids), true,
           invalid_ext_ids, G_N_ELEMENTS(invalid_ext_ids), true, NULL);
         if (tlen==0)
@@ -29591,7 +29657,7 @@ dissect_multi_link_per_sta(tvbuff_t *tvb, packet_info *pinfo _U_,
     }
 
     // Set he capa settings back
-    p_add_proto_data(wmem_file_scope(), pinfo, proto_wlan, HE_CHANNEL_WIDTH_KEY,
+    p_set_proto_data(wmem_file_scope(), pinfo, proto_wlan, HE_CHANNEL_WIDTH_KEY,
                      GINT_TO_POINTER(channel_width_set | (1<<31)));
   }
   return len;
@@ -31168,7 +31234,7 @@ ieee80211_tag_ssid(tvbuff_t *tvb, packet_info *pinfo, proto_tree *tree, void* da
   char ssid[MAX_SSID_LEN]; /* The SSID may consist of arbitrary bytes */
   int ssid_len;
 
-  if (beacon_padding != 0) /* padding bug */
+  if (get_beacon_padding(pinfo) != 0) /* padding bug */
     return offset;
 
   if (tag_len > MAX_SSID_LEN) {
@@ -31284,7 +31350,7 @@ ieee80211_tag_ssid(tvbuff_t *tvb, packet_info *pinfo, proto_tree *tree, void* da
     offset += 1; // Make sure we return non-zero
   }
 
-  beacon_padding += 1; /* padding bug */
+  set_beacon_padding(pinfo, get_beacon_padding(pinfo) + 1); /* padding bug */
 
   return offset + tag_len;
 }
@@ -32211,6 +32277,31 @@ build_defrag_tvb(packet_info *pinfo _U_, proto_tree *tree _U_, tvbuff_t *tvb,
   return new_tvb;
 }
 
+/* How deeply elements may be nested in other elements. */
+#define IEEE80211_MAX_ELEMENT_NESTING 8
+
+/* The element dissector can throw, so restore the counters in FINALLY. */
+static bool
+try_tagged_field_dissector(packet_info *pinfo, proto_tree *tree, uint32_t tag_no,
+                           tvbuff_t *tag_tvb, ieee80211_tagged_field_data_t *field_data,
+                           unsigned nesting)
+{
+  volatile bool dissected = false;
+
+  p_set_proto_depth(pinfo, proto_wlan, nesting + 1);
+  increment_dissection_depth(pinfo);
+  TRY {
+    dissected = dissector_try_uint_with_data(tagged_field_table, tag_no, tag_tvb, pinfo, tree, false, field_data);
+  }
+  FINALLY {
+    decrement_dissection_depth(pinfo);
+    p_set_proto_depth(pinfo, proto_wlan, nesting);
+  }
+  ENDTRY;
+
+  return dissected;
+}
+
 int
 add_tagged_field_with_validation(packet_info *pinfo, proto_tree *tree, tvbuff_t *tvb, int offset, int ftype,
                  const uint8_t *element_ids, unsigned element_ids_count, bool element_ids_assume_invalid,
@@ -32220,6 +32311,7 @@ add_tagged_field_with_validation(packet_info *pinfo, proto_tree *tree, tvbuff_t 
   tvbuff_t     *tag_tvb;
   uint32_t      tag_no, tag_len, tag_overhead;
   uint32_t      ext_tag_no = 0;
+  unsigned      nesting;
   proto_tree   *orig_tree = tree;
   proto_item   *ti        = NULL;
   proto_item   *ti_len, *ti_tag;
@@ -32258,7 +32350,7 @@ add_tagged_field_with_validation(packet_info *pinfo, proto_tree *tree, tvbuff_t 
   }
 
   if (tree) {
-    if (tag_no == TAG_ELEMENT_ID_EXTENSION) {
+    if (tag_no == TAG_ELEMENT_ID_EXTENSION && tag_len >= 1) {
       ext_tag_no  = tvb_get_uint8(tvb, offset + 2);
       ti = proto_tree_add_item(orig_tree, hf_ieee80211_ext_tag, tvb, offset, 2 + tag_len + tag_overhead - 2, ENC_NA);
       proto_item_append_text(ti, ": %s", val_to_str_ext(pinfo->pool, ext_tag_no, &tag_num_vals_eid_ext_ext, "Unknown (%d)"));
@@ -32274,7 +32366,7 @@ add_tagged_field_with_validation(packet_info *pinfo, proto_tree *tree, tvbuff_t 
   ti_tag = proto_tree_add_item(tree, hf_ieee80211_tag_number, tvb, offset, 1, ENC_NA);
   offset += 1;
   ti_len = proto_tree_add_uint(tree, hf_ieee80211_tag_length, tvb, offset, 1, tag_len);
-  if (tag_no == TAG_ELEMENT_ID_EXTENSION) {
+  if (tag_no == TAG_ELEMENT_ID_EXTENSION && tag_len >= 1) {
     proto_item_set_generated(proto_tree_add_uint(tree, hf_ieee80211_ext_tag_length, tvb, offset, 1, tag_len - 1));
     ti_tag = proto_tree_add_item(tree, hf_ieee80211_ext_tag_number, tvb, offset + 1, 1, ENC_LITTLE_ENDIAN);
     offset += 1;
@@ -32333,7 +32425,14 @@ add_tagged_field_with_validation(packet_info *pinfo, proto_tree *tree, tvbuff_t 
     .item_tag = ti,
     .item_tag_length = ti_len
   };
-  if (!dissector_try_uint_with_data(tagged_field_table, tag_no, tag_tvb, pinfo, tree, false, &field_data))
+  /* Some elements contain other elements, bound how far they can nest. */
+  nesting = p_get_proto_depth(pinfo, proto_wlan);
+  if (nesting >= IEEE80211_MAX_ELEMENT_NESTING ||
+      pinfo->dissection_depth + 16 >= prefs.gui_max_tree_depth) {
+    expert_add_info(pinfo, ti_tag, &ei_ieee80211_tag_nesting);
+    return tag_len + tag_overhead;
+  }
+  if (!try_tagged_field_dissector(pinfo, tree, tag_no, tag_tvb, &field_data, nesting))
   {
       proto_tree_add_item(tree, hf_ieee80211_tag_data, tvb, offset, tag_len, ENC_NA);
       expert_add_info_format(pinfo, ti_tag, &ei_ieee80211_tag_data,
@@ -35042,7 +35141,7 @@ dissect_he_capabilities(tvbuff_t *tvb, packet_info *pinfo _U_, proto_tree *tree,
   /* Get and isolate the phy channel width set */
   phy_channel_width_set = tvb_get_uint8(tvb, offset) >> 1;
   /* Save this info so we can refer to it later. It might need to be global */
-  p_add_proto_data(wmem_file_scope(), pinfo, proto_wlan, HE_CHANNEL_WIDTH_KEY,
+  p_set_proto_data(wmem_file_scope(), pinfo, proto_wlan, HE_CHANNEL_WIDTH_KEY,
                    GINT_TO_POINTER(phy_channel_width_set | (1<<31)));
 
   phy_cap_tree = proto_tree_add_subtree(tree, tvb, offset, 11, ett_he_phy_capabilities,
@@ -38135,7 +38234,7 @@ ieee_80211_add_tagged_parameters(tvbuff_t *tvb, int offset, packet_info *pinfo,
                                   association_sanity_check_t *association_sanity_check)
 {
   int next_len;
-  beacon_padding = 0; /* this is for the beacon padding confused with ssid fix */
+  set_beacon_padding(pinfo, 0); /* this is for the beacon padding confused with ssid fix */
   while (tagged_parameters_len > 0) {
     uint8_t tag_no = tvb_get_uint8(tvb, offset);
 
@@ -38187,20 +38286,25 @@ ieee_80211_do_association_sanity_check(packet_info *pinfo, association_sanity_ch
 
 static conversation_t *find_or_create_wlan_conversation(packet_info *pinfo)
 {
+  conversation_t *conversation;
+  uint32_t srcport = pinfo->srcport, destport = pinfo->destport;
+
   /* HACK to avoid collision with conversation in EAP dissector */
   pinfo->srcport = GPOINTER_TO_UINT(
     p_get_proto_data(wmem_file_scope(), pinfo, proto_wlan, ASSOC_COUNTER_KEY));
   pinfo->destport = pinfo->srcport;
-  return find_or_create_conversation(pinfo);
+  conversation = find_or_create_conversation(pinfo);
+  pinfo->srcport = srcport;
+  pinfo->destport = destport;
+  return conversation;
 }
 
 static ieee80211_conversation_data_t* get_or_create_conversation_data(conversation_t *conversation) {
   ieee80211_conversation_data_t *conversation_data = (ieee80211_conversation_data_t*)conversation_get_proto_data(conversation, proto_wlan);
   if (!conversation_data) {
-    conversation_data = wmem_new(wmem_file_scope(), ieee80211_conversation_data_t);
+    conversation_data = wmem_new0(wmem_file_scope(), ieee80211_conversation_data_t);
     conversation_add_proto_data(conversation, proto_wlan, conversation_data);
   }
-  memset(conversation_data, 0, sizeof(ieee80211_conversation_data_t));
   return conversation_data;
 }
 
@@ -38258,7 +38362,7 @@ dissect_ieee80211_mgt(uint16_t fcf, tvbuff_t *tvb, packet_info *pinfo, proto_tre
    * XXX - Is there any reason why this is file scoped? Couldn't this
    * be pinfo->pool?
    */
-  p_add_proto_data(wmem_file_scope(), pinfo, proto_wlan, FRAME_TYPE_KEY, GINT_TO_POINTER(COMPOSE_FRAME_TYPE(fcf)));
+  p_set_proto_data(wmem_file_scope(), pinfo, proto_wlan, FRAME_TYPE_KEY, GINT_TO_POINTER(COMPOSE_FRAME_TYPE(fcf)));
 
   switch (COMPOSE_FRAME_TYPE(fcf))
   {
@@ -38279,14 +38383,16 @@ dissect_ieee80211_mgt(uint16_t fcf, tvbuff_t *tvb, packet_info *pinfo, proto_tre
 
       if (!pinfo->fd->visited) {
         association_counter++;
-        p_add_proto_data(wmem_file_scope(), pinfo, proto_wlan, ASSOC_COUNTER_KEY,
+        p_set_proto_data(wmem_file_scope(), pinfo, proto_wlan, ASSOC_COUNTER_KEY,
                          GUINT_TO_POINTER(association_counter));
       }
-      conversation = find_or_create_wlan_conversation(pinfo);
-      conversation_data = get_or_create_conversation_data(conversation);
-      set_conversation_last_akm_suite(conversation_data,
-                                      association_sanity_check.last_akm_suite);
-      conversation_data->owe_group = association_sanity_check.owe_group;
+      if (!PINFO_FD_VISITED(pinfo)) {
+        conversation = find_or_create_wlan_conversation(pinfo);
+        conversation_data = get_or_create_conversation_data(conversation);
+        set_conversation_last_akm_suite(conversation_data,
+                                        association_sanity_check.last_akm_suite);
+        conversation_data->owe_group = association_sanity_check.owe_group;
+      }
       break;
 
 
@@ -38328,14 +38434,16 @@ dissect_ieee80211_mgt(uint16_t fcf, tvbuff_t *tvb, packet_info *pinfo, proto_tre
 
       if (!pinfo->fd->visited) {
         association_counter++;
-        p_add_proto_data(wmem_file_scope(), pinfo, proto_wlan, ASSOC_COUNTER_KEY,
+        p_set_proto_data(wmem_file_scope(), pinfo, proto_wlan, ASSOC_COUNTER_KEY,
                          GUINT_TO_POINTER(association_counter));
       }
-      conversation = find_or_create_wlan_conversation(pinfo);
-      conversation_data = get_or_create_conversation_data(conversation);
-      set_conversation_last_akm_suite(conversation_data,
-                                      association_sanity_check.last_akm_suite);
-      conversation_data->owe_group = association_sanity_check.owe_group;
+      if (!PINFO_FD_VISITED(pinfo)) {
+        conversation = find_or_create_wlan_conversation(pinfo);
+        conversation_data = get_or_create_conversation_data(conversation);
+        set_conversation_last_akm_suite(conversation_data,
+                                        association_sanity_check.last_akm_suite);
+        conversation_data->owe_group = association_sanity_check.owe_group;
+      }
       break;
 
     case MGT_REASSOC_RESP:
@@ -38431,7 +38539,7 @@ dissect_ieee80211_mgt(uint16_t fcf, tvbuff_t *tvb, packet_info *pinfo, proto_tre
       }
 
       conversation = find_wlan_conversation_pinfo(pinfo);
-      if (conversation) {
+      if (conversation && !PINFO_FD_VISITED(pinfo)) {
         conversation_delete_proto_data(conversation, proto_wlan);
       }
       break;
@@ -38470,7 +38578,7 @@ dissect_ieee80211_mgt(uint16_t fcf, tvbuff_t *tvb, packet_info *pinfo, proto_tre
       }
 
       conversation = find_wlan_conversation_pinfo(pinfo);
-      if (conversation) {
+      if (conversation && !PINFO_FD_VISITED(pinfo)) {
         conversation_delete_proto_data(conversation, proto_wlan);
       }
       break;
@@ -40091,7 +40199,7 @@ check_s1g_setting(packet_info *pinfo, tvbuff_t *tvb, int offset)
   tvb_memcpy(tvb, src_addr, offset, 6);
   unsigned result = GPOINTER_TO_UINT(wmem_map_lookup(sta_prop_hash, &src_addr));
   if (result == STA_IS_S1G) {
-    p_add_proto_data(wmem_file_scope(), pinfo, proto_wlan, IS_S1G_KEY, GINT_TO_POINTER(true));
+    p_set_proto_data(wmem_file_scope(), pinfo, proto_wlan, IS_S1G_KEY, GINT_TO_POINTER(true));
   }
 }
 
@@ -42575,7 +42683,6 @@ dissect_ieee80211_common(tvbuff_t *tvb, packet_info *pinfo,
   bool             isDMG = (phdr->phy == PHDR_802_11_PHY_11AD);
   bool             isS1G = (phdr->phy == PHDR_802_11_PHY_11AH);
   uint16_t         fcf;
-  static wlan_hdr_t whdrs[4];
   wlan_hdr_t *whdr;
 
   /* Update these so the info is available down the line */
@@ -42584,16 +42691,15 @@ dissect_ieee80211_common(tvbuff_t *tvb, packet_info *pinfo,
     pinfo->pseudo_header->ieee_802_11.frequency = phdr->frequency;
   }
 
-  p_add_proto_data(wmem_file_scope(), pinfo, proto_wlan, IS_DMG_KEY, GINT_TO_POINTER(isDMG));
+  p_set_proto_data(wmem_file_scope(), pinfo, proto_wlan, IS_DMG_KEY, GINT_TO_POINTER(isDMG));
 
-  memset(&whdrs[0], 0, sizeof(wlan_hdr_t) * 4);
-  whdr= &whdrs[0];
+  whdr = wmem_alloc0_array(pinfo->pool, wlan_hdr_t, 4);
 
-  p_add_proto_data(wmem_file_scope(), pinfo, proto_wlan, IS_S1G_KEY, GINT_TO_POINTER(isS1G));
+  p_set_proto_data(wmem_file_scope(), pinfo, proto_wlan, IS_S1G_KEY, GINT_TO_POINTER(isS1G));
 
   /* Handling for one-one mapping between associations and conversations */
   if (!pinfo->fd->visited) {
-    p_add_proto_data(wmem_file_scope(), pinfo, proto_wlan, ASSOC_COUNTER_KEY,
+    p_set_proto_data(wmem_file_scope(), pinfo, proto_wlan, ASSOC_COUNTER_KEY,
                      GUINT_TO_POINTER(association_counter));
   }
 
@@ -43124,9 +43230,15 @@ try_scan_ft_assoc_keys(packet_info *pinfo, const wlan_hdr_t *whdr)
 static void
 discover_key_mic_len1(tvbuff_t *tvb, packet_info *pinfo, unsigned offset)
 {
-  conversation_t *conversation = find_or_create_wlan_conversation(pinfo);
-  ieee80211_conversation_data_t *conversation_data = get_or_create_conversation_data(conversation);
+  conversation_t *conversation;
+  ieee80211_conversation_data_t *conversation_data;
   uint16_t mic_len = 16;
+
+  /* The conversation is only updated on the first pass. */
+  if (PINFO_FD_VISITED(pinfo))
+    return;
+  conversation = find_or_create_wlan_conversation(pinfo);
+  conversation_data = get_or_create_conversation_data(conversation);
 
   /*
    * The first sixteen bytes at offset should 0. If not, get out of here
@@ -43166,9 +43278,15 @@ discover_key_mic_len1(tvbuff_t *tvb, packet_info *pinfo, unsigned offset)
 static void
 discover_key_mic_len2(tvbuff_t *tvb, packet_info *pinfo, unsigned offset)
 {
-  conversation_t *conversation = find_or_create_wlan_conversation(pinfo);
-  ieee80211_conversation_data_t *conversation_data = get_or_create_conversation_data(conversation);
+  conversation_t *conversation;
+  ieee80211_conversation_data_t *conversation_data;
   uint16_t mic_len = 16;
+
+  /* The conversation is only updated on the first pass. */
+  if (PINFO_FD_VISITED(pinfo))
+    return;
+  conversation = find_or_create_wlan_conversation(pinfo);
+  conversation_data = get_or_create_conversation_data(conversation);
 
   /*
    * The KeyMIC should have a 2-byte length field following it, and that
@@ -43202,6 +43320,33 @@ discover_key_mic_len2(tvbuff_t *tvb, packet_info *pinfo, unsigned offset)
   }
 }
 
+/*
+ * The MIC length of an EAPOL-Key frame depends on conversation state that
+ * later frames can change, so keep the length used on the first pass with the
+ * frame and use it on later passes.
+ */
+static uint16_t
+determine_eapol_mic_len(packet_info *pinfo, bool *defaulted, bool *group_depend)
+{
+  uint16_t mic_len;
+
+  if (PINFO_FD_VISITED(pinfo) && !wlan_key_mic_len_enable) {
+    unsigned stored = GPOINTER_TO_UINT(p_get_proto_data(wmem_file_scope(), pinfo,
+                                                        proto_wlan, EAPOL_MIC_LEN_KEY));
+    if (stored != 0) {
+      *defaulted = false;
+      *group_depend = false;
+      return (uint16_t)(stored - 1);
+    }
+  }
+  mic_len = determine_mic_len(pinfo, false, defaulted, group_depend);
+  if (!PINFO_FD_VISITED(pinfo)) {
+    p_set_proto_data(wmem_file_scope(), pinfo, proto_wlan, EAPOL_MIC_LEN_KEY,
+                     GUINT_TO_POINTER((unsigned)mic_len + 1));
+  }
+  return mic_len;
+}
+
 static int
 dissect_wlan_rsna_eapol_wpa_or_rsn_key(tvbuff_t *tvb, packet_info *pinfo, proto_tree *tree, void *data _U_)
 {
@@ -43227,7 +43372,7 @@ dissect_wlan_rsna_eapol_wpa_or_rsn_key(tvbuff_t *tvb, packet_info *pinfo, proto_
   uint16_t eapol_data_offset = 76;  /* 92 - 16 */
   bool has_nonce = determine_nonce_is_set(tvb);
   bool defaulted_mic_len = false, group_depended_mic_len = false;
-  uint16_t eapol_key_mic_len = determine_mic_len(pinfo, false, &defaulted_mic_len, &group_depended_mic_len);
+  uint16_t eapol_key_mic_len = determine_eapol_mic_len(pinfo, &defaulted_mic_len, &group_depended_mic_len);
   save_proto_data_value(pinfo, eapol_key_mic_len, MIC_LEN_KEY);
   eapol_data_offset += eapol_key_mic_len;
   DOT11DECRYPT_HS_MSG_TYPE msg_type = DOT11DECRYPT_HS_MSG_TYPE_INVALID;
@@ -43261,7 +43406,7 @@ dissect_wlan_rsna_eapol_wpa_or_rsn_key(tvbuff_t *tvb, packet_info *pinfo, proto_
       if (defaulted_mic_len) {
         discover_key_mic_len1(tvb, pinfo, 76);
         /* Must reset the MIC len */
-        eapol_key_mic_len = determine_mic_len(pinfo, false, &defaulted_mic_len, &group_depended_mic_len);
+        eapol_key_mic_len = determine_eapol_mic_len(pinfo, &defaulted_mic_len, &group_depended_mic_len);
         save_proto_data_value(pinfo, eapol_key_mic_len, MIC_LEN_KEY);
         eapol_data_offset = 76 + eapol_key_mic_len;
         eapol_data_len = tvb_get_ntohs(tvb, offset + eapol_data_offset);
@@ -43278,7 +43423,7 @@ dissect_wlan_rsna_eapol_wpa_or_rsn_key(tvbuff_t *tvb, packet_info *pinfo, proto_
       /* Get correct MIC LEN if there is no M1 and M2 */
       if (defaulted_mic_len) {
         discover_key_mic_len2(tvb, pinfo, 76);
-        eapol_key_mic_len = determine_mic_len(pinfo, false, &defaulted_mic_len, &group_depended_mic_len);
+        eapol_key_mic_len = determine_eapol_mic_len(pinfo, &defaulted_mic_len, &group_depended_mic_len);
         save_proto_data_value(pinfo, eapol_key_mic_len, MIC_LEN_KEY);
         eapol_data_offset = 76 + eapol_key_mic_len;
         eapol_data_len = tvb_get_ntohs(tvb, offset + eapol_data_offset);
@@ -43307,7 +43452,7 @@ dissect_wlan_rsna_eapol_wpa_or_rsn_key(tvbuff_t *tvb, packet_info *pinfo, proto_
         col_set_str(pinfo->cinfo, COL_INFO, "Key (Message 2 of 4)");
         if (defaulted_mic_len) {
           discover_key_mic_len2(tvb, pinfo, 76);
-          eapol_key_mic_len = determine_mic_len(pinfo, false, &defaulted_mic_len, &group_depended_mic_len);
+          eapol_key_mic_len = determine_eapol_mic_len(pinfo, &defaulted_mic_len, &group_depended_mic_len);
           save_proto_data_value(pinfo, eapol_key_mic_len, MIC_LEN_KEY);
           eapol_data_offset = 76 + eapol_key_mic_len;
           eapol_data_len = tvb_get_ntohs(tvb, offset + eapol_data_offset);
@@ -63364,6 +63509,10 @@ proto_register_ieee80211(void)
       { "wlan.measure.rep.lci.unknown.expert", PI_UNDECODED, PI_WARN,
         "Unknown Report LCI Data (not interpreted)", EXPFILL }},
 
+    { &ei_ieee80211_tag_nesting,
+      { "wlan.tag.nesting_too_deep", PI_MALFORMED, PI_WARN,
+        "Elements nested too deeply", EXPFILL }},
+
     { &ei_ieee80211_tag_data,
       { "wlan.tag.data.undecoded", PI_UNDECODED, PI_NOTE,
         "Dissector for 802.11 IE Tag code not implemented, Contact Wireshark developers if you want this supported", EXPFILL }},
@@ -63742,6 +63891,37 @@ proto_register_wlan_rsna_eapol(void)
   proto_register_subtree_array(ett, array_length(ett));
 }
 
+/*
+ * The element handlers in the "wlan.tag.number" and "wlan.tag.vendor.oui"
+ * tables expect the ieee80211_tagged_field_data_t that
+ * add_tagged_field_with_validation() passes and dereference it. Other
+ * callers, such as Exported PDU, call the tables with no data at all, so
+ * register every handler through a wrapper that refuses to run without it.
+ */
+typedef struct {
+  dissector_t dissector;
+} checked_tag_dissector_t;
+
+static int
+dissect_checked_tag(tvbuff_t *tvb, packet_info *pinfo, proto_tree *tree,
+                    void *data, void *cb_data)
+{
+  const checked_tag_dissector_t *checked = (const checked_tag_dissector_t *)cb_data;
+
+  if (data == NULL)
+    return 0;
+  return checked->dissector(tvb, pinfo, tree, data);
+}
+
+static dissector_handle_t
+create_checked_tag_handle(dissector_t dissector)
+{
+  checked_tag_dissector_t *checked = wmem_new(wmem_epan_scope(), checked_tag_dissector_t);
+
+  checked->dissector = dissector;
+  return create_dissector_handle_with_data(dissect_checked_tag, -1, checked);
+}
+
 void
 proto_reg_handoff_ieee80211(void)
 {
@@ -63838,171 +64018,171 @@ proto_reg_handoff_ieee80211(void)
 
   /* Tagged fields */
   /* XXX - for now, do it without pinos so the protocol is -1 */
-  dissector_add_uint("wlan.tag.number", TAG_SSID, create_dissector_handle(ieee80211_tag_ssid, -1));
-  dissector_add_uint("wlan.tag.number", TAG_SUPP_RATES, create_dissector_handle(ieee80211_tag_supp_rates, -1));
-  dissector_add_uint("wlan.tag.number", TAG_FH_PARAMETER, create_dissector_handle(ieee80211_tag_fh_parameter, -1));
-  dissector_add_uint("wlan.tag.number", TAG_DS_PARAMETER, create_dissector_handle(ieee80211_tag_ds_parameter, -1));
-  dissector_add_uint("wlan.tag.number", TAG_CF_PARAMETER, create_dissector_handle(ieee80211_tag_cf_parameter, -1));
-  dissector_add_uint("wlan.tag.number", TAG_TIM, create_dissector_handle(ieee80211_tag_tim, -1));
-  dissector_add_uint("wlan.tag.number", TAG_IBSS_PARAMETER, create_dissector_handle(ieee80211_tag_ibss_parameter, -1));
-  dissector_add_uint("wlan.tag.number", TAG_COUNTRY_INFO, create_dissector_handle(ieee80211_tag_country_info, -1));
-  dissector_add_uint("wlan.tag.number", TAG_FH_HOPPING_PARAMETER, create_dissector_handle(ieee80211_tag_fh_hopping_parameter, -1));
-  dissector_add_uint("wlan.tag.number", TAG_FH_HOPPING_TABLE, create_dissector_handle(ieee80211_tag_fh_hopping_table, -1));
-  dissector_add_uint("wlan.tag.number", TAG_REQUEST, create_dissector_handle(ieee80211_tag_request, -1));
-  dissector_add_uint("wlan.tag.number", TAG_QBSS_LOAD, create_dissector_handle(ieee80211_tag_qbss_load, -1));
-  dissector_add_uint("wlan.tag.number", TAG_EDCA_PARAM_SET, create_dissector_handle(ieee80211_tag_edca_param_set, -1));
-  dissector_add_uint("wlan.tag.number", TAG_TSPEC, create_dissector_handle(ieee80211_tag_tspec, -1));
-  dissector_add_uint("wlan.tag.number", TAG_TCLAS, create_dissector_handle(ieee80211_tag_tclas, -1));
-  dissector_add_uint("wlan.tag.number", TAG_SCHEDULE, create_dissector_handle(ieee80211_tag_schedule, -1));
-  dissector_add_uint("wlan.tag.number", TAG_CHALLENGE_TEXT, create_dissector_handle(ieee80211_tag_challenge_text, -1));
-  dissector_add_uint("wlan.tag.number", TAG_POWER_CONSTRAINT, create_dissector_handle(ieee80211_tag_power_constraint, -1));
-  dissector_add_uint("wlan.tag.number", TAG_POWER_CAPABILITY, create_dissector_handle(ieee80211_tag_power_capability, -1));
-  dissector_add_uint("wlan.tag.number", TAG_TPC_REQUEST, create_dissector_handle(ieee80211_tag_tpc_request, -1));
-  dissector_add_uint("wlan.tag.number", TAG_TPC_REPORT, create_dissector_handle(ieee80211_tag_tpc_report, -1));
-  dissector_add_uint("wlan.tag.number", TAG_SUPPORTED_CHANNELS, create_dissector_handle(ieee80211_tag_supported_channels, -1));
-  dissector_add_uint("wlan.tag.number", TAG_CHANNEL_SWITCH_ANN, create_dissector_handle(ieee80211_tag_switch_ann, -1));
-  dissector_add_uint("wlan.tag.number", TAG_MEASURE_REQ, create_dissector_handle(ieee80211_tag_measure_req, -1));
-  dissector_add_uint("wlan.tag.number", TAG_MEASURE_REP, create_dissector_handle(ieee80211_tag_measure_rep, -1));
-  dissector_add_uint("wlan.tag.number", TAG_QUIET, create_dissector_handle(ieee80211_tag_quiet, -1));
-  dissector_add_uint("wlan.tag.number", TAG_IBSS_DFS, create_dissector_handle(ieee80211_tag_ibss_dfs, -1));
-  dissector_add_uint("wlan.tag.number", TAG_ERP_INFO, create_dissector_handle(ieee80211_tag_erp_info, -1));
-  dissector_add_uint("wlan.tag.number", TAG_ERP_INFO_OLD, create_dissector_handle(ieee80211_tag_erp_info, -1));
-  dissector_add_uint("wlan.tag.number", TAG_TS_DELAY, create_dissector_handle(ieee80211_tag_ts_delay, -1));
-  dissector_add_uint("wlan.tag.number", TAG_TCLAS_PROCESS, create_dissector_handle(ieee80211_tag_tclas_process, -1));
-  dissector_add_uint("wlan.tag.number", TAG_QOS_CAPABILITY, create_dissector_handle(ieee80211_tag_qos_capability, -1));
-  dissector_add_uint("wlan.tag.number", TAG_RSN_IE, create_dissector_handle(ieee80211_tag_rsn_ie, -1));
-  dissector_add_uint("wlan.tag.number", TAG_EXT_SUPP_RATES, create_dissector_handle(ieee80211_tag_ext_supp_rates, -1));
-  dissector_add_uint("wlan.tag.number", TAG_EXTENDED_CAPABILITIES, create_dissector_handle(dissect_extended_capabilities_ie, -1));
-  dissector_add_uint("wlan.tag.number", TAG_CISCO_CCX1_CKIP, create_dissector_handle(ieee80211_tag_cisco_ccx1_ckip, -1));
-  dissector_add_uint("wlan.tag.number", TAG_VHT_CAPABILITY, create_dissector_handle(dissect_vht_capability_ie, -1));
-  dissector_add_uint("wlan.tag.number", TAG_VHT_OPERATION, create_dissector_handle(dissect_vht_operation_ie, -1));
-  dissector_add_uint("wlan.tag.number", TAG_EXT_BSS_LOAD, create_dissector_handle(dissect_ext_bss_load, -1));
-  dissector_add_uint("wlan.tag.number", TAG_WIDE_BW_CHANNEL_SWITCH, create_dissector_handle(dissect_wide_bw_channel_switch, -1));
-  dissector_add_uint("wlan.tag.number", TAG_TX_PWR_ENVELOPE, create_dissector_handle(dissect_vht_tx_pwr_envelope, -1));
-  dissector_add_uint("wlan.tag.number", TAG_CHANNEL_SWITCH_WRAPPER, create_dissector_handle(dissect_channel_switch_wrapper, -1));
-  dissector_add_uint("wlan.tag.number", TAG_OPERATING_MODE_NOTIFICATION, create_dissector_handle(dissect_operating_mode_notification, -1));
-  dissector_add_uint("wlan.tag.number", TAG_REDUCED_NEIGHBOR_REPORT, create_dissector_handle(dissect_reduced_neighbor_report, -1));
-  dissector_add_uint("wlan.tag.number", TAG_FINE_TIME_MEASUREMENT_PARAM, create_dissector_handle(dissect_ftm_params, -1));
-  dissector_add_uint("wlan.tag.number", TAG_S1G_CAPABILITIES, create_dissector_handle(dissect_s1g_capabilities, -1));
-  dissector_add_uint("wlan.tag.number", TAG_SUBCHANNEL_SELECTIVE_TRANSMISSION, create_dissector_handle(dissect_subchannel_selective_transmission, -1));
-  dissector_add_uint("wlan.tag.number", TAG_S1G_OPEN_LOOP_LINK_MARGIN_INDEX, create_dissector_handle(dissect_s1g_open_loop_link_margin_index, -1));
-  dissector_add_uint("wlan.tag.number", TAG_RPS, create_dissector_handle(dissect_rps, -1));
-  dissector_add_uint("wlan.tag.number", TAG_PAGE_SLICE, create_dissector_handle(dissect_page_slice, -1));
-  dissector_add_uint("wlan.tag.number", TAG_AID_REQUEST, create_dissector_handle(dissect_aid_request, -1));
-  dissector_add_uint("wlan.tag.number", TAG_AID_RESPONSE, create_dissector_handle(dissect_aid_response, -1));
-  dissector_add_uint("wlan.tag.number", TAG_S1G_SECTOR_OPERATION, create_dissector_handle(dissect_s1g_sector_operation, -1));
-  dissector_add_uint("wlan.tag.number", TAG_S1G_BEACON_COMPATIBILITY, create_dissector_handle(dissect_s1g_beacon_compatibility, -1));
-  dissector_add_uint("wlan.tag.number", TAG_SHORT_BEACON_INTERVAL, create_dissector_handle(dissect_s1g_short_beacon_interval, -1));
-  dissector_add_uint("wlan.tag.number", TAG_CHANGE_SEQUENCE, create_dissector_handle(dissect_s1g_change_sequence, -1));
-  dissector_add_uint("wlan.tag.number", TAG_TIM_BROADCAST_REQUEST, create_dissector_handle(ieee80211_tag_tim_broadcast_request, -1));
+  dissector_add_uint("wlan.tag.number", TAG_SSID, create_checked_tag_handle(ieee80211_tag_ssid));
+  dissector_add_uint("wlan.tag.number", TAG_SUPP_RATES, create_checked_tag_handle(ieee80211_tag_supp_rates));
+  dissector_add_uint("wlan.tag.number", TAG_FH_PARAMETER, create_checked_tag_handle(ieee80211_tag_fh_parameter));
+  dissector_add_uint("wlan.tag.number", TAG_DS_PARAMETER, create_checked_tag_handle(ieee80211_tag_ds_parameter));
+  dissector_add_uint("wlan.tag.number", TAG_CF_PARAMETER, create_checked_tag_handle(ieee80211_tag_cf_parameter));
+  dissector_add_uint("wlan.tag.number", TAG_TIM, create_checked_tag_handle(ieee80211_tag_tim));
+  dissector_add_uint("wlan.tag.number", TAG_IBSS_PARAMETER, create_checked_tag_handle(ieee80211_tag_ibss_parameter));
+  dissector_add_uint("wlan.tag.number", TAG_COUNTRY_INFO, create_checked_tag_handle(ieee80211_tag_country_info));
+  dissector_add_uint("wlan.tag.number", TAG_FH_HOPPING_PARAMETER, create_checked_tag_handle(ieee80211_tag_fh_hopping_parameter));
+  dissector_add_uint("wlan.tag.number", TAG_FH_HOPPING_TABLE, create_checked_tag_handle(ieee80211_tag_fh_hopping_table));
+  dissector_add_uint("wlan.tag.number", TAG_REQUEST, create_checked_tag_handle(ieee80211_tag_request));
+  dissector_add_uint("wlan.tag.number", TAG_QBSS_LOAD, create_checked_tag_handle(ieee80211_tag_qbss_load));
+  dissector_add_uint("wlan.tag.number", TAG_EDCA_PARAM_SET, create_checked_tag_handle(ieee80211_tag_edca_param_set));
+  dissector_add_uint("wlan.tag.number", TAG_TSPEC, create_checked_tag_handle(ieee80211_tag_tspec));
+  dissector_add_uint("wlan.tag.number", TAG_TCLAS, create_checked_tag_handle(ieee80211_tag_tclas));
+  dissector_add_uint("wlan.tag.number", TAG_SCHEDULE, create_checked_tag_handle(ieee80211_tag_schedule));
+  dissector_add_uint("wlan.tag.number", TAG_CHALLENGE_TEXT, create_checked_tag_handle(ieee80211_tag_challenge_text));
+  dissector_add_uint("wlan.tag.number", TAG_POWER_CONSTRAINT, create_checked_tag_handle(ieee80211_tag_power_constraint));
+  dissector_add_uint("wlan.tag.number", TAG_POWER_CAPABILITY, create_checked_tag_handle(ieee80211_tag_power_capability));
+  dissector_add_uint("wlan.tag.number", TAG_TPC_REQUEST, create_checked_tag_handle(ieee80211_tag_tpc_request));
+  dissector_add_uint("wlan.tag.number", TAG_TPC_REPORT, create_checked_tag_handle(ieee80211_tag_tpc_report));
+  dissector_add_uint("wlan.tag.number", TAG_SUPPORTED_CHANNELS, create_checked_tag_handle(ieee80211_tag_supported_channels));
+  dissector_add_uint("wlan.tag.number", TAG_CHANNEL_SWITCH_ANN, create_checked_tag_handle(ieee80211_tag_switch_ann));
+  dissector_add_uint("wlan.tag.number", TAG_MEASURE_REQ, create_checked_tag_handle(ieee80211_tag_measure_req));
+  dissector_add_uint("wlan.tag.number", TAG_MEASURE_REP, create_checked_tag_handle(ieee80211_tag_measure_rep));
+  dissector_add_uint("wlan.tag.number", TAG_QUIET, create_checked_tag_handle(ieee80211_tag_quiet));
+  dissector_add_uint("wlan.tag.number", TAG_IBSS_DFS, create_checked_tag_handle(ieee80211_tag_ibss_dfs));
+  dissector_add_uint("wlan.tag.number", TAG_ERP_INFO, create_checked_tag_handle(ieee80211_tag_erp_info));
+  dissector_add_uint("wlan.tag.number", TAG_ERP_INFO_OLD, create_checked_tag_handle(ieee80211_tag_erp_info));
+  dissector_add_uint("wlan.tag.number", TAG_TS_DELAY, create_checked_tag_handle(ieee80211_tag_ts_delay));
+  dissector_add_uint("wlan.tag.number", TAG_TCLAS_PROCESS, create_checked_tag_handle(ieee80211_tag_tclas_process));
+  dissector_add_uint("wlan.tag.number", TAG_QOS_CAPABILITY, create_checked_tag_handle(ieee80211_tag_qos_capability));
+  dissector_add_uint("wlan.tag.number", TAG_RSN_IE, create_checked_tag_handle(ieee80211_tag_rsn_ie));
+  dissector_add_uint("wlan.tag.number", TAG_EXT_SUPP_RATES, create_checked_tag_handle(ieee80211_tag_ext_supp_rates));
+  dissector_add_uint("wlan.tag.number", TAG_EXTENDED_CAPABILITIES, create_checked_tag_handle(dissect_extended_capabilities_ie));
+  dissector_add_uint("wlan.tag.number", TAG_CISCO_CCX1_CKIP, create_checked_tag_handle(ieee80211_tag_cisco_ccx1_ckip));
+  dissector_add_uint("wlan.tag.number", TAG_VHT_CAPABILITY, create_checked_tag_handle(dissect_vht_capability_ie));
+  dissector_add_uint("wlan.tag.number", TAG_VHT_OPERATION, create_checked_tag_handle(dissect_vht_operation_ie));
+  dissector_add_uint("wlan.tag.number", TAG_EXT_BSS_LOAD, create_checked_tag_handle(dissect_ext_bss_load));
+  dissector_add_uint("wlan.tag.number", TAG_WIDE_BW_CHANNEL_SWITCH, create_checked_tag_handle(dissect_wide_bw_channel_switch));
+  dissector_add_uint("wlan.tag.number", TAG_TX_PWR_ENVELOPE, create_checked_tag_handle(dissect_vht_tx_pwr_envelope));
+  dissector_add_uint("wlan.tag.number", TAG_CHANNEL_SWITCH_WRAPPER, create_checked_tag_handle(dissect_channel_switch_wrapper));
+  dissector_add_uint("wlan.tag.number", TAG_OPERATING_MODE_NOTIFICATION, create_checked_tag_handle(dissect_operating_mode_notification));
+  dissector_add_uint("wlan.tag.number", TAG_REDUCED_NEIGHBOR_REPORT, create_checked_tag_handle(dissect_reduced_neighbor_report));
+  dissector_add_uint("wlan.tag.number", TAG_FINE_TIME_MEASUREMENT_PARAM, create_checked_tag_handle(dissect_ftm_params));
+  dissector_add_uint("wlan.tag.number", TAG_S1G_CAPABILITIES, create_checked_tag_handle(dissect_s1g_capabilities));
+  dissector_add_uint("wlan.tag.number", TAG_SUBCHANNEL_SELECTIVE_TRANSMISSION, create_checked_tag_handle(dissect_subchannel_selective_transmission));
+  dissector_add_uint("wlan.tag.number", TAG_S1G_OPEN_LOOP_LINK_MARGIN_INDEX, create_checked_tag_handle(dissect_s1g_open_loop_link_margin_index));
+  dissector_add_uint("wlan.tag.number", TAG_RPS, create_checked_tag_handle(dissect_rps));
+  dissector_add_uint("wlan.tag.number", TAG_PAGE_SLICE, create_checked_tag_handle(dissect_page_slice));
+  dissector_add_uint("wlan.tag.number", TAG_AID_REQUEST, create_checked_tag_handle(dissect_aid_request));
+  dissector_add_uint("wlan.tag.number", TAG_AID_RESPONSE, create_checked_tag_handle(dissect_aid_response));
+  dissector_add_uint("wlan.tag.number", TAG_S1G_SECTOR_OPERATION, create_checked_tag_handle(dissect_s1g_sector_operation));
+  dissector_add_uint("wlan.tag.number", TAG_S1G_BEACON_COMPATIBILITY, create_checked_tag_handle(dissect_s1g_beacon_compatibility));
+  dissector_add_uint("wlan.tag.number", TAG_SHORT_BEACON_INTERVAL, create_checked_tag_handle(dissect_s1g_short_beacon_interval));
+  dissector_add_uint("wlan.tag.number", TAG_CHANGE_SEQUENCE, create_checked_tag_handle(dissect_s1g_change_sequence));
+  dissector_add_uint("wlan.tag.number", TAG_TIM_BROADCAST_REQUEST, create_checked_tag_handle(ieee80211_tag_tim_broadcast_request));
   /* 7.3.2.26 Vendor Specific information element (221) */
-  dissector_add_uint("wlan.tag.number", TAG_VENDOR_SPECIFIC_IE, create_dissector_handle(ieee80211_tag_vendor_specific_ie, -1));
-  dissector_add_uint("wlan.tag.number", TAG_AUTHENTICATION_CONTROL, create_dissector_handle(dissect_authentication_control, -1));
-  dissector_add_uint("wlan.tag.number", TAG_TSF_TIMER_ACCURACY, create_dissector_handle(dissect_tsf_timer_accuracy, -1));
-  dissector_add_uint("wlan.tag.number", TAG_S1G_RELAY, create_dissector_handle(dissect_s1g_relay, -1));
-  dissector_add_uint("wlan.tag.number", TAG_REACHABLE_ADDRESS, create_dissector_handle(dissect_reachable_address, -1));
-  dissector_add_uint("wlan.tag.number", TAG_S1G_RELAY_DISCOVERY, create_dissector_handle(dissect_s1g_relay_discovery, -1));
-  dissector_add_uint("wlan.tag.number", TAG_S1G_RELAY_ACTIVATION, create_dissector_handle(dissect_s1g_relay_activation, -1));
-  dissector_add_uint("wlan.tag.number", TAG_AID_ANNOUNCEMENT, create_dissector_handle(dissect_aid_announcement, -1));
-  dissector_add_uint("wlan.tag.number", TAG_PV1_PROBE_RESPONSE_OPTION, create_dissector_handle(dissect_pv1_probe_response_option, -1));
-  dissector_add_uint("wlan.tag.number", TAG_EL_OPERATION, create_dissector_handle(dissect_el_operation, -1));
-  dissector_add_uint("wlan.tag.number", TAG_SECTORIZED_GROUP_ID_LIST, create_dissector_handle(dissect_sectorized_group_id_list, -1));
-  dissector_add_uint("wlan.tag.number", TAG_S1G_OPERATION, create_dissector_handle(dissect_s1g_operation, -1));
-  dissector_add_uint("wlan.tag.number", TAG_HEADER_COMPRESSION, create_dissector_handle(dissect_header_compression, -1));
-  dissector_add_uint("wlan.tag.number", TAG_SST_OPERATION, create_dissector_handle(dissect_sst_operation, -1));
-  dissector_add_uint("wlan.tag.number", TAG_MAD, create_dissector_handle(dissect_max_away_duration, -1));
+  dissector_add_uint("wlan.tag.number", TAG_VENDOR_SPECIFIC_IE, create_checked_tag_handle(ieee80211_tag_vendor_specific_ie));
+  dissector_add_uint("wlan.tag.number", TAG_AUTHENTICATION_CONTROL, create_checked_tag_handle(dissect_authentication_control));
+  dissector_add_uint("wlan.tag.number", TAG_TSF_TIMER_ACCURACY, create_checked_tag_handle(dissect_tsf_timer_accuracy));
+  dissector_add_uint("wlan.tag.number", TAG_S1G_RELAY, create_checked_tag_handle(dissect_s1g_relay));
+  dissector_add_uint("wlan.tag.number", TAG_REACHABLE_ADDRESS, create_checked_tag_handle(dissect_reachable_address));
+  dissector_add_uint("wlan.tag.number", TAG_S1G_RELAY_DISCOVERY, create_checked_tag_handle(dissect_s1g_relay_discovery));
+  dissector_add_uint("wlan.tag.number", TAG_S1G_RELAY_ACTIVATION, create_checked_tag_handle(dissect_s1g_relay_activation));
+  dissector_add_uint("wlan.tag.number", TAG_AID_ANNOUNCEMENT, create_checked_tag_handle(dissect_aid_announcement));
+  dissector_add_uint("wlan.tag.number", TAG_PV1_PROBE_RESPONSE_OPTION, create_checked_tag_handle(dissect_pv1_probe_response_option));
+  dissector_add_uint("wlan.tag.number", TAG_EL_OPERATION, create_checked_tag_handle(dissect_el_operation));
+  dissector_add_uint("wlan.tag.number", TAG_SECTORIZED_GROUP_ID_LIST, create_checked_tag_handle(dissect_sectorized_group_id_list));
+  dissector_add_uint("wlan.tag.number", TAG_S1G_OPERATION, create_checked_tag_handle(dissect_s1g_operation));
+  dissector_add_uint("wlan.tag.number", TAG_HEADER_COMPRESSION, create_checked_tag_handle(dissect_header_compression));
+  dissector_add_uint("wlan.tag.number", TAG_SST_OPERATION, create_checked_tag_handle(dissect_sst_operation));
+  dissector_add_uint("wlan.tag.number", TAG_MAD, create_checked_tag_handle(dissect_max_away_duration));
   /* This Cisco proprietary IE seems to mimic 221 */
-  dissector_add_uint("wlan.tag.number", TAG_CISCO_VENDOR_SPECIFIC, create_dissector_handle(ieee80211_tag_vendor_specific_ie, -1));
-  dissector_add_uint("wlan.tag.number", TAG_SYMBOL_PROPRIETARY, create_dissector_handle(ieee80211_tag_symbol_proprietary_ie, -1));
-  dissector_add_uint("wlan.tag.number", TAG_MOBILITY_DOMAIN, create_dissector_handle(dissect_mobility_domain, -1));
-  dissector_add_uint("wlan.tag.number", TAG_FAST_BSS_TRANSITION, create_dissector_handle(dissect_fast_bss_transition, -1));
-  dissector_add_uint("wlan.tag.number", TAG_MMIE, create_dissector_handle(dissect_mmie, -1));
-  dissector_add_uint("wlan.tag.number", TAG_NO_BSSID_CAPABILITY, create_dissector_handle(dissect_no_bssid_capability, -1));
-  dissector_add_uint("wlan.tag.number", TAG_SSID_LIST, create_dissector_handle(dissect_ssid_list, -1));
-  dissector_add_uint("wlan.tag.number", TAG_MULTIPLE_BSSID_INDEX, create_dissector_handle(dissect_multiple_bssid_index, -1));
-  dissector_add_uint("wlan.tag.number", TAG_TIME_ZONE, create_dissector_handle(dissect_time_zone, -1));
-  dissector_add_uint("wlan.tag.number", TAG_TIMEOUT_INTERVAL, create_dissector_handle(dissect_timeout_interval, -1));
-  dissector_add_uint("wlan.tag.number", TAG_RIC_DATA, create_dissector_handle(dissect_ric_data, -1));
-  dissector_add_uint("wlan.tag.number", TAG_LINK_IDENTIFIER, create_dissector_handle(dissect_link_identifier, -1));
-  dissector_add_uint("wlan.tag.number", TAG_WAKEUP_SCHEDULE, create_dissector_handle(dissect_wakeup_schedule, -1));
-  dissector_add_uint("wlan.tag.number", TAG_CHANNEL_SWITCH_TIMING, create_dissector_handle(dissect_channel_switch_timing, -1));
-  dissector_add_uint("wlan.tag.number", TAG_PTI_CONTROL, create_dissector_handle(dissect_pti_control, -1));
-  dissector_add_uint("wlan.tag.number", TAG_PU_BUFFER_STATUS, create_dissector_handle(dissect_pu_buffer_status, -1));
-  dissector_add_uint("wlan.tag.number", TAG_HT_CAPABILITY, create_dissector_handle(dissect_ht_capability_ie, -1));
-  dissector_add_uint("wlan.tag.number", TAG_HT_OPERATION, create_dissector_handle(dissect_ht_operation_ie, -1));
-  dissector_add_uint("wlan.tag.number", TAG_SECONDARY_CHANNEL_OFFSET, create_dissector_handle(dissect_secondary_channel_offset_ie, -1));
-  dissector_add_uint("wlan.tag.number", TAG_RCPI, create_dissector_handle(dissect_rcpi_ie, -1));
-  dissector_add_uint("wlan.tag.number", TAG_BSS_AVG_ACCESS_DELAY, create_dissector_handle(dissect_bss_avg_access_delay_ie, -1));
-  dissector_add_uint("wlan.tag.number", TAG_ANTENNA, create_dissector_handle(dissect_antenna_ie, -1));
-  dissector_add_uint("wlan.tag.number", TAG_RSNI, create_dissector_handle(dissect_rsni_ie, -1));
-  dissector_add_uint("wlan.tag.number", TAG_MEASURE_PILOT_TRANS, create_dissector_handle(dissect_measurement_pilot_trans_ie, -1));
-  dissector_add_uint("wlan.tag.number", TAG_BSS_AVB_ADM_CAPACITY, create_dissector_handle(dissect_bss_available_admission_capacity_ie, -1));
-  dissector_add_uint("wlan.tag.number", TAG_IE_68_CONFLICT, create_dissector_handle(ieee80211_tag_ie_68_conflict, -1));
-  dissector_add_uint("wlan.tag.number", TAG_BSS_MAX_IDLE_PERIOD, create_dissector_handle(dissect_bss_max_idle_period, -1));
-  dissector_add_uint("wlan.tag.number", TAG_TFS_REQUEST, create_dissector_handle(dissect_tfs_request, -1));
-  dissector_add_uint("wlan.tag.number", TAG_TFS_RESPONSE, create_dissector_handle(dissect_tfs_response, -1));
-  dissector_add_uint("wlan.tag.number", TAG_WNM_SLEEP_MODE, create_dissector_handle(dissect_wnm_sleep_mode, -1));
-  dissector_add_uint("wlan.tag.number", TAG_TIME_ADV, create_dissector_handle(dissect_time_adv, -1));
-  dissector_add_uint("wlan.tag.number", TAG_RM_ENABLED_CAPABILITY, create_dissector_handle(dissect_rm_enabled_capabilities_ie, -1));
-  dissector_add_uint("wlan.tag.number", TAG_MULTIPLE_BSSID, create_dissector_handle(dissect_multiple_bssid_ie, -1));
-  dissector_add_uint("wlan.tag.number", TAG_20_40_BSS_CO_EX, create_dissector_handle(dissect_20_40_bss_coexistence, -1));
-  dissector_add_uint("wlan.tag.number", TAG_20_40_BSS_INTOL_CH_REP, create_dissector_handle(dissect_20_40_bss_intolerant, -1));
-  dissector_add_uint("wlan.tag.number", TAG_OVERLAP_BSS_SCAN_PAR, create_dissector_handle(dissect_overlap_bss_scan_par, -1));
-  dissector_add_uint("wlan.tag.number", TAG_RIC_DESCRIPTOR, create_dissector_handle(dissect_ric_descriptor, -1));
-  dissector_add_uint("wlan.tag.number", TAG_MESH_PEERING_MGMT, create_dissector_handle(ieee80211_tag_mesh_peering_mgmt, -1));
-  dissector_add_uint("wlan.tag.number", TAG_MESH_CONFIGURATION, create_dissector_handle(ieee80211_tag_mesh_configuration, -1));
-  dissector_add_uint("wlan.tag.number", TAG_MESH_ID, create_dissector_handle(ieee80211_tag_mesh_id, -1));
-  dissector_add_uint("wlan.tag.number", TAG_BEACON_TIMING, create_dissector_handle(ieee80211_tag_beacon_timing, -1));
-  dissector_add_uint("wlan.tag.number", TAG_GANN, create_dissector_handle(ieee80211_tag_gann, -1));
-  dissector_add_uint("wlan.tag.number", TAG_MESH_PREQ, create_dissector_handle(ieee80211_tag_mesh_preq, -1));
-  dissector_add_uint("wlan.tag.number", TAG_MESH_PREP, create_dissector_handle(ieee80211_tag_mesh_prep, -1));
-  dissector_add_uint("wlan.tag.number", TAG_MESH_PERR, create_dissector_handle(ieee80211_tag_mesh_perr, -1));
-  dissector_add_uint("wlan.tag.number", TAG_PXU, create_dissector_handle(ieee80211_tag_pxu, -1));
-  dissector_add_uint("wlan.tag.number", TAG_PXUC, create_dissector_handle(ieee80211_tag_pxuc, -1));
-  dissector_add_uint("wlan.tag.number", TAG_MIC, create_dissector_handle(ieee80211_tag_mic, -1));
-  dissector_add_uint("wlan.tag.number", TAG_RANN, create_dissector_handle(ieee80211_tag_rann, -1));
-  dissector_add_uint("wlan.tag.number", TAG_MESH_CHANNEL_SWITCH, create_dissector_handle(ieee80211_tag_mesh_channel_switch, -1));
-  dissector_add_uint("wlan.tag.number", TAG_INTERWORKING, create_dissector_handle(dissect_interworking, -1));
-  dissector_add_uint("wlan.tag.number", TAG_ADVERTISEMENT_PROTOCOL, create_dissector_handle(dissect_advertisement_protocol, -1));
-  dissector_add_uint("wlan.tag.number", TAG_QOS_MAP_SET, create_dissector_handle(dissect_qos_map_set, -1));
-  dissector_add_uint("wlan.tag.number", TAG_ROAMING_CONSORTIUM, create_dissector_handle(dissect_roaming_consortium, -1));
-  dissector_add_uint("wlan.tag.number", TAG_AP_CHANNEL_REPORT, create_dissector_handle(dissect_ap_channel_report, -1));
-  dissector_add_uint("wlan.tag.number", TAG_NEIGHBOR_REPORT, create_dissector_handle(dissect_neighbor_report, -1));
-  dissector_add_uint("wlan.tag.number", TAG_MESH_AWAKE_WINDOW, create_dissector_handle(ieee80211_tag_mesh_awake_window, -1));
-  dissector_add_uint("wlan.tag.number", TAG_EXTENDED_CHANNEL_SWITCH_ANNOUNCEMENT, create_dissector_handle(ieee80211_tag_channel_switch_announcement, -1));
-  dissector_add_uint("wlan.tag.number", TAG_SUPPORTED_OPERATING_CLASSES, create_dissector_handle(ieee80211_tag_supported_operating_classes, -1));
-  dissector_add_uint("wlan.tag.number", TAG_RELAY_CAPABILITIES, create_dissector_handle(add_tag_relay_capabilities, -1));
-  dissector_add_uint("wlan.tag.number", TAG_DMG_BSS_PARAMETER_CHANGE, create_dissector_handle(ieee80211_tag_bss_parameter_change, -1));
-  dissector_add_uint("wlan.tag.number", TAG_DMG_CAPABILITIES, create_dissector_handle(ieee80211_tag_dmg_capabilities, -1));
-  dissector_add_uint("wlan.tag.number", TAG_DMG_OPERATION, create_dissector_handle(ieee80211_tag_dmg_operation, -1));
-  dissector_add_uint("wlan.tag.number", TAG_ANTENNA_SECTOR_ID, create_dissector_handle(ieee80211_tag_antenna_section_id, -1));
-  dissector_add_uint("wlan.tag.number", TAG_EXTENDED_SCHEDULE, create_dissector_handle(ieee80211_tag_extended_schedule, -1));
-  dissector_add_uint("wlan.tag.number", TAG_STA_AVAILABILITY, create_dissector_handle(ieee80211_tag_sta_availability, -1));
-  dissector_add_uint("wlan.tag.number", TAG_NEXT_DMG_ATI, create_dissector_handle(ieee80211_tag_next_dmg_ati, -1));
-  dissector_add_uint("wlan.tag.number", TAG_NEXTPCP_LIST, create_dissector_handle(ieee80211_tag_nextpcp_list, -1));
-  dissector_add_uint("wlan.tag.number", TAG_PCP_HANDOVER, create_dissector_handle(ieee80211_tag_pcp_handover, -1));
-  dissector_add_uint("wlan.tag.number", TAG_BEAMLINK_MAINTENANCE, create_dissector_handle(ieee80211_tag_beamlink_maintenance, -1));
-  dissector_add_uint("wlan.tag.number", TAG_QUIET_PERIOD_RES, create_dissector_handle(ieee80211_tag_quiet_period_res, -1));
-  dissector_add_uint("wlan.tag.number", TAG_INTRA_ACCESS_CAT_PRIO, create_dissector_handle(ieee80211_tag_intra_access_cat_prio, -1));
-  dissector_add_uint("wlan.tag.number", TAG_SCS_DESCRIPTOR, create_dissector_handle(ieee80211_tag_scs_descriptor, -1));
-  dissector_add_uint("wlan.tag.number", TAG_RELAY_TRANSFER_PARAM, create_dissector_handle(ieee80211_tag_relay_transfer_param, -1));
-  dissector_add_uint("wlan.tag.number", TAG_DMG_BEAM_REFINEMENT, create_dissector_handle(ieee80211_tag_dmg_beam_refinement, -1));
-  dissector_add_uint("wlan.tag.number", TAG_WAKEUP_SCHEDULE_AD, create_dissector_handle(ieee80211_tag_wakeup_schedule_ad, -1));
-  dissector_add_uint("wlan.tag.number", TAG_DMG_TSPEC, create_dissector_handle(ieee80211_tag_dmg_tspec, -1));
-  dissector_add_uint("wlan.tag.number", TAG_CHANNEL_MEASURMENT_FB, create_dissector_handle(ieee80211_tag_channel_measurement_fb, -1));
-  dissector_add_uint("wlan.tag.number", TAG_AWAKE_WINDOW, create_dissector_handle(ieee80211_tag_awake_window, -1));
-  dissector_add_uint("wlan.tag.number", TAG_ADDBA_EXT, create_dissector_handle(ieee80211_tag_addba_ext, -1));
-  dissector_add_uint("wlan.tag.number", TAG_MULTI_BAND, create_dissector_handle(ieee80211_tag_multi_band, -1));
-  dissector_add_uint("wlan.tag.number", TAG_DMG_LINK_MARGIN, create_dissector_handle(ieee80211_tag_dmg_link_margin, -1));
-  dissector_add_uint("wlan.tag.number", TAG_DMG_LINK_ADAPTION_ACK, create_dissector_handle(ieee80211_tag_dmg_link_adaption_ack, -1));
-  dissector_add_uint("wlan.tag.number", TAG_FILS_INDICATION, create_dissector_handle(ieee80211_tag_fils_indication, -1));
-  dissector_add_uint("wlan.tag.number", TAG_SWITCHING_STREAM, create_dissector_handle(ieee80211_tag_switching_stream, -1));
-  dissector_add_uint("wlan.tag.number", TAG_ELEMENT_ID_EXTENSION, create_dissector_handle(ieee80211_tag_element_id_extension, -1));
-  dissector_add_uint("wlan.tag.number", TAG_TWT, create_dissector_handle(ieee80211_tag_twt, -1));
-  dissector_add_uint("wlan.tag.number", TAG_RSNX, create_dissector_handle(ieee80211_tag_rsnx, -1));
-  dissector_add_uint("wlan.tag.number", TAG_CHANNEL_USAGE, create_dissector_handle(ieee80211_tag_channel_usage, -1));
-  dissector_add_uint("wlan.tag.number", TAG_DMS_REQUEST, create_dissector_handle(ieee80211_tag_dms_request, -1));
-  dissector_add_uint("wlan.tag.number", TAG_DMS_RESPONSE, create_dissector_handle(ieee80211_tag_dms_response, -1));
+  dissector_add_uint("wlan.tag.number", TAG_CISCO_VENDOR_SPECIFIC, create_checked_tag_handle(ieee80211_tag_vendor_specific_ie));
+  dissector_add_uint("wlan.tag.number", TAG_SYMBOL_PROPRIETARY, create_checked_tag_handle(ieee80211_tag_symbol_proprietary_ie));
+  dissector_add_uint("wlan.tag.number", TAG_MOBILITY_DOMAIN, create_checked_tag_handle(dissect_mobility_domain));
+  dissector_add_uint("wlan.tag.number", TAG_FAST_BSS_TRANSITION, create_checked_tag_handle(dissect_fast_bss_transition));
+  dissector_add_uint("wlan.tag.number", TAG_MMIE, create_checked_tag_handle(dissect_mmie));
+  dissector_add_uint("wlan.tag.number", TAG_NO_BSSID_CAPABILITY, create_checked_tag_handle(dissect_no_bssid_capability));
+  dissector_add_uint("wlan.tag.number", TAG_SSID_LIST, create_checked_tag_handle(dissect_ssid_list));
+  dissector_add_uint("wlan.tag.number", TAG_MULTIPLE_BSSID_INDEX, create_checked_tag_handle(dissect_multiple_bssid_index));
+  dissector_add_uint("wlan.tag.number", TAG_TIME_ZONE, create_checked_tag_handle(dissect_time_zone));
+  dissector_add_uint("wlan.tag.number", TAG_TIMEOUT_INTERVAL, create_checked_tag_handle(dissect_timeout_interval));
+  dissector_add_uint("wlan.tag.number", TAG_RIC_DATA, create_checked_tag_handle(dissect_ric_data));
+  dissector_add_uint("wlan.tag.number", TAG_LINK_IDENTIFIER, create_checked_tag_handle(dissect_link_identifier));
+  dissector_add_uint("wlan.tag.number", TAG_WAKEUP_SCHEDULE, create_checked_tag_handle(dissect_wakeup_schedule));
+  dissector_add_uint("wlan.tag.number", TAG_CHANNEL_SWITCH_TIMING, create_checked_tag_handle(dissect_channel_switch_timing));
+  dissector_add_uint("wlan.tag.number", TAG_PTI_CONTROL, create_checked_tag_handle(dissect_pti_control));
+  dissector_add_uint("wlan.tag.number", TAG_PU_BUFFER_STATUS, create_checked_tag_handle(dissect_pu_buffer_status));
+  dissector_add_uint("wlan.tag.number", TAG_HT_CAPABILITY, create_checked_tag_handle(dissect_ht_capability_ie));
+  dissector_add_uint("wlan.tag.number", TAG_HT_OPERATION, create_checked_tag_handle(dissect_ht_operation_ie));
+  dissector_add_uint("wlan.tag.number", TAG_SECONDARY_CHANNEL_OFFSET, create_checked_tag_handle(dissect_secondary_channel_offset_ie));
+  dissector_add_uint("wlan.tag.number", TAG_RCPI, create_checked_tag_handle(dissect_rcpi_ie));
+  dissector_add_uint("wlan.tag.number", TAG_BSS_AVG_ACCESS_DELAY, create_checked_tag_handle(dissect_bss_avg_access_delay_ie));
+  dissector_add_uint("wlan.tag.number", TAG_ANTENNA, create_checked_tag_handle(dissect_antenna_ie));
+  dissector_add_uint("wlan.tag.number", TAG_RSNI, create_checked_tag_handle(dissect_rsni_ie));
+  dissector_add_uint("wlan.tag.number", TAG_MEASURE_PILOT_TRANS, create_checked_tag_handle(dissect_measurement_pilot_trans_ie));
+  dissector_add_uint("wlan.tag.number", TAG_BSS_AVB_ADM_CAPACITY, create_checked_tag_handle(dissect_bss_available_admission_capacity_ie));
+  dissector_add_uint("wlan.tag.number", TAG_IE_68_CONFLICT, create_checked_tag_handle(ieee80211_tag_ie_68_conflict));
+  dissector_add_uint("wlan.tag.number", TAG_BSS_MAX_IDLE_PERIOD, create_checked_tag_handle(dissect_bss_max_idle_period));
+  dissector_add_uint("wlan.tag.number", TAG_TFS_REQUEST, create_checked_tag_handle(dissect_tfs_request));
+  dissector_add_uint("wlan.tag.number", TAG_TFS_RESPONSE, create_checked_tag_handle(dissect_tfs_response));
+  dissector_add_uint("wlan.tag.number", TAG_WNM_SLEEP_MODE, create_checked_tag_handle(dissect_wnm_sleep_mode));
+  dissector_add_uint("wlan.tag.number", TAG_TIME_ADV, create_checked_tag_handle(dissect_time_adv));
+  dissector_add_uint("wlan.tag.number", TAG_RM_ENABLED_CAPABILITY, create_checked_tag_handle(dissect_rm_enabled_capabilities_ie));
+  dissector_add_uint("wlan.tag.number", TAG_MULTIPLE_BSSID, create_checked_tag_handle(dissect_multiple_bssid_ie));
+  dissector_add_uint("wlan.tag.number", TAG_20_40_BSS_CO_EX, create_checked_tag_handle(dissect_20_40_bss_coexistence));
+  dissector_add_uint("wlan.tag.number", TAG_20_40_BSS_INTOL_CH_REP, create_checked_tag_handle(dissect_20_40_bss_intolerant));
+  dissector_add_uint("wlan.tag.number", TAG_OVERLAP_BSS_SCAN_PAR, create_checked_tag_handle(dissect_overlap_bss_scan_par));
+  dissector_add_uint("wlan.tag.number", TAG_RIC_DESCRIPTOR, create_checked_tag_handle(dissect_ric_descriptor));
+  dissector_add_uint("wlan.tag.number", TAG_MESH_PEERING_MGMT, create_checked_tag_handle(ieee80211_tag_mesh_peering_mgmt));
+  dissector_add_uint("wlan.tag.number", TAG_MESH_CONFIGURATION, create_checked_tag_handle(ieee80211_tag_mesh_configuration));
+  dissector_add_uint("wlan.tag.number", TAG_MESH_ID, create_checked_tag_handle(ieee80211_tag_mesh_id));
+  dissector_add_uint("wlan.tag.number", TAG_BEACON_TIMING, create_checked_tag_handle(ieee80211_tag_beacon_timing));
+  dissector_add_uint("wlan.tag.number", TAG_GANN, create_checked_tag_handle(ieee80211_tag_gann));
+  dissector_add_uint("wlan.tag.number", TAG_MESH_PREQ, create_checked_tag_handle(ieee80211_tag_mesh_preq));
+  dissector_add_uint("wlan.tag.number", TAG_MESH_PREP, create_checked_tag_handle(ieee80211_tag_mesh_prep));
+  dissector_add_uint("wlan.tag.number", TAG_MESH_PERR, create_checked_tag_handle(ieee80211_tag_mesh_perr));
+  dissector_add_uint("wlan.tag.number", TAG_PXU, create_checked_tag_handle(ieee80211_tag_pxu));
+  dissector_add_uint("wlan.tag.number", TAG_PXUC, create_checked_tag_handle(ieee80211_tag_pxuc));
+  dissector_add_uint("wlan.tag.number", TAG_MIC, create_checked_tag_handle(ieee80211_tag_mic));
+  dissector_add_uint("wlan.tag.number", TAG_RANN, create_checked_tag_handle(ieee80211_tag_rann));
+  dissector_add_uint("wlan.tag.number", TAG_MESH_CHANNEL_SWITCH, create_checked_tag_handle(ieee80211_tag_mesh_channel_switch));
+  dissector_add_uint("wlan.tag.number", TAG_INTERWORKING, create_checked_tag_handle(dissect_interworking));
+  dissector_add_uint("wlan.tag.number", TAG_ADVERTISEMENT_PROTOCOL, create_checked_tag_handle(dissect_advertisement_protocol));
+  dissector_add_uint("wlan.tag.number", TAG_QOS_MAP_SET, create_checked_tag_handle(dissect_qos_map_set));
+  dissector_add_uint("wlan.tag.number", TAG_ROAMING_CONSORTIUM, create_checked_tag_handle(dissect_roaming_consortium));
+  dissector_add_uint("wlan.tag.number", TAG_AP_CHANNEL_REPORT, create_checked_tag_handle(dissect_ap_channel_report));
+  dissector_add_uint("wlan.tag.number", TAG_NEIGHBOR_REPORT, create_checked_tag_handle(dissect_neighbor_report));
+  dissector_add_uint("wlan.tag.number", TAG_MESH_AWAKE_WINDOW, create_checked_tag_handle(ieee80211_tag_mesh_awake_window));
+  dissector_add_uint("wlan.tag.number", TAG_EXTENDED_CHANNEL_SWITCH_ANNOUNCEMENT, create_checked_tag_handle(ieee80211_tag_channel_switch_announcement));
+  dissector_add_uint("wlan.tag.number", TAG_SUPPORTED_OPERATING_CLASSES, create_checked_tag_handle(ieee80211_tag_supported_operating_classes));
+  dissector_add_uint("wlan.tag.number", TAG_RELAY_CAPABILITIES, create_checked_tag_handle(add_tag_relay_capabilities));
+  dissector_add_uint("wlan.tag.number", TAG_DMG_BSS_PARAMETER_CHANGE, create_checked_tag_handle(ieee80211_tag_bss_parameter_change));
+  dissector_add_uint("wlan.tag.number", TAG_DMG_CAPABILITIES, create_checked_tag_handle(ieee80211_tag_dmg_capabilities));
+  dissector_add_uint("wlan.tag.number", TAG_DMG_OPERATION, create_checked_tag_handle(ieee80211_tag_dmg_operation));
+  dissector_add_uint("wlan.tag.number", TAG_ANTENNA_SECTOR_ID, create_checked_tag_handle(ieee80211_tag_antenna_section_id));
+  dissector_add_uint("wlan.tag.number", TAG_EXTENDED_SCHEDULE, create_checked_tag_handle(ieee80211_tag_extended_schedule));
+  dissector_add_uint("wlan.tag.number", TAG_STA_AVAILABILITY, create_checked_tag_handle(ieee80211_tag_sta_availability));
+  dissector_add_uint("wlan.tag.number", TAG_NEXT_DMG_ATI, create_checked_tag_handle(ieee80211_tag_next_dmg_ati));
+  dissector_add_uint("wlan.tag.number", TAG_NEXTPCP_LIST, create_checked_tag_handle(ieee80211_tag_nextpcp_list));
+  dissector_add_uint("wlan.tag.number", TAG_PCP_HANDOVER, create_checked_tag_handle(ieee80211_tag_pcp_handover));
+  dissector_add_uint("wlan.tag.number", TAG_BEAMLINK_MAINTENANCE, create_checked_tag_handle(ieee80211_tag_beamlink_maintenance));
+  dissector_add_uint("wlan.tag.number", TAG_QUIET_PERIOD_RES, create_checked_tag_handle(ieee80211_tag_quiet_period_res));
+  dissector_add_uint("wlan.tag.number", TAG_INTRA_ACCESS_CAT_PRIO, create_checked_tag_handle(ieee80211_tag_intra_access_cat_prio));
+  dissector_add_uint("wlan.tag.number", TAG_SCS_DESCRIPTOR, create_checked_tag_handle(ieee80211_tag_scs_descriptor));
+  dissector_add_uint("wlan.tag.number", TAG_RELAY_TRANSFER_PARAM, create_checked_tag_handle(ieee80211_tag_relay_transfer_param));
+  dissector_add_uint("wlan.tag.number", TAG_DMG_BEAM_REFINEMENT, create_checked_tag_handle(ieee80211_tag_dmg_beam_refinement));
+  dissector_add_uint("wlan.tag.number", TAG_WAKEUP_SCHEDULE_AD, create_checked_tag_handle(ieee80211_tag_wakeup_schedule_ad));
+  dissector_add_uint("wlan.tag.number", TAG_DMG_TSPEC, create_checked_tag_handle(ieee80211_tag_dmg_tspec));
+  dissector_add_uint("wlan.tag.number", TAG_CHANNEL_MEASURMENT_FB, create_checked_tag_handle(ieee80211_tag_channel_measurement_fb));
+  dissector_add_uint("wlan.tag.number", TAG_AWAKE_WINDOW, create_checked_tag_handle(ieee80211_tag_awake_window));
+  dissector_add_uint("wlan.tag.number", TAG_ADDBA_EXT, create_checked_tag_handle(ieee80211_tag_addba_ext));
+  dissector_add_uint("wlan.tag.number", TAG_MULTI_BAND, create_checked_tag_handle(ieee80211_tag_multi_band));
+  dissector_add_uint("wlan.tag.number", TAG_DMG_LINK_MARGIN, create_checked_tag_handle(ieee80211_tag_dmg_link_margin));
+  dissector_add_uint("wlan.tag.number", TAG_DMG_LINK_ADAPTION_ACK, create_checked_tag_handle(ieee80211_tag_dmg_link_adaption_ack));
+  dissector_add_uint("wlan.tag.number", TAG_FILS_INDICATION, create_checked_tag_handle(ieee80211_tag_fils_indication));
+  dissector_add_uint("wlan.tag.number", TAG_SWITCHING_STREAM, create_checked_tag_handle(ieee80211_tag_switching_stream));
+  dissector_add_uint("wlan.tag.number", TAG_ELEMENT_ID_EXTENSION, create_checked_tag_handle(ieee80211_tag_element_id_extension));
+  dissector_add_uint("wlan.tag.number", TAG_TWT, create_checked_tag_handle(ieee80211_tag_twt));
+  dissector_add_uint("wlan.tag.number", TAG_RSNX, create_checked_tag_handle(ieee80211_tag_rsnx));
+  dissector_add_uint("wlan.tag.number", TAG_CHANNEL_USAGE, create_checked_tag_handle(ieee80211_tag_channel_usage));
+  dissector_add_uint("wlan.tag.number", TAG_DMS_REQUEST, create_checked_tag_handle(ieee80211_tag_dms_request));
+  dissector_add_uint("wlan.tag.number", TAG_DMS_RESPONSE, create_checked_tag_handle(ieee80211_tag_dms_response));
 
   /* Vendor specific actions */
   dissector_add_uint("wlan.action.vendor_specific", OUI_MARVELL, create_dissector_handle(dissect_vendor_action_marvell, -1));
@@ -64034,33 +64214,33 @@ proto_reg_handoff_ieee80211(void)
   dissector_add_uint("wlan.ie.wifi_alliance.subtype", WFA_SUBTYPE_RSN_OVERRIDE_LINK_KDE, create_dissector_handle(dissect_wfa_rsn_override_link_kde, -1));
 
   /* Vendor specific OUIs */
-  dissector_add_uint("wlan.tag.vendor.oui", OUI_WPAWME, create_dissector_handle(dissect_vendor_ie_wpawme, -1));
-  dissector_add_uint("wlan.tag.vendor.oui", OUI_RSN, create_dissector_handle(dissect_vendor_ie_rsn, -1));
-  dissector_add_uint("wlan.tag.vendor.oui", OUI_PRE11N, create_dissector_handle(dissect_vendor_ie_ht, -1));
-  dissector_add_uint("wlan.tag.vendor.oui", OUI_WFA, create_dissector_handle(dissect_vendor_ie_wfa, -1));
-  dissector_add_uint("wlan.tag.vendor.oui", OUI_CISCOWL, create_dissector_handle(dissect_vendor_ie_aironet, -1));
-  dissector_add_uint("wlan.tag.vendor.oui", OUI_MARVELL, create_dissector_handle(dissect_vendor_ie_marvell, -1));
-  dissector_add_uint("wlan.tag.vendor.oui", OUI_ATHEROS, create_dissector_handle(dissect_vendor_ie_atheros, -1));
-  dissector_add_uint("wlan.tag.vendor.oui", OUI_EXTREME_MESH, create_dissector_handle(dissect_vendor_ie_extreme_mesh, -1));
-  dissector_add_uint("wlan.tag.vendor.oui", OUI_ARUBA, create_dissector_handle(dissect_vendor_ie_aruba, -1));
-  dissector_add_uint("wlan.tag.vendor.oui", OUI_NINTENDO, create_dissector_handle(dissect_vendor_ie_nintendo, -1));
-  dissector_add_uint("wlan.tag.vendor.oui", OUI_ROUTERBOARD, create_dissector_handle(dissect_vendor_ie_routerboard, -1));
-  dissector_add_uint("wlan.tag.vendor.oui", OUI_MERU, create_dissector_handle(dissect_vendor_ie_meru, -1));
-  dissector_add_uint("wlan.tag.vendor.oui", OUI_ZEBRA_EXTREME, create_dissector_handle(dissect_vendor_ie_extreme, -1));
-  dissector_add_uint("wlan.tag.vendor.oui", OUI_AEROHIVE, create_dissector_handle(dissect_vendor_ie_aerohive, -1));
-  dissector_add_uint("wlan.tag.vendor.oui", OUI_HUAWEI, create_dissector_handle(dissect_vendor_ie_huawei, -1));
-  dissector_add_uint("wlan.tag.vendor.oui", OUI_MIST, create_dissector_handle(dissect_vendor_ie_mist, -1));
-  dissector_add_uint("wlan.tag.vendor.oui", OUI_UBIQUITI, create_dissector_handle(dissect_vendor_ie_ubiquiti, -1));
-  dissector_add_uint("wlan.tag.vendor.oui", OUI_METER, create_dissector_handle(dissect_vendor_ie_meter, -1));
-  dissector_add_uint("wlan.tag.vendor.oui", OUI_TELECOM, create_dissector_handle(dissect_vendor_ie_telecom, -1));
-  dissector_add_uint("wlan.tag.vendor.oui", OUI_RUCKUS, create_dissector_handle(dissect_vendor_ie_ruckus, -1));
-  dissector_add_uint("wlan.tag.vendor.oui", OUI_ALCATEL_LUCENT, create_dissector_handle(dissect_vendor_ie_alcatel, -1));
-  dissector_add_uint("wlan.tag.vendor.oui", OUI_SGDSN, create_dissector_handle(dissect_vendor_ie_sgdsn, -1));
-  dissector_add_uint("wlan.tag.vendor.oui", OUI_FORTINET, create_dissector_handle(dissect_vendor_ie_fortinet, -1));
-  dissector_add_uint("wlan.tag.vendor.oui", OUI_MOJO_ARISTA, create_dissector_handle(dissect_vendor_ie_arista, -1));
-  dissector_add_uint("wlan.tag.vendor.oui", OUI_WISUN, create_dissector_handle(dissect_vendor_ie_wisun, -1));
-  dissector_add_uint("wlan.tag.vendor.oui", OUI_APPLE, create_dissector_handle(dissect_vendor_ie_apple, -1));
-  dissector_add_uint("wlan.tag.vendor.oui", OUI_BELDEN, create_dissector_handle(dissect_vendor_ie_belden, -1));
+  dissector_add_uint("wlan.tag.vendor.oui", OUI_WPAWME, create_checked_tag_handle(dissect_vendor_ie_wpawme));
+  dissector_add_uint("wlan.tag.vendor.oui", OUI_RSN, create_checked_tag_handle(dissect_vendor_ie_rsn));
+  dissector_add_uint("wlan.tag.vendor.oui", OUI_PRE11N, create_checked_tag_handle(dissect_vendor_ie_ht));
+  dissector_add_uint("wlan.tag.vendor.oui", OUI_WFA, create_checked_tag_handle(dissect_vendor_ie_wfa));
+  dissector_add_uint("wlan.tag.vendor.oui", OUI_CISCOWL, create_checked_tag_handle(dissect_vendor_ie_aironet));
+  dissector_add_uint("wlan.tag.vendor.oui", OUI_MARVELL, create_checked_tag_handle(dissect_vendor_ie_marvell));
+  dissector_add_uint("wlan.tag.vendor.oui", OUI_ATHEROS, create_checked_tag_handle(dissect_vendor_ie_atheros));
+  dissector_add_uint("wlan.tag.vendor.oui", OUI_EXTREME_MESH, create_checked_tag_handle(dissect_vendor_ie_extreme_mesh));
+  dissector_add_uint("wlan.tag.vendor.oui", OUI_ARUBA, create_checked_tag_handle(dissect_vendor_ie_aruba));
+  dissector_add_uint("wlan.tag.vendor.oui", OUI_NINTENDO, create_checked_tag_handle(dissect_vendor_ie_nintendo));
+  dissector_add_uint("wlan.tag.vendor.oui", OUI_ROUTERBOARD, create_checked_tag_handle(dissect_vendor_ie_routerboard));
+  dissector_add_uint("wlan.tag.vendor.oui", OUI_MERU, create_checked_tag_handle(dissect_vendor_ie_meru));
+  dissector_add_uint("wlan.tag.vendor.oui", OUI_ZEBRA_EXTREME, create_checked_tag_handle(dissect_vendor_ie_extreme));
+  dissector_add_uint("wlan.tag.vendor.oui", OUI_AEROHIVE, create_checked_tag_handle(dissect_vendor_ie_aerohive));
+  dissector_add_uint("wlan.tag.vendor.oui", OUI_HUAWEI, create_checked_tag_handle(dissect_vendor_ie_huawei));
+  dissector_add_uint("wlan.tag.vendor.oui", OUI_MIST, create_checked_tag_handle(dissect_vendor_ie_mist));
+  dissector_add_uint("wlan.tag.vendor.oui", OUI_UBIQUITI, create_checked_tag_handle(dissect_vendor_ie_ubiquiti));
+  dissector_add_uint("wlan.tag.vendor.oui", OUI_METER, create_checked_tag_handle(dissect_vendor_ie_meter));
+  dissector_add_uint("wlan.tag.vendor.oui", OUI_TELECOM, create_checked_tag_handle(dissect_vendor_ie_telecom));
+  dissector_add_uint("wlan.tag.vendor.oui", OUI_RUCKUS, create_checked_tag_handle(dissect_vendor_ie_ruckus));
+  dissector_add_uint("wlan.tag.vendor.oui", OUI_ALCATEL_LUCENT, create_checked_tag_handle(dissect_vendor_ie_alcatel));
+  dissector_add_uint("wlan.tag.vendor.oui", OUI_SGDSN, create_checked_tag_handle(dissect_vendor_ie_sgdsn));
+  dissector_add_uint("wlan.tag.vendor.oui", OUI_FORTINET, create_checked_tag_handle(dissect_vendor_ie_fortinet));
+  dissector_add_uint("wlan.tag.vendor.oui", OUI_MOJO_ARISTA, create_checked_tag_handle(dissect_vendor_ie_arista));
+  dissector_add_uint("wlan.tag.vendor.oui", OUI_WISUN, create_checked_tag_handle(dissect_vendor_ie_wisun));
+  dissector_add_uint("wlan.tag.vendor.oui", OUI_APPLE, create_checked_tag_handle(dissect_vendor_ie_apple));
+  dissector_add_uint("wlan.tag.vendor.oui", OUI_BELDEN, create_checked_tag_handle(dissect_vendor_ie_belden));
 }
 
 /*

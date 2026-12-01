@@ -2236,10 +2236,6 @@
    "epan/dissectors/packet-rmp.c",
    "epan/dissectors/packet-snmp.c"
   ],
-  "TestDissectHpfeeds": [
-   "epan/dissectors/packet-hpfeeds.c",
-   "epan/dissectors/packet-json.c"
-  ],
   "TestDissectHpsw": [
    "epan/dissectors/packet-ff.c",
    "epan/dissectors/packet-hpsw.c"
@@ -2319,18 +2315,8 @@
   "TestDissectIcmp": [
    "epan/dissectors/packet-icmp.c"
   ],
-  "TestDissectIcmpv6Coverage": [
-   "epan/dissectors/packet-dns.c",
-   "epan/dissectors/packet-hipercontracer.c",
-   "epan/dissectors/packet-icmpv6.c",
-   "epan/dissectors/packet-x509sat.c"
-  ],
   "TestDissectIcp": [
    "epan/dissectors/packet-icp.c"
-  ],
-  "TestDissectIcq": [
-   "epan/dissectors/packet-icq.c",
-   "epan/dissectors/packet-json.c"
   ],
   "TestDissectId3v2": [
    "epan/dissectors/file-png.c",
@@ -2346,12 +2332,6 @@
   "TestDissectIdrp": [
    "epan/dissectors/packet-idrp.c"
   ],
-  "TestDissectIec104": [
-   "epan/dissectors/packet-iec104.c"
-  ],
-  "TestDissectIeee1609dot2": [
-   "epan/dissectors/packet-ieee1609dot2.c"
-  ],
   "TestDissectIeee1722": [
    "epan/dissectors/packet-h264.c",
    "epan/dissectors/packet-ieee1722.c",
@@ -2359,10 +2339,6 @@
   ],
   "TestDissectIeee17221": [
    "epan/dissectors/packet-ieee17221.c"
-  ],
-  "TestDissectIeee1905": [
-   "epan/dissectors/packet-eapol.c",
-   "epan/dissectors/packet-ieee1905.c"
   ],
   "TestDissectIeee802154": [
    "epan/dissectors/packet-eapol.c",
@@ -2405,22 +2381,12 @@
    "epan/dissectors/packet-eigrp.c",
    "epan/dissectors/packet-igrp.c"
   ],
-  "TestDissectIke": [
-   "epan/dissectors/packet-eap.c",
-   "epan/dissectors/packet-ike.c",
-   "epan/dissectors/packet-ipsec.c"
-  ],
   "TestDissectIlnp": [
    "epan/dissectors/packet-ilnp.c"
   ],
   "TestDissectIlp": [
    "epan/dissectors/packet-ilp.c",
    "epan/dissectors/packet-rrlp.c"
-  ],
-  "TestDissectImap": [
-   "epan/dissectors/packet-imap.c",
-   "epan/dissectors/packet-imf.c",
-   "epan/dissectors/packet-tls.c"
   ],
   "TestDissectImf": [
    "epan/dissectors/packet-ess.c",
@@ -2436,22 +2402,11 @@
   "TestDissectIndigocareNetrix": [
    "epan/dissectors/packet-indigocare-netrix.c"
   ],
-  "TestDissectInfiniband": [
-   "epan/dissectors/packet-arp.c",
-   "epan/dissectors/packet-infiniband.c",
-   "epan/dissectors/packet-smb-direct.c"
-  ],
   "TestDissectInfinibandSdp": [
    "epan/dissectors/packet-infiniband_sdp.c"
   ],
   "TestDissectInterlink": [
    "epan/dissectors/packet-interlink.c"
-  ],
-  "TestDissectIpCoverage": [
-   "epan/dissectors/packet-arp.c",
-   "epan/dissectors/packet-ip.c",
-   "epan/dissectors/packet-ospf.c",
-   "epan/dissectors/packet-pim.c"
   ],
   "TestDissectIpars": [
    "epan/dissectors/packet-ipars.c"
@@ -2465,9 +2420,6 @@
   ],
   "TestDissectIperf": [
    "epan/dissectors/packet-iperf.c"
-  ],
-  "TestDissectIperf3": [
-   "epan/dissectors/packet-iperf3.c"
   ],
   "TestDissectIpfc": [
    "epan/dissectors/packet-arp.c",
@@ -2547,18 +2499,9 @@
   "TestDissectIpos": [
    "epan/dissectors/packet-ipos.c"
   ],
-  "TestDissectIpp": [
-   "epan/dissectors/packet-ipp.c"
-  ],
   "TestDissectIppusb": [
    "epan/dissectors/packet-ipp.c",
    "epan/dissectors/packet-ippusb.c"
-  ],
-  "TestDissectIpsec": [
-   "epan/dissectors/packet-ike.c",
-   "epan/dissectors/packet-ipsec.c",
-   "epan/dissectors/packet-x11.c",
-   "epan/dissectors/packet-x29.c"
   ],
   "TestDissectIpsecTcp": [
    "epan/dissectors/packet-ike.c",
@@ -2623,17 +2566,8 @@
    "epan/dissectors/packet-isis-lsp.c",
    "epan/dissectors/packet-isis-snp.c"
   ],
-  "TestDissectIsisCoverage": [
-   "epan/dissectors/packet-isis-hello.c",
-   "epan/dissectors/packet-isis-lsp.c",
-   "epan/dissectors/packet-isis-snp.c",
-   "epan/dissectors/packet-isis.c"
-  ],
   "TestDissectIsisHello": [
    "epan/dissectors/packet-isis-hello.c"
-  ],
-  "TestDissectIsisLsp": [
-   "epan/dissectors/packet-isis-lsp.c"
   ],
   "TestDissectIsisSnp": [
    "epan/dissectors/packet-isis-snp.c"
@@ -2700,10 +2634,6 @@
    "epan/dissectors/packet-rsl.c",
    "epan/dissectors/packet-x25.c"
   ],
-  "TestDissectIuup": [
-   "epan/dissectors/packet-iuup.c",
-   "epan/dissectors/packet-sdp.c"
-  ],
   "TestDissectIwarpDdpRdmap": [
    "epan/dissectors/packet-iwarp-ddp-rdmap.c"
   ],
@@ -2729,19 +2659,12 @@
    "epan/dissectors/file-jpeg.c",
    "epan/dissectors/packet-jpeg.c"
   ],
-  "TestDissectJson": [
-   "epan/dissectors/packet-json.c",
-   "epan/dissectors/packet-text-media.c"
-  ],
   "TestDissectJsonDictionary": [
    "epan/dissectors/packet-text-media.c",
    "epan/dissectors/packet-wsp.c"
   ],
   "TestDissectKadm5": [
    "epan/dissectors/packet-kadm5.c"
-  ],
-  "TestDissectKafkaCoverage": [
-   "epan/dissectors/packet-kafka.c"
   ],
   "TestDissectKdp": [
    "epan/dissectors/packet-kdp.c"
@@ -2793,11 +2716,6 @@
   "TestDissectL1Events": [
    "epan/dissectors/packet-l1-events.c"
   ],
-  "TestDissectL2tp": [
-   "epan/dissectors/packet-atm.c",
-   "epan/dissectors/packet-l2tp.c",
-   "epan/dissectors/packet-ppp.c"
-  ],
   "TestDissectLacp": [
    "epan/dissectors/packet-lacp.c"
   ],
@@ -2845,38 +2763,15 @@
    "epan/dissectors/packet-lbtru.c",
    "epan/dissectors/packet-lbttcp.c"
   ],
-  "TestDissectLbmc": [
-   "epan/dissectors/packet-lbmc.c",
-   "epan/dissectors/packet-lbmr.c",
-   "epan/dissectors/packet-lbtrm.c",
-   "epan/dissectors/packet-lbttcp.c",
-   "epan/dissectors/packet-pcap.c"
-  ],
-  "TestDissectLbmpdm": [
-   "epan/dissectors/packet-lbmpdm.c",
-   "epan/dissectors/packet-lbmpdmtcp.c"
-  ],
   "TestDissectLbmpdmTcp": [
    "epan/dissectors/packet-lbmpdm.c",
    "epan/dissectors/packet-lbmpdmtcp.c"
-  ],
-  "TestDissectLbmr": [
-   "epan/dissectors/packet-classicstun.c",
-   "epan/dissectors/packet-lbmr.c",
-   "epan/dissectors/packet-wireguard.c"
   ],
   "TestDissectLbmsrs": [
    "epan/dissectors/packet-lbmsrs.c"
   ],
   "TestDissectLbtrm": [
    "epan/dissectors/packet-lbtrm.c"
-  ],
-  "TestDissectLbtru": [
-   "epan/dissectors/packet-lbtru.c"
-  ],
-  "TestDissectLbttcp": [
-   "epan/dissectors/packet-lbttcp.c",
-   "epan/dissectors/packet-smpp.c"
   ],
   "TestDissectLcsap": [
    "epan/dissectors/packet-lcsap.c"
@@ -2894,17 +2789,6 @@
   ],
   "TestDissectLg8979": [
    "epan/dissectors/packet-lg8979.c"
-  ],
-  "TestDissectLi5g": [
-   "epan/dissectors/packet-HI2Operations.c",
-   "epan/dissectors/packet-dhcp.c",
-   "epan/dissectors/packet-li-ps-pdu.c",
-   "epan/dissectors/packet-li5g.c",
-   "epan/dissectors/packet-lix2.c",
-   "epan/dissectors/packet-radius.c",
-   "epan/dissectors/packet-rtp.c",
-   "epan/dissectors/packet-sip.c",
-   "epan/dissectors/packet-text-media.c"
   ],
   "TestDissectLiPsPdu": [
    "epan/dissectors/packet-li-ps-pdu.c",
@@ -2963,6 +2847,7 @@
    "epan/dissectors/packet-gsm_a_rr.c",
    "epan/dissectors/packet-log3gpp.c",
    "epan/dissectors/packet-lte-rrc.c",
+   "epan/dissectors/packet-pdcp-lte.c",
    "epan/dissectors/packet-rrc.c",
    "epan/dissectors/packet-sndcp-xid.c",
    "epan/dissectors/packet-sndcp.c",
@@ -3015,9 +2900,6 @@
   "TestDissectLsdp": [
    "epan/dissectors/packet-lsdp.c"
   ],
-  "TestDissectLtp": [
-   "epan/dissectors/packet-ltp.c"
-  ],
   "TestDissectLustre": [
    "epan/dissectors/packet-lustre.c"
   ],
@@ -3061,12 +2943,6 @@
   "TestDissectMaap": [
    "epan/dissectors/packet-maap.c"
   ],
-  "TestDissectMacLte": [
-   "epan/dissectors/packet-mac-lte.c"
-  ],
-  "TestDissectMacLteFramed": [
-   "epan/dissectors/packet-mac-lte.c"
-  ],
   "TestDissectMacNr": [
    "epan/dissectors/packet-mac-nr.c"
   ],
@@ -3102,12 +2978,6 @@
   "TestDissectMausb": [
    "epan/dissectors/packet-mausb.c"
   ],
-  "TestDissectMbim": [
-   "epan/dissectors/packet-etsi_card_app_toolkit.c",
-   "epan/dissectors/packet-gsm_sim.c",
-   "epan/dissectors/packet-gsm_sms.c",
-   "epan/dissectors/packet-mbim.c"
-  ],
   "TestDissectMbtcp": [
    "epan/dissectors/packet-mbtcp.c"
   ],
@@ -3118,9 +2988,6 @@
   ],
   "TestDissectMcdata": [
    "epan/dissectors/packet-mcdata.c"
-  ],
-  "TestDissectMcpe": [
-   "epan/dissectors/packet-mcpe.c"
   ],
   "TestDissectMctp": [
    "epan/dissectors/packet-mctp-control.c",
@@ -3159,10 +3026,6 @@
    "epan/dissectors/packet-media-type.c",
    "epan/dissectors/packet-text-media.c",
    "epan/dissectors/packet-xml.c"
-  ],
-  "TestDissectMegaco": [
-   "epan/dissectors/packet-h248.c",
-   "epan/dissectors/packet-megaco.c"
   ],
   "TestDissectMemcache": [
    "epan/dissectors/packet-memcache.c"
@@ -3227,9 +3090,6 @@
   "TestDissectMka": [
    "epan/dissectors/packet-eapol.c",
    "epan/dissectors/packet-mka.c"
-  ],
-  "TestDissectMle": [
-   "epan/dissectors/packet-mle.c"
   ],
   "TestDissectMmodule": [
    "epan/dissectors/file-elf.c",
@@ -5234,12 +5094,6 @@
   ],
   "TestDissectTapa": [
    "epan/dissectors/packet-tapa.c"
-  ],
-  "TestDissectTcap": [
-   "epan/dissectors/packet-ansi_tcap.c",
-   "epan/dissectors/packet-camel.c",
-   "epan/dissectors/packet-inap.c",
-   "epan/dissectors/packet-tcap.c"
   ],
   "TestDissectTcapGaps": [
    "epan/dissectors/packet-gsm_map.c"

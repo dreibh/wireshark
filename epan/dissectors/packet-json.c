@@ -24,6 +24,8 @@
 #include <epan/prefs.h>
 #include <epan/proto_data.h>
 #include <epan/expert.h>
+#include <epan/exceptions.h>
+#include <epan/show_exception.h>
 #include <epan/conversation.h>
 #include <epan/reassemble.h>
 #include <epan/dissectors/packet-tcp.h>
@@ -456,13 +458,16 @@ json_string_unescape(wmem_allocator_t *scope, const char *string, size_t *length
 						}
 						else
 						{
-							read_index++;
+							/* Not a \u escape: step back to the backslash
+							 * so that it is decoded as a normal escape. */
+							read_index--;
 							is_valid_unicode_character = false;
 						}
 					}
 					else
 					{
-						read_index++;
+						/* Do not consume the character after the lone
+						 * lead surrogate. */
 						is_valid_unicode_character = false;
 					}
 				}
@@ -559,6 +564,21 @@ json_key_decoder(const char* key_str)
 	return json_data_decoder_rec;
 }
 
+/* Call the registered decoder on a value. A malformed value must not abort
+ * the rest of the JSON tree. */
+static void
+json_call_data_decoder(proto_tree* tree, tvbuff_t* tvb, packet_info* pinfo, const char* key_str,
+		const json_data_decoder_t* json_data_decoder_rec, int offset, int len)
+{
+	TRY {
+		(*json_data_decoder_rec->json_data_decoder)(tvb, tree, pinfo, offset, len, key_str);
+	}
+	CATCH_NONFATAL_ERRORS {
+		show_exception(tvb, pinfo, tree, EXCEPT_CODE, GET_MESSAGE);
+	}
+	ENDTRY;
+}
+
 /* Add the field registered for key_str for value and call the registered
  * decoder, if any, on it.
  */
@@ -583,7 +603,7 @@ json_key_add_value(proto_tree* tree, tvbuff_t* tvb, packet_info* pinfo, const ch
 	 */
 	ti = proto_tree_add_item(tree, *json_data_decoder_rec->hf_id, tvb, offset, len, ENC_ASCII);
 	if (json_data_decoder_rec->json_data_decoder) {
-		(*json_data_decoder_rec->json_data_decoder)(tvb, tree, pinfo, offset, len, key_str);
+		json_call_data_decoder(tree, tvb, pinfo, key_str, json_data_decoder_rec, offset, len);
 	}
 	return ti;
 }
@@ -623,6 +643,9 @@ json_key_lookup_array(proto_tree* tree, tvbuff_t* tvb, packet_info* pinfo, const
 	return ti;
 }
 
+#define JSON_MAX_PATH_LEN 1024
+#define JSON_PATH_TOO_LONG "[path too long]"
+
 static char*
 join_strings(wmem_allocator_t *pool, const char* string_a, const char* string_b, char separator)
 {
@@ -633,6 +656,13 @@ join_strings(wmem_allocator_t *pool, const char* string_a, const char* string_b,
 	if (string_b == NULL)
 	{
 		return NULL;
+	}
+
+	/* The path is copied for every member, array and value; bound it
+	 * so that a long key does not make the copies quadratic. */
+	if (strlen(string_a) + strlen(string_b) + 1 > JSON_MAX_PATH_LEN)
+	{
+		return wmem_strdup(pool, JSON_PATH_TOO_LONG);
 	}
 
 	wmem_strbuf_t* output_string_buffer = wmem_strbuf_new(pool, string_a);
@@ -2083,6 +2113,12 @@ jsonplus_build_json_path(wmem_allocator_t *pool, const char **path_parts, int de
 			wmem_strbuf_append_c(path_buf, '.');
 		}
 		wmem_strbuf_append(path_buf, path_parts[i]);
+		/* Bound the path, it is copied for every node */
+		if (wmem_strbuf_get_len(path_buf) > JSON_MAX_PATH_LEN) {
+			wmem_strbuf_truncate(path_buf, JSON_MAX_PATH_LEN);
+			wmem_strbuf_append(path_buf, "...");
+			break;
+		}
 	}
 
 	return wmem_strbuf_finalize(path_buf);
@@ -2765,41 +2801,19 @@ jsonplus_dissect_dict_boolean_field(tvbuff_t *tvb, proto_tree *tree, packet_info
 		jsonplus_add_mismatch_string(tree, pool, tvb, token, field);
 }
 
-// Count tokens in a JSON value (for skipping during first pass)
-// NOLINTNEXTLINE(misc-no-recursion)
-static int jsonplus_count_json_tokens(jsmntok_t *tokens, int token_idx, int depth)
+// Count tokens in a JSON value (for skipping during first pass).
+// Iterative and not limited by depth: callers resume after the subtree, so
+// the count must always cover all of it. A token's size is the number of its
+// direct children (a key has its value as its only child).
+static int jsonplus_count_json_tokens(jsmntok_t *tokens, int token_idx)
 {
-	// Nesting is attacker-controlled; stop descending instead of asserting.
-	if (depth >= JSON_PLUS_MAX_PATH_DEPTH) {
-		return 1;  // Count only the current token, do not recurse further
-	}
-	jsmntok_t *token = &tokens[token_idx];
-	int count = 1;  // Start with current token
-	int i, child_idx;
+	int count = 0;
+	int pending = 1;
 
-	if (token->type == JSMN_OBJECT) {
-		// Skip over all key/value pairs. Count each child exactly once and
-		// advance by that amount (counting twice per child was O(2^depth)).
-		child_idx = token_idx + 1;
-		for (i = 0; i < token->size; i++) {
-			// Skip key
-			int key_tokens = jsonplus_count_json_tokens(tokens, child_idx, depth + 1);
-			count += key_tokens;
-			child_idx += key_tokens;
-			// Skip value
-			int value_tokens = jsonplus_count_json_tokens(tokens, child_idx, depth + 1);
-			count += value_tokens;
-			child_idx += value_tokens;
-		}
-	}
-	else if (token->type == JSMN_ARRAY) {
-		// Skip over all elements
-		child_idx = token_idx + 1;
-		for (i = 0; i < token->size; i++) {
-			int elem_tokens = jsonplus_count_json_tokens(tokens, child_idx, depth + 1);
-			count += elem_tokens;
-			child_idx += elem_tokens;
-		}
+	while (pending > 0) {
+		pending += tokens[token_idx + count].size;
+		pending--;
+		count++;
 	}
 
 	return count;
@@ -2834,7 +2848,7 @@ static int jsonplus_dissect_dict_object_field(tvbuff_t *tvb, proto_tree *tree, p
 				tvb, 0, 0, "JSON+ nesting too deep, skipping (max %d)",
 				JSON_PLUS_MAX_PATH_DEPTH);
 		}
-		return jsonplus_count_json_tokens(tokens, token_idx, 0);
+		return jsonplus_count_json_tokens(tokens, token_idx);
 	}
 	jsmntok_t *token = &tokens[token_idx];
 	proto_item *ti;
@@ -2877,7 +2891,7 @@ static int jsonplus_dissect_dict_object_field(tvbuff_t *tvb, proto_tree *tree, p
 				child_idx += consumed;
 			} else {
 				// Path too deep, skip
-				int consumed = jsonplus_count_json_tokens(tokens, child_idx, path_depth);
+				int consumed = jsonplus_count_json_tokens(tokens, child_idx);
 				child_idx += consumed;
 			}
 		}
@@ -2889,7 +2903,7 @@ static int jsonplus_dissect_dict_object_field(tvbuff_t *tvb, proto_tree *tree, p
 		token->start, token->end - token->start, ENC_NA);
 	if (!ti || !field->ett) {
 		// Can't create subtree, just return token count
-		return jsonplus_count_json_tokens(tokens, token_idx, path_depth);
+		return jsonplus_count_json_tokens(tokens, token_idx);
 	}
 	subtree = proto_item_add_subtree(ti, *field->ett);
 
@@ -2954,7 +2968,7 @@ static int jsonplus_dissect_dict_array_field(tvbuff_t *tvb, proto_tree *tree, pa
 				tvb, 0, 0, "JSON+ nesting too deep, skipping (max %d)",
 				JSON_PLUS_MAX_PATH_DEPTH);
 		}
-		return jsonplus_count_json_tokens(tokens, token_idx, 0);
+		return jsonplus_count_json_tokens(tokens, token_idx);
 	}
 	jsmntok_t *token = &tokens[token_idx];
 	proto_item *ti;
@@ -2987,7 +3001,7 @@ static int jsonplus_dissect_dict_array_field(tvbuff_t *tvb, proto_tree *tree, pa
 					child_idx, json_buf, path_parts, path_depth);
 				child_idx += consumed;
 			} else {
-				int consumed = jsonplus_count_json_tokens(tokens, child_idx, path_depth);
+				int consumed = jsonplus_count_json_tokens(tokens, child_idx);
 				child_idx += consumed;
 			}
 		}
@@ -3000,7 +3014,7 @@ static int jsonplus_dissect_dict_array_field(tvbuff_t *tvb, proto_tree *tree, pa
 		token->start, token->end - token->start, ENC_NA);
 	if (!ti || !field->ett) {
 		// Can't create subtree, just return token count
-		return jsonplus_count_json_tokens(tokens, token_idx, path_depth);
+		return jsonplus_count_json_tokens(tokens, token_idx);
 	}
 	subtree = proto_item_add_subtree(ti, *field->ett);
 
@@ -3063,7 +3077,7 @@ static int jsonplus_display_json_tree_dict(tvbuff_t *tvb, proto_tree *tree, pack
 				tvb, 0, 0, "JSON+ nesting too deep, skipping (max %d)",
 				JSON_PLUS_MAX_PATH_DEPTH);
 		}
-		return jsonplus_count_json_tokens(tokens, token_idx, 0);
+		return jsonplus_count_json_tokens(tokens, token_idx);
 	}
 	jsmntok_t *token = &tokens[token_idx];
 	json_field_t *field = NULL;
@@ -3362,7 +3376,7 @@ static int jsonplus_display_json_tree_dict(tvbuff_t *tvb, proto_tree *tree, pack
 					path_parts[path_depth - 1] = orig_path;
 				}
 			} else {
-				int consumed = jsonplus_count_json_tokens(tokens, child_idx, path_depth);
+				int consumed = jsonplus_count_json_tokens(tokens, child_idx);
 				child_idx += consumed;
 			}
 		}

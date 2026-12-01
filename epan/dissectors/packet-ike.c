@@ -487,6 +487,7 @@ static expert_field ei_isakmp_enc_pad_length_big;
 static expert_field ei_isakmp_attribute_value_empty;
 static expert_field ei_isakmp_payload_bad_length;
 static expert_field ei_isakmp_bad_fragment_number;
+static expert_field ei_isakmp_cisco_frag_nested;
 static expert_field ei_isakmp_notify_data_3gpp_unknown_device_identity;
 static expert_field ei_isakmp_notify_data_nat_payload_sha1_mismatch;
 static expert_field ei_isakmp_notify_data_nat_payload_sha1_unchecked;
@@ -2081,7 +2082,8 @@ static const value_string device_identity_types[] = {
 #define MAX_DIGEST_SIZE     64
 #define MAX_OAKLEY_KEY_LEN  32
 
-#define PINFO_CBC_IV 1
+#define PINFO_CBC_IV_BASE 0x80000000U /* ORed with the message ID: one IV per message in a frame */
+#define PINFO_SPIS   2
 
 #define DECR_PARAMS_INIT    0
 #define DECR_PARAMS_READY   1
@@ -2485,6 +2487,8 @@ get_iv(uint32_t message_id, decrypt_data_t *decr) {
    * and is not NULL.
    */
   iv1 = g_hash_table_lookup(decr->iv_hash, GINT_TO_POINTER(0));
+  if (!iv1)
+    return NULL;
   msgid_net = g_htonl(message_id);
   iv = generate_iv(iv1, cipher_blklen,
                    &msgid_net, sizeof(msgid_net),
@@ -2518,8 +2522,15 @@ update_ivs(packet_info *pinfo, const uint8_t *buf, unsigned buf_len, uint32_t me
 
   /* Get the current IV and store it as per-packet data. */
   iv = get_iv(message_id, decr);
-  p_add_proto_data(wmem_file_scope(), pinfo, proto_isakmp, PINFO_CBC_IV, iv);
+  p_add_proto_data(wmem_file_scope(), pinfo, proto_isakmp, PINFO_CBC_IV_BASE | message_id, iv);
 
+  if (buf_len < decr->cipher_blklen) {
+    /* Too short to provide a new IV: keep the old one (get_iv() took it
+     * out of the table), so a later message can still derive from it. */
+    if (iv)
+      g_hash_table_insert(decr->iv_hash, GINT_TO_POINTER(message_id), iv);
+    return;
+  }
   set_next_iv(buf, buf_len, message_id, decr);
 }
 
@@ -2593,7 +2604,7 @@ create_decrypt_data(void) {
 }
 
 static tvbuff_t *
-decrypt_payload(tvbuff_t *tvb, packet_info *pinfo, const uint8_t *buf, unsigned buf_len, decrypt_data_t *decr) {
+decrypt_payload(tvbuff_t *tvb, packet_info *pinfo, const uint8_t *buf, unsigned buf_len, uint32_t message_id, decrypt_data_t *decr) {
   uint8_t *decrypted_data;
   gcry_cipher_hd_t decr_ctx;
   tvbuff_t *encr_tvb;
@@ -2603,7 +2614,7 @@ decrypt_payload(tvbuff_t *tvb, packet_info *pinfo, const uint8_t *buf, unsigned 
   if (buf_len < decr->cipher_blklen)
     return NULL;
 
-  iv = p_get_proto_data(wmem_file_scope(), pinfo, proto_isakmp, PINFO_CBC_IV);
+  iv = p_get_proto_data(wmem_file_scope(), pinfo, proto_isakmp, PINFO_CBC_IV_BASE | message_id);
   if (!iv)
     return NULL;
 
@@ -2645,7 +2656,7 @@ static void dissect_hash(tvbuff_t *, unsigned offset, unsigned length, proto_tre
 static void dissect_sig(tvbuff_t *, unsigned offset, unsigned length, proto_tree *);
 static void dissect_nonce(tvbuff_t *, unsigned offset, unsigned length, proto_tree *);
 static void dissect_notif(tvbuff_t *, packet_info *, unsigned offset, unsigned length, proto_tree *, int);
-static void dissect_delete(tvbuff_t *, unsigned offset, unsigned length, proto_tree *, int);
+static void dissect_delete(tvbuff_t *, packet_info *, unsigned offset, unsigned length, proto_tree *, int);
 static int dissect_vid(tvbuff_t *, packet_info*, unsigned offset, unsigned length, proto_tree *);
 static void dissect_config(tvbuff_t *, packet_info *, unsigned offset, unsigned length, proto_tree *, int, bool);
 static void dissect_sa_kek(tvbuff_t *, packet_info *, unsigned offset, unsigned length, proto_tree *);
@@ -3463,7 +3474,7 @@ dissect_payloads(tvbuff_t *tvb, proto_tree *tree,
             break;
           case PLOAD_IKE_D:
           case PLOAD_IKE2_D:
-            dissect_delete(tvb, offset + 4, payload_length - 4, ntree, isakmp_version);
+            dissect_delete(tvb, pinfo, offset + 4, payload_length - 4, ntree, isakmp_version);
             break;
           case PLOAD_IKE_VID:
           case PLOAD_IKE2_V:
@@ -3597,6 +3608,17 @@ dissect_isakmp(tvbuff_t *tvb, packet_info *pinfo, proto_tree *tree, void *data _
     col_set_str(pinfo->cinfo, COL_INFO, "NAT Keepalive");
     proto_tree_add_item(isakmp_tree, hf_isakmp_nat_keepalive, tvb, offset, 1, ENC_NA);
     return 1;
+  }
+
+  {
+    /* Remember the SPIs of this message for the NAT detection payloads,
+     * which may be dissected from a decrypted or reassembled tvb. */
+    uint8_t *spis = (uint8_t *)p_get_proto_data(wmem_file_scope(), pinfo, proto_isakmp, PINFO_SPIS);
+    if (!spis) {
+      spis = (uint8_t *)wmem_alloc(wmem_file_scope(), 2 * COOKIE_SIZE);
+      p_add_proto_data(wmem_file_scope(), pinfo, proto_isakmp, PINFO_SPIS, spis);
+    }
+    tvb_memcpy(tvb, spis, 0, 2 * COOKIE_SIZE);
   }
 
   hdr.length = tvb_get_ntohl(tvb, offset + ISAKMP_HDR_SIZE - 4);
@@ -3750,7 +3772,7 @@ dissect_isakmp(tvbuff_t *tvb, packet_info *pinfo, proto_tree *tree, void *data _
         if (!PINFO_FD_VISITED(pinfo))
           if (prepare_decrypt(decr))
             update_ivs(pinfo, tvb_get_ptr(tvb, offset, len), len, hdr.message_id, decr);
-        decr_tvb = decrypt_payload(tvb, pinfo, tvb_get_ptr(tvb, offset, len), len, decr);
+        decr_tvb = decrypt_payload(tvb, pinfo, tvb_get_ptr(tvb, offset, len), len, hdr.message_id, decr);
         if (decr_tvb) {
           decr_tree = proto_item_add_subtree(ti, ett_isakmp);
           dissect_payloads(decr_tvb, decr_tree, isakmp_version,
@@ -3824,6 +3846,11 @@ dissect_sa(tvbuff_t *tvb, unsigned offset, unsigned length, proto_tree *tree, in
   /* make a copy of current tree working position which we will use while dissecting other payloads*/
   currtree = tree;
   if (isakmp_version == 1) {
+    if (length < 4) {
+      proto_tree_add_expert_format(tree, pinfo, &ei_isakmp_payload_bad_length, tvb, offset, length,
+                                   "SA payload too short (length is %u, should be >= 4)", length);
+      return;
+    }
     proto_tree_add_item_ret_uint(tree, hf_isakmp_sa_doi, tvb, offset, 4, ENC_BIG_ENDIAN, &doi);
 
     offset += 4;
@@ -3902,6 +3929,12 @@ dissect_proposal(tvbuff_t *tvb, packet_info *pinfo, unsigned offset, unsigned le
   proto_tree *          ntree;
   uint8_t               proposal_num;
 
+  if (length < 4) {
+    proto_tree_add_expert_format(tree, pinfo, &ei_isakmp_payload_bad_length, tvb, offset, length,
+                                 "Proposal payload too short (length is %u, should be >= 4)", length);
+    return;
+  }
+
   proposal_num = tvb_get_uint8(tvb, offset);
 
   proto_item_append_text(tree, " # %d", proposal_num);
@@ -3931,6 +3964,11 @@ dissect_proposal(tvbuff_t *tvb, packet_info *pinfo, unsigned offset, unsigned le
   length -= 1;
 
   if (spi_size) {
+    if (length < spi_size) {
+      proto_tree_add_expert_format(tree, pinfo, &ei_isakmp_payload_bad_length, tvb, offset, length,
+                                   "SPI size %u greater than remaining length %u", spi_size, length);
+      return;
+    }
     proto_tree_add_item(tree, hf_isakmp_spi, tvb, offset, spi_size, ENC_NA);
 
     offset += spi_size;
@@ -4566,6 +4604,11 @@ dissect_key_exch(tvbuff_t *tvb, unsigned offset, unsigned length, proto_tree *tr
                  packet_info* pinfo, void* decr_data)
 {
   if (isakmp_version == 2) {
+    if (length < 4) {
+      proto_tree_add_expert_format(tree, pinfo, &ei_isakmp_payload_bad_length, tvb, offset, length,
+                                   "Key Exchange payload too short (length is %u, should be >= 4)", length);
+      return;
+    }
     proto_tree_add_item(tree, hf_isakmp_key_exch_method, tvb, offset, 2, ENC_BIG_ENDIAN);
     offset += 2;
     length -= 2;
@@ -4657,6 +4700,11 @@ dissect_id(tvbuff_t *tvb, unsigned offset, unsigned length, proto_tree *tree, in
   proto_item            *idit;
   proto_tree            *idtree;
 
+  if (length < (isakmp_version == 1 ? 5U : 4U)) {
+    proto_tree_add_expert_format(tree, pinfo, &ei_isakmp_payload_bad_length, tvb, offset, length,
+                                 "Identification payload too short (length is %u)", length);
+    return;
+  }
   id_type = tvb_get_uint8(tvb, offset);
   if (isakmp_version == 1)
   {
@@ -4709,7 +4757,13 @@ dissect_cert(tvbuff_t *tvb, unsigned offset, unsigned length, proto_tree *tree, 
 {
   uint8_t               cert_type;
   asn1_ctx_t asn1_ctx;
+  tvbuff_t             *asn1_tvb;
   asn1_ctx_init(&asn1_ctx, ASN1_ENC_BER, true, pinfo);
+  if (length < 1) {
+    proto_tree_add_expert_format(tree, pinfo, &ei_isakmp_payload_bad_length, tvb, offset, length,
+                                 "Certificate payload too short");
+    return;
+  }
   cert_type = tvb_get_uint8(tvb, offset);
 
   if (isakmp_version == 1)
@@ -4723,15 +4777,22 @@ dissect_cert(tvbuff_t *tvb, unsigned offset, unsigned length, proto_tree *tree, 
   offset += 1;
   length -= 1;
 
+  /* Bound the ASN.1 dissection to this payload. */
+  asn1_tvb = tvb_new_subset_length(tvb, offset, length);
   if (isakmp_version == 1)
   {
-    dissect_x509af_Certificate(false, tvb, offset, &asn1_ctx, tree, hf_isakmp_cert_data);
+    dissect_x509af_Certificate(false, asn1_tvb, 0, &asn1_ctx, tree, hf_isakmp_cert_data);
   }else if (isakmp_version == 2)
   {
     switch(cert_type){
       case 12:{
         proto_item *ti_url;
 
+        if (length < 20) {
+          proto_tree_add_expert_format(tree, pinfo, &ei_isakmp_payload_bad_length, tvb, offset, length,
+                                       "Certificate hash and URL too short (length is %u)", length);
+          break;
+        }
         proto_tree_add_item(tree, hf_isakmp_cert_x509_hash, tvb, offset, 20, ENC_NA);
         offset += 20;
         length -= 20;
@@ -4741,7 +4802,7 @@ dissect_cert(tvbuff_t *tvb, unsigned offset, unsigned length, proto_tree *tree, 
         }
         break;
       default:
-        dissect_x509af_Certificate(false, tvb, offset, &asn1_ctx, tree, hf_isakmp_cert_data);
+        dissect_x509af_Certificate(false, asn1_tvb, 0, &asn1_ctx, tree, hf_isakmp_cert_data);
         break;
     }
   }
@@ -4754,6 +4815,11 @@ dissect_certreq(tvbuff_t *tvb, unsigned offset, unsigned length, proto_tree *tre
   uint8_t               cert_type;
   asn1_ctx_t asn1_ctx;
   asn1_ctx_init(&asn1_ctx, ASN1_ENC_BER, true, pinfo);
+  if (length < 1) {
+    proto_tree_add_expert_format(tree, pinfo, &ei_isakmp_payload_bad_length, tvb, offset, length,
+                                 "Certificate Request payload too short");
+    return;
+  }
   cert_type = tvb_get_uint8(tvb, offset);
 
   if (isakmp_version == 1)
@@ -4774,7 +4840,7 @@ dissect_certreq(tvbuff_t *tvb, unsigned offset, unsigned length, proto_tree *tre
 
     switch(cert_type){
       case 4:
-        dissect_x509if_Name(false, tvb, offset, &asn1_ctx, tree, hf_isakmp_certreq_authority_sig);
+        dissect_x509if_Name(false, tvb_new_subset_length(tvb, offset, length), 0, &asn1_ctx, tree, hf_isakmp_certreq_authority_sig);
         break;
       default:
         proto_tree_add_item(tree, hf_isakmp_certreq_authority_v1, tvb, offset, length, ENC_NA);
@@ -4800,6 +4866,11 @@ dissect_auth(tvbuff_t *tvb, packet_info *pinfo, unsigned offset, unsigned length
   proto_tree *                  subtree;
   proto_tree *                  asn1tree;
 
+  if (length < 4) {
+    proto_tree_add_expert_format(tree, pinfo, &ei_isakmp_payload_bad_length, tvb, offset, length,
+                                 "Authentication payload too short (length is %u, should be >= 4)", length);
+    return;
+  }
   proto_tree_add_item_ret_uint(tree, hf_isakmp_auth_meth, tvb, offset, 1, ENC_BIG_ENDIAN, &auth_meth);
   offset += 1;
   length -= 1;
@@ -4813,6 +4884,8 @@ dissect_auth(tvbuff_t *tvb, packet_info *pinfo, unsigned offset, unsigned length
   if (auth_meth == AUTH_METH_DIGITAL_SIGNATURE) {
     subtree = proto_item_add_subtree(ti, ett_isakmp_payload_digital_signature);
 
+    if (length < 1)
+      return;
     proto_tree_add_item_ret_uint(subtree, hf_isakmp_auth_digital_sig_asn1_len, tvb, offset, 1, ENC_BIG_ENDIAN, &asn1_len);
     offset += 1;
     length -= 1;
@@ -4822,7 +4895,7 @@ dissect_auth(tvbuff_t *tvb, packet_info *pinfo, unsigned offset, unsigned length
 
       ti = proto_tree_add_item(subtree, hf_isakmp_auth_digital_sig_asn1_data, tvb, offset, asn1_len, ENC_NA);
       asn1tree = proto_item_add_subtree(ti, ett_isakmp_payload_digital_signature_asn1_data);
-      dissect_unknown_ber(pinfo, tvb, offset, asn1tree);
+      dissect_unknown_ber(pinfo, tvb_new_subset_length(tvb, offset, asn1_len), 0, asn1tree);
 
       offset += asn1_len;
       length -= asn1_len;
@@ -4861,10 +4934,26 @@ dissect_cisco_fragmentation(tvbuff_t *tvb, unsigned offset, unsigned length, pro
 {
   uint8_t seq; /* Packet sequence number, starting from 1 */
   uint8_t last;
+  uint16_t packet_id;
+  uint32_t frag_id;
   proto_tree *ptree;
   ptree = proto_tree_get_parent(tree);
   if (length < 4)
     return;
+
+  /* Do not reassemble inside a message that was itself reassembled
+   * from Cisco fragments in this frame. */
+  if (p_get_proto_depth(pinfo, proto_isakmp) != 0) {
+    proto_tree_add_expert(tree, pinfo, &ei_isakmp_cisco_frag_nested, tvb, offset, length);
+    return;
+  }
+  if (tvb_captured_length(tvb) < 8 || tvb_get_uint8(tvb, offset + 2) == 0)
+    return;
+  length -= 4;
+  packet_id = tvb_get_ntohs(tvb, offset);
+  /* Reassembly id: initiator cookie and fragmented packet id. */
+  frag_id = tvb_get_ntohl(tvb, 0) ^ (tvb_get_ntohl(tvb, 4) * 0x9e3779b1U) ^
+            ((uint32_t)packet_id << 16) ^ packet_id;
 
   proto_tree_add_item(tree, hf_isakmp_cisco_frag_packetid, tvb, offset, 2, ENC_BIG_ENDIAN);
   offset += 2;
@@ -4884,10 +4973,10 @@ dissect_cisco_fragmentation(tvbuff_t *tvb, unsigned offset, unsigned length, pro
     pinfo->fragmented = true;
     frag_msg = fragment_add_seq_check(&isakmp_cisco_reassembly_table, tvb, offset,
                                       pinfo,
-                                      12345,                    /*FIXME:  Fragmented packet id, uint16_t, somehow get CKY here */
+                                      frag_id,
                                       NULL,
                                       seq-1,                    /* fragment sequence number, starting from 0 */
-                                      tvb_reported_length_remaining(tvb, offset), /* fragment length - to the end */
+                                      length,                   /* fragment length */
                                       !last);                   /* More fragments? */
     defrag_isakmp_tvb = process_reassembled_data(tvb, offset, pinfo,
                                                  "Reassembled Cisco IKE", frag_msg,
@@ -4895,7 +4984,9 @@ dissect_cisco_fragmentation(tvbuff_t *tvb, unsigned offset, unsigned length, pro
                                                  NULL, ptree);
 
     if (last && defrag_isakmp_tvb) { /* take it all */
+      p_set_proto_depth(pinfo, proto_isakmp, 1);
       dissect_isakmp(defrag_isakmp_tvb, pinfo, ptree, NULL);
+      p_set_proto_depth(pinfo, proto_isakmp, 0);
     }
     col_append_fstr(pinfo->cinfo, COL_INFO,
                       " (%sMessage fragment %u%s)",
@@ -4999,6 +5090,12 @@ dissect_ikev2_fragmentation(tvbuff_t *tvb, unsigned offset, proto_tree *tree,
     return;
   }
 
+  if (iv_len < 0 || icd_len < 0 ||
+      tvb_reported_length_remaining(tvb, offset) < (unsigned)(iv_len + icd_len)) {
+    proto_tree_add_expert_remaining(tree, pinfo, &ei_isakmp_enc_iv, tvb, offset);
+    return;
+  }
+
   /* Initialization Vector */
   iv_offset = offset;
   proto_tree_add_item(tree, hf_isakmp_enc_iv, tvb, offset, iv_len, ENC_NA);
@@ -5018,7 +5115,7 @@ dissect_ikev2_fragmentation(tvbuff_t *tvb, unsigned offset, proto_tree *tree,
     tvbuff_t *isakmp_decrypted_fragment_tvb;
     fragment_head *frag_msg;
     uint8_t padding_length;
-    uint16_t fragment_length;
+    unsigned fragment_length;
 
     /* Decrypt but don't dissect this encrypted payload. */
     isakmp_decrypted_fragment_tvb = dissect_enc(tvb, iv_offset, tvb_reported_length_remaining(tvb, iv_offset), tree, pinfo,
@@ -5040,6 +5137,12 @@ dissect_ikev2_fragmentation(tvbuff_t *tvb, unsigned offset, proto_tree *tree,
 
     /* Remove padding length + any padding bytes from reassembled payload */
     padding_length = tvb_get_uint8(isakmp_decrypted_fragment_tvb, tvb_reported_length(isakmp_decrypted_fragment_tvb)-1);
+    if (padding_length >= tvb_reported_length(isakmp_decrypted_fragment_tvb)) {
+      proto_tree_add_expert(tree, pinfo, &ei_isakmp_enc_pad_length_big, isakmp_decrypted_fragment_tvb,
+                            tvb_reported_length(isakmp_decrypted_fragment_tvb) - 1, 1);
+      pinfo->fragmented = save_fragmented;
+      return;
+    }
     fragment_length = tvb_reported_length(isakmp_decrypted_fragment_tvb) - 1 - padding_length;
 
     /* Adding decrypted tvb into reassembly table here */
@@ -5085,6 +5188,12 @@ dissect_notif(tvbuff_t *tvb, packet_info *pinfo, unsigned offset, unsigned lengt
   proto_tree            *data_tree;
   unsigned              offset_end = 0;
   offset_end = offset + length;
+
+  if (length < (isakmp_version == 1 ? 8U : 4U)) {
+    proto_tree_add_expert_format(tree, pinfo, &ei_isakmp_payload_bad_length, tvb, offset, length,
+                                 "Notification payload too short (length is %u)", length);
+    return;
+  }
 
   if (isakmp_version == 1) {
     proto_tree_add_item_ret_uint(tree, hf_isakmp_notify_doi, tvb, offset, 4, ENC_BIG_ENDIAN, &doi);
@@ -5136,6 +5245,11 @@ dissect_notif(tvbuff_t *tvb, packet_info *pinfo, unsigned offset, unsigned lengt
   length -= 2;
 
   if (spi_size) {
+    if (length < spi_size) {
+      proto_tree_add_expert_format(tree, pinfo, &ei_isakmp_payload_bad_length, tvb, offset, length,
+                                   "SPI size %u greater than remaining length %u", spi_size, length);
+      return;
+    }
     proto_tree_add_item(tree, hf_isakmp_spi, tvb, offset, spi_size, ENC_NA);
     offset += spi_size;
     length -= spi_size;
@@ -5202,6 +5316,12 @@ dissect_notif(tvbuff_t *tvb, packet_info *pinfo, unsigned offset, unsigned lengt
         }
         DISSECTOR_ASSERT_CMPINT(pinfo->src.len, <=, 16);
 
+        const uint8_t *spis = (const uint8_t *)p_get_proto_data(wmem_file_scope(), pinfo, proto_isakmp, PINFO_SPIS);
+        if (!spis) {
+            expert_add_info(pinfo, data_item, &ei_isakmp_notify_data_nat_payload_sha1_unchecked);
+            break;
+        }
+
         /* The SHA1 hash is calculated over the concatenation of the initiator SPI, responder SPI, source IP address and source port. */
         /* Buffer size derived from components: 2 SPIs (8 bytes each), max IP (16 bytes), and port (2 bytes). */
         unsigned char buf[2 * sizeof(uint64_t) + 16 + sizeof(uint16_t)];
@@ -5211,13 +5331,9 @@ dissect_notif(tvbuff_t *tvb, packet_info *pinfo, unsigned offset, unsigned lengt
         /* Convert pinfo->srcport to uint16_t and to little endian */
         uint16_t src_port = g_htons((uint16_t)pinfo->srcport);
 
-        /* Add initiator SPI */
-        tvb_memcpy(tvb, buf + offset_buf, 0, sizeof(uint64_t));
-        offset_buf += 8;
-
-        /* Add responder SPI */
-        tvb_memcpy(tvb, buf + offset_buf, sizeof(uint64_t), sizeof(uint64_t));
-        offset_buf += 8;
+        /* Add initiator and responder SPI */
+        memcpy(buf + offset_buf, spis, 2 * sizeof(uint64_t));
+        offset_buf += 16;
 
         /* Add source IP address */
         memcpy(buf + offset_buf, pinfo->src.data, pinfo->src.len);
@@ -5261,6 +5377,12 @@ dissect_notif(tvbuff_t *tvb, packet_info *pinfo, unsigned offset, unsigned lengt
         }
         DISSECTOR_ASSERT_CMPINT(pinfo->dst.len, <=, 16);
 
+        const uint8_t *spis = (const uint8_t *)p_get_proto_data(wmem_file_scope(), pinfo, proto_isakmp, PINFO_SPIS);
+        if (!spis) {
+            expert_add_info(pinfo, data_item, &ei_isakmp_notify_data_nat_payload_sha1_unchecked);
+            break;
+        }
+
         /* The SHA1 hash is calculated over the concatenation of the initiator SPI, responder SPI, destination IP address and destination port. */
         /* Buffer size derived from components: 2 SPIs (8 bytes each), max IP (16 bytes), and port (2 bytes). */
         unsigned char buf[2 * sizeof(uint64_t) + 16 + sizeof(uint16_t)];
@@ -5270,13 +5392,9 @@ dissect_notif(tvbuff_t *tvb, packet_info *pinfo, unsigned offset, unsigned lengt
         /* Convert pinfo->dstport to uint16_t and to little endian */
         uint16_t dst_port = g_htons((uint16_t)pinfo->destport);
 
-        /* Add initiator SPI */
-        tvb_memcpy(tvb, buf + offset_buf, 0, sizeof(uint64_t));
-        offset_buf += 8;
-
-        /* Add responder SPI */
-        tvb_memcpy(tvb, buf + offset_buf, sizeof(uint64_t), sizeof(uint64_t));
-        offset_buf += 8;
+        /* Add initiator and responder SPI */
+        memcpy(buf + offset_buf, spis, 2 * sizeof(uint64_t));
+        offset_buf += 16;
 
         /* Add destination IP address */
         memcpy(buf + offset_buf, pinfo->dst.data, pinfo->dst.len);
@@ -5322,6 +5440,11 @@ dissect_notif(tvbuff_t *tvb, packet_info *pinfo, unsigned offset, unsigned lengt
         break;
       }
       case 16407: /* REDIRECT */
+        if (length < 2 || length - 2 < tvb_get_uint8(tvb, offset + 1)) {
+          proto_tree_add_expert_format(tree, pinfo, &ei_isakmp_payload_bad_length, tvb, offset, length,
+                                       "REDIRECT notification data too short (length is %u)", length);
+          break;
+        }
         proto_tree_add_item(tree, hf_isakmp_notify_data_redirect_gw_ident_type, tvb, offset, 1, ENC_BIG_ENDIAN);
         proto_tree_add_item(tree, hf_isakmp_notify_data_redirect_gw_ident_len, tvb, offset+1, 1, ENC_BIG_ENDIAN);
         switch(tvb_get_uint8(tvb, offset)){ /* Ident Type ? */
@@ -5361,6 +5484,11 @@ dissect_notif(tvbuff_t *tvb, packet_info *pinfo, unsigned offset, unsigned lengt
         }
         break;
       case 16409: /* TICKET_LT_OPAQUE */
+        if (length < 4) {
+          proto_tree_add_expert_format(tree, pinfo, &ei_isakmp_payload_bad_length, tvb, offset, length,
+                                       "TICKET_LT_OPAQUE notification data too short (length is %u)", length);
+          break;
+        }
         proto_tree_add_item(tree, hf_isakmp_notify_data_ticket_lifetime, tvb, offset, 4, ENC_BIG_ENDIAN);
         offset += 4;
         length -= 4;
@@ -5606,9 +5734,15 @@ dissect_notif(tvbuff_t *tvb, packet_info *pinfo, unsigned offset, unsigned lengt
 }
 
 static void
-dissect_delete(tvbuff_t *tvb, unsigned offset, unsigned length, proto_tree *tree, int isakmp_version)
+dissect_delete(tvbuff_t *tvb, packet_info *pinfo, unsigned offset, unsigned length, proto_tree *tree, int isakmp_version)
 {
   uint8_t               spi_size;
+
+  if (length < (isakmp_version == 1 ? 8U : 4U)) {
+    proto_tree_add_expert_format(tree, pinfo, &ei_isakmp_payload_bad_length, tvb, offset, length,
+                                 "Delete payload too short (length is %u)", length);
+    return;
+  }
 
   if (isakmp_version == 1) {
     proto_tree_add_item(tree, hf_isakmp_delete_doi, tvb, offset, 4, ENC_BIG_ENDIAN);
@@ -5632,7 +5766,7 @@ dissect_delete(tvbuff_t *tvb, unsigned offset, unsigned length, proto_tree *tree
   length -= 2;
 
   if (spi_size > 0) {
-    while (length > 0) {
+    while (length >= spi_size) {
       proto_tree_add_item(tree, hf_isakmp_delete_spi, tvb, offset, spi_size, ENC_NA);
       offset+=spi_size;
       length-=spi_size;
@@ -5656,7 +5790,7 @@ dissect_vid(tvbuff_t *tvb, packet_info* pinfo, unsigned offset, unsigned length,
   proto_item_append_text(tree," : %s", vendorstring);
 
   /* very old CryptPro/GOST (Check Point R65) VID */
-  if (length >= 24 && memcmp(pVID, VID_CP_01_R65, 20) == 0)
+  if (length >= 40 && memcmp(pVID, VID_CP_01_R65, 20) == 0)
   {
     offset += 20;
     proto_tree_add_item(tree, hf_isakmp_vid_cp_product, tvb, offset, 4, ENC_BIG_ENDIAN);
@@ -6158,11 +6292,18 @@ dissect_sa_tek(tvbuff_t *tvb, packet_info *pinfo _U_, unsigned offset, unsigned 
     while (offset < payload_end) {
         offset += dissect_ipsec_attribute(tvb, pinfo, ntree, offset);
     }
-    if(PLOAD_IKE_SAT == next_payload)
+    if (PLOAD_IKE_SAT == next_payload && offset < offset_end && offset_end - offset >= 4)
     {
-        increment_dissection_depth(pinfo);
-        dissect_sa_tek(tvb, pinfo, offset, length, tree);
-        decrement_dissection_depth(pinfo);
+        unsigned depth = p_get_proto_depth(pinfo, proto_isakmp);
+        if (depth >= 16) {
+            proto_tree_add_expert(tree, pinfo, &ei_isakmp_payload_bad_length, tvb, offset, offset_end - offset);
+        } else {
+            p_set_proto_depth(pinfo, proto_isakmp, depth + 1);
+            increment_dissection_depth(pinfo);
+            dissect_sa_tek(tvb, pinfo, offset, offset_end - offset, tree);
+            decrement_dissection_depth(pinfo);
+            p_set_proto_depth(pinfo, proto_isakmp, depth);
+        }
     }
   } else {
     proto_tree_add_item(ntree, hf_isakmp_sat_payload, tvb, offset, offset_end - offset, ENC_NA);
@@ -6735,7 +6876,7 @@ dissect_enc(tvbuff_t *tvb,
      * We dissect the inner payloads at last in order to ensure displaying Padding, Pad Length and ICD
      * even if the dissection fails. This may occur when the user specify wrong encryption key.
      */
-    if (dissect_payload_now) {
+    if (dissect_payload_now && payloads_len > 0) {
       dissect_payloads(decr_tvb, decr_payloads_tree, 2, inner_payload, 0, payloads_len, pinfo, 0, is_request, decr_info);
     }
   }else{
@@ -6809,11 +6950,23 @@ dissect_iketcp(tvbuff_t *tvb, packet_info *pinfo, proto_tree *tree, void *data _
     offset += 2;
     proto_tree_add_item(tree, hf_isakmp_iketcp_non_esp_marker, tvb, offset, 4, ENC_NA);
     offset += 4;
+    /* The length includes the length field and the Non-ESP marker (RFC 9329). */
+    if (length < 6) {
+      proto_tree_add_expert_remaining(tree, pinfo, &ei_isakmp_payload_bad_length, tvb, offset);
+      return tvb_captured_length(tvb);
+    }
+    length -= 6;
     payload_tvb = tvb_new_subset_length(tvb, offset, length);
-    offset = dissect_isakmp(payload_tvb, pinfo, tree, data);
+    offset += dissect_isakmp(payload_tvb, pinfo, tree, data);
   } else {
     proto_tree_add_item_ret_uint(tree, hf_isakmp_iketcp_length, tvb, offset, 2, ENC_BIG_ENDIAN, &length);
     offset += 2;
+    /* The length includes the length field itself (RFC 9329). */
+    if (length < 2) {
+      proto_tree_add_expert_remaining(tree, pinfo, &ei_isakmp_payload_bad_length, tvb, offset);
+      return tvb_captured_length(tvb);
+    }
+    length -= 2;
     payload_tvb = tvb_new_subset_length(tvb, offset, length);
     call_dissector(esp_handle, payload_tvb, pinfo, tree);
     offset += length;
@@ -8764,6 +8917,7 @@ proto_register_isakmp(void)
      { &ei_isakmp_attribute_value_empty, { "ike.attribute_value_empty", PI_PROTOCOL, PI_NOTE, "Attribute value is empty", EXPFILL }},
      { &ei_isakmp_payload_bad_length, { "ike.payloadlength.invalid", PI_MALFORMED, PI_ERROR, "Invalid payload length", EXPFILL }},
      { &ei_isakmp_bad_fragment_number, { "ike.fragment_number.invalid", PI_MALFORMED, PI_ERROR, "Invalid fragment numbering", EXPFILL }},
+     { &ei_isakmp_cisco_frag_nested, { "ike.cisco_frag.nested", PI_MALFORMED, PI_ERROR, "Nested Cisco IKE fragmentation", EXPFILL }},
      { &ei_isakmp_notify_data_3gpp_unknown_device_identity, { "ike.notify.priv.3gpp.unknown_device_identity", PI_PROTOCOL, PI_WARN, "Type of device identity not known", EXPFILL }},
      { &ei_isakmp_notify_data_nat_payload_sha1_mismatch, { "ike.notify.nat_payload.sha1_mismatch", PI_PROTOCOL, PI_NOTE, "SHA1 mismatch in NAT payload. NAT was detected", EXPFILL }},
      { &ei_isakmp_notify_data_nat_payload_sha1_unchecked, { "ike.notify.nat_payload.sha1_unchecked", PI_PROTOCOL, PI_NOTE, "Could not check SHA1 to detect NAT as frame address is not IP", EXPFILL }},

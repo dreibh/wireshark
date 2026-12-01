@@ -408,7 +408,11 @@ WiresharkMainWindow::WiresharkMainWindow(QWidget *parent) :
     recent_captures_menu_ = main_ui_->menuOpenRecentCaptureFile;
     no_recent_files_action_ = main_ui_->actionDummyNoFilesFound;
 
+#ifdef HAVE_SOFTWARE_UPDATE
     main_ui_->actionHelpCheckUpdates->setEnabled(SoftwareUpdate::plattformSupported());
+#else
+    delete main_ui_->actionHelpCheckUpdates;
+#endif
 
 #if defined(HAVE_LIBNL) && defined(HAVE_NL80211)
     wireless_frame_ = new WirelessFrame(this);
@@ -577,6 +581,7 @@ WiresharkMainWindow::WiresharkMainWindow(QWidget *parent) :
     QIntValidator *goToLineQiv = new QIntValidator(0,MAX_GOTO_LINE,this);
     main_ui_->goToLineEdit->setValidator(goToLineQiv);
 
+#ifdef HAVE_SOFTWARE_UPDATE
     if (SoftwareUpdate::plattformSupported())
     {
         connect(main_ui_->actionHelpCheckUpdates, &QAction::triggered,  this, []() {
@@ -585,6 +590,7 @@ WiresharkMainWindow::WiresharkMainWindow(QWidget *parent) :
     } else {
         main_ui_->actionHelpCheckUpdates->setToolTip(tr("Software update checking is not available on this platform."));
     }
+#endif
 
     master_split_.setObjectName("splitterMaster");
     master_split_.setAccessibleName(tr("Main View Splitter"));
@@ -800,7 +806,6 @@ WiresharkMainWindow::WiresharkMainWindow(QWidget *parent) :
     main_ui_->actionHelpWebsite->setToolTip(gchar_free_to_qstring(topic_action_url(ONLINEPAGE_WIRESHARK_HOME)));
     main_ui_->actionHelpFAQ->setToolTip(gchar_free_to_qstring(topic_action_url(ONLINEPAGE_FAQ)));
     main_ui_->actionHelpDiscord->setToolTip(gchar_free_to_qstring(topic_action_url(ONLINEPAGE_DISCORD)));
-    main_ui_->actionHelpAsk->setToolTip(gchar_free_to_qstring(topic_action_url(ONLINEPAGE_ASK)));
     main_ui_->actionHelpDownloads->setToolTip(gchar_free_to_qstring(topic_action_url(ONLINEPAGE_WIRESHARK_DOWNLOAD)));
     main_ui_->actionHelpWiki->setToolTip(gchar_free_to_qstring(topic_action_url(ONLINEPAGE_WIRESHARK_WIKI)));
     main_ui_->actionHelpSampleCaptures->setToolTip(gchar_free_to_qstring(topic_action_url(ONLINEPAGE_SAMPLE_CAPTURES)));
@@ -2605,8 +2610,10 @@ void WiresharkMainWindow::setMenusForCaptureFile(bool force_disable)
 
     main_ui_->actionViewReload->setEnabled(enable);
 
+#ifdef HAVE_SOFTWARE_UPDATE
     // We might want to enable or disable automatic checks here as well.
     main_ui_->actionHelpCheckUpdates->setEnabled(SoftwareUpdate::plattformSupported() && !can_save);
+#endif
 }
 
 void WiresharkMainWindow::setMenusForCaptureInProgress(bool capture_in_progress) {
@@ -2633,8 +2640,10 @@ void WiresharkMainWindow::setMenusForCaptureInProgress(bool capture_in_progress)
 
     main_ui_->menuFileSet->setEnabled(!capture_in_progress);
     main_ui_->actionFileQuit->setEnabled(true);
+#ifdef HAVE_SOFTWARE_UPDATE
     // We might want to enable or disable automatic checks here as well.
     main_ui_->actionHelpCheckUpdates->setEnabled(SoftwareUpdate::plattformSupported() && !capture_in_progress);
+#endif
 
     main_ui_->actionStatisticsCaptureFileProperties->setEnabled(capture_in_progress);
 
@@ -2659,7 +2668,9 @@ void WiresharkMainWindow::setMenusForCaptureInProgress(bool capture_in_progress)
 
 void WiresharkMainWindow::setMenusForCaptureStopping() {
     main_ui_->actionFileQuit->setEnabled(false);
+#ifdef HAVE_SOFTWARE_UPDATE
     main_ui_->actionHelpCheckUpdates->setEnabled(false);
+#endif
     main_ui_->actionStatisticsCaptureFileProperties->setEnabled(false);
 #ifdef HAVE_LIBPCAP
     main_ui_->actionCaptureStart->setChecked(false);

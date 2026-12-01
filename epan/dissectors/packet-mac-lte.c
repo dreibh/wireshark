@@ -2863,7 +2863,6 @@ bool dissect_mac_lte_context_fields(struct mac_lte_info  *p_mac_lte_info, tvbuff
                     proto_tree_add_expert(subtree, pinfo, &ei_mac_lte_unknown_udp_framing_tag,
                                           tvb, offset-1, 1);
                 }
-                wmem_free(wmem_file_scope(), p_mac_lte_info);
                 return false;
         }
     }
@@ -2904,6 +2903,7 @@ static bool dissect_mac_lte_heur(tvbuff_t *tvb, packet_info *pinfo,
         p_mac_lte_info = wmem_new0(wmem_file_scope(), struct mac_lte_info);
         /* Dissect the fields to populate p_mac_lte */
         if (!dissect_mac_lte_context_fields(p_mac_lte_info, tvb, pinfo, tree, &offset)) {
+            wmem_free(wmem_file_scope(), p_mac_lte_info);
             return true;
         }
         /* Store info in packet */
@@ -3719,7 +3719,8 @@ static void call_rlc_dissector(tvbuff_t *tvb, packet_info *pinfo, proto_tree *tr
 
     /* Reuse or create RLC info */
     p_rlc_lte_info = (rlc_lte_info *)p_get_proto_data(wmem_file_scope(), pinfo, proto_rlc_lte, 0);
-    if (p_rlc_lte_info == NULL) {
+    bool rlc_info_is_new = (p_rlc_lte_info == NULL);
+    if (rlc_info_is_new) {
         p_rlc_lte_info = wmem_new0(wmem_file_scope(), struct rlc_lte_info);
     }
 
@@ -3739,8 +3740,11 @@ static void call_rlc_dissector(tvbuff_t *tvb, packet_info *pinfo, proto_tree *tr
         p_rlc_lte_info->nbMode = rlc_no_nb_mode;
     }
 
-    /* Store info in packet */
-    p_add_proto_data(wmem_file_scope(), pinfo, proto_rlc_lte, 0, p_rlc_lte_info);
+    /* Store info in packet (only when newly allocated, so that the list of
+       proto data does not grow with every SDU and every pass) */
+    if (rlc_info_is_new) {
+        p_add_proto_data(wmem_file_scope(), pinfo, proto_rlc_lte, 0, p_rlc_lte_info);
+    }
 
     if (global_mac_lte_layer_to_show != ShowRLCLayer) {
         /* Don't want these columns replaced */
@@ -5451,7 +5455,7 @@ static void dissect_ulsch_or_dlsch(tvbuff_t *tvb, packet_info *pinfo, proto_tree
                                                        "CR body in Msg4 doesn't match Msg3 CCCH in frame %u",
                                                        crResult->msg3FrameNum);
                                 proto_item_set_generated(ti);
-                                proto_item_append_text(cr_ti, " (doesn't match Msg3 from frame %u, %u ago)",
+                                proto_item_append_text(cr_ti, " (doesn't match Msg3 from frame %u, %ums ago)",
                                                        crResult->msg3FrameNum, crResult->msSinceMsg3);
                                 break;
                         };
@@ -6012,7 +6016,7 @@ static void dissect_ulsch_or_dlsch(tvbuff_t *tvb, packet_info *pinfo, proto_tree
                         }
                         if (pdu_lengths[n] == -1) {
                             /* Control Element size is the remaining PDU */
-                            pdu_lengths[n] = (int16_t)tvb_reported_length_remaining(tvb, curr_offset);
+                            pdu_lengths[n] = (int32_t)tvb_reported_length_remaining(tvb, curr_offset);
                         }
 
                         /* Create EPHR root */
@@ -6547,18 +6551,24 @@ static void dissect_ulsch_or_dlsch(tvbuff_t *tvb, packet_info *pinfo, proto_tree
         if ((lcids[n] == 0) && (p_mac_lte_info->direction == DIRECTION_UPLINK) && (data_length >= 6)) {
             if (!PINFO_FD_VISITED(pinfo)) {
                 unsigned key = p_mac_lte_info->rnti;
-                Msg3Data *data = (Msg3Data *)g_hash_table_lookup(mac_lte_msg3_hash, GUINT_TO_POINTER(key));
+                uint8_t ccch[6];
+                Msg3Data *data;
+
+                /* Copy first: this throws if the data is truncated, and must
+                   do so before any state is changed */
+                tvb_memcpy(tvb, ccch, offset, 6);
+                data = (Msg3Data *)g_hash_table_lookup(mac_lte_msg3_hash, GUINT_TO_POINTER(key));
 
                 /* Look for previous entry for this UE */
                 if (data == NULL) {
                     /* Allocate space for data and add to table */
-                    data = wmem_new(wmem_file_scope(), Msg3Data);
+                    data = wmem_new0(wmem_file_scope(), Msg3Data);
                     g_hash_table_insert(mac_lte_msg3_hash, GUINT_TO_POINTER(key), data);
                 }
 
                 /* Fill in data details */
                 data->framenum = pinfo->num;
-                tvb_memcpy(tvb, data->data, offset, 6);
+                memcpy(data->data, ccch, 6);
                 data->msg3Time = pinfo->abs_ts;
             }
         }
@@ -6929,8 +6939,8 @@ static void dissect_mch(tvbuff_t *tvb, packet_info *pinfo, proto_tree *tree, pro
 
                 if (format2) {
                     /* >= 32578 - use 16 bits */
-                    proto_tree_add_bits_ret_val(pdu_subheader_tree, hf_mac_lte_mch_length,
-                                                tvb, offset*8, 16, &length, ENC_BIG_ENDIAN);
+                    ti = proto_tree_add_bits_ret_val(pdu_subheader_tree, hf_mac_lte_mch_length,
+                                                     tvb, offset*8, 16, &length, ENC_BIG_ENDIAN);
                     if (length < 32768) {
                         expert_add_info(pinfo, ti, &ei_mac_lte_mch_invalid_length);
                     }
@@ -7065,7 +7075,7 @@ static void dissect_mch(tvbuff_t *tvb, packet_info *pinfo, proto_tree *tree, pro
 
                     if (pdu_lengths[n] == -1) {
                         /* Control Element size is the remaining PDU */
-                        pdu_lengths[n] = (int16_t)tvb_reported_length_remaining(tvb, curr_offset);
+                        pdu_lengths[n] = (int32_t)tvb_reported_length_remaining(tvb, curr_offset);
                     }
                     if (pdu_lengths[n] & 0x01) {
                         expert_add_info_format(pinfo, sched_info_ti, &ei_mac_lte_context_length,
@@ -7241,7 +7251,7 @@ static void dissect_slsch(tvbuff_t *tvb, packet_info *pinfo, proto_tree *tree,
     /* Keep track of LCIDs and lengths as we dissect the header */
     uint16_t number_of_headers = 0, n;
     uint8_t lcids[MAX_HEADERS_IN_PDU], extension;
-    int16_t pdu_lengths[MAX_HEADERS_IN_PDU];
+    int32_t pdu_lengths[MAX_HEADERS_IN_PDU];
 
     proto_item *pdu_header_ti, *pdu_subheader_ti, *ti, *truncated_ti, *padding_length_ti;
     proto_tree *pdu_header_tree, *pdu_subheader_tree;
@@ -7384,7 +7394,7 @@ static void dissect_slsch(tvbuff_t *tvb, packet_info *pinfo, proto_tree *tree,
                                                 tvb, offset*8 + 1, 7, &length, ENC_BIG_ENDIAN);
                     offset++;
                 }
-                pdu_lengths[number_of_headers] = (int16_t)length;
+                pdu_lengths[number_of_headers] = (int32_t)length;
             } else {
                 pdu_lengths[number_of_headers] = 0;
             }
@@ -7580,7 +7590,7 @@ static int dissect_mac_lte(tvbuff_t *tvb, packet_info *pinfo, proto_tree *tree, 
     unsigned            pdu_instance = GPOINTER_TO_UINT(data);
 
     /* Allocate and zero tap struct */
-    mac_3gpp_tap_info *tap_info = wmem_new0(wmem_file_scope(), mac_3gpp_tap_info);
+    mac_3gpp_tap_info *tap_info = wmem_new0(pinfo->pool, mac_3gpp_tap_info);
     tap_info->rat = MAC_RAT_LTE;
 
     /* Set protocol name */

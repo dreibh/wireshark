@@ -358,10 +358,10 @@ dissect_ldss_broadcast(tvbuff_t *tvb, packet_info *pinfo, proto_tree *tree)
 				: ""));
 	proto_tree_add_uint_format_value(ldss_tree, hf_ldss_rate,
 			tvb, 66,    2,	false,
-			"%ld",
+			"%" PRId64,
 			(rate > 0)
-			? (long)floor(exp(rate * G_LN2 / 2048))
-			: 0);
+			? (int64_t)floor(exp(rate * G_LN2 / 2048))
+			: INT64_C(0));
 	proto_tree_add_item(ldss_tree, hf_ldss_priority,
 			tvb, 68, 2, ENC_BIG_ENDIAN);
 	proto_tree_add_item(ldss_tree, hf_ldss_property_count,
@@ -550,9 +550,7 @@ dissect_ldss_transfer (tvbuff_t *tvb, packet_info *pinfo, proto_tree *tree, void
 					GByteArray *digest_bytes;
 
 					digest_bytes = g_byte_array_new();
-					hex_str_to_bytes(
-							(const char*)tvb_get_ptr(tvb, offset+digest_type_len, linelen-digest_type_len),
-							digest_bytes, false);
+					hex_str_to_bytes(line + digest_type_len, digest_bytes, false);
 
 					if(digest_bytes->len >= DIGEST_LEN)
 						digest_bytes->len = (DIGEST_LEN-1);
@@ -582,8 +580,10 @@ dissect_ldss_transfer (tvbuff_t *tvb, packet_info *pinfo, proto_tree *tree, void
 			proto_item_set_generated(ti);
 		}
 
-		transfer_info->req->num = pinfo->num;
-		transfer_info->req->ts = pinfo->abs_ts;
+		if (!PINFO_FD_VISITED(pinfo)) {
+			transfer_info->req->num = pinfo->num;
+			transfer_info->req->ts = pinfo->abs_ts;
+		}
 	}
 	/* Remaining packets are the file response */
 	else {
@@ -622,8 +622,10 @@ dissect_ldss_transfer (tvbuff_t *tvb, packet_info *pinfo, proto_tree *tree, void
 		}
 
 		/* OK. Now we have the whole file that was transferred. */
-		transfer_info->resp_num = pinfo->num;
-		transfer_info->resp_ts = pinfo->abs_ts;
+		if (!PINFO_FD_VISITED(pinfo)) {
+			transfer_info->resp_num = pinfo->num;
+			transfer_info->resp_ts = pinfo->abs_ts;
+		}
 
 		col_add_fstr(pinfo->cinfo, COL_INFO, "LDSS File Transfer (Sending file - %s)",
 				     transfer_info->broadcast->message_id == MESSAGE_ID_WILLSEND

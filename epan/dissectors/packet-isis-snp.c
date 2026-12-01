@@ -403,7 +403,7 @@ dissect_isis_csnp(tvbuff_t *tvb, packet_info *pinfo, proto_tree *tree, int offse
     proto_tree_add_item(csnp_tree, hf_isis_csnp_source_circuit, tvb, offset, 1, ENC_NA);
     offset++;
 
-    if (isis->header_length < 8 + 2 + isis->system_id_len + 1 + isis->system_id_len + 2) {
+    if (isis->header_length < 8 + 2 + isis->system_id_len + 1 + isis->system_id_len + 2 + isis->system_id_len + 2) {
         /* Not large enough to include the part of the header that
            we dissect here. */
         expert_add_info(pinfo, isis->header_length_item, isis->ei_bad_header_length);
@@ -434,6 +434,8 @@ static int
 dissect_isis_l1_csnp(tvbuff_t *tvb, packet_info *pinfo, proto_tree *tree, void* data)
 {
     isis_data_t* isis = (isis_data_t*)data;
+    if (isis == NULL)
+        return 0;
     dissect_isis_csnp(tvb, pinfo, tree, 0, clv_l1_csnp_opts, isis);
     return tvb_captured_length(tvb);
 }
@@ -442,6 +444,8 @@ static int
 dissect_isis_l2_csnp(tvbuff_t *tvb, packet_info *pinfo, proto_tree *tree, void* data)
 {
     isis_data_t* isis = (isis_data_t*)data;
+    if (isis == NULL)
+        return 0;
     dissect_isis_csnp(tvb, pinfo, tree, 0, clv_l2_csnp_opts, isis);
     return tvb_captured_length(tvb);
 }
@@ -512,6 +516,8 @@ static int
 dissect_isis_l1_psnp(tvbuff_t *tvb, packet_info *pinfo, proto_tree *tree, void* data)
 {
     isis_data_t* isis = (isis_data_t*)data;
+    if (isis == NULL)
+        return 0;
     dissect_isis_psnp(tvb, pinfo, tree, 0, clv_l1_psnp_opts, isis);
     return tvb_captured_length(tvb);
 }
@@ -520,6 +526,8 @@ static int
 dissect_isis_l2_psnp(tvbuff_t *tvb, packet_info *pinfo, proto_tree *tree, void* data)
 {
     isis_data_t* isis = (isis_data_t*)data;
+    if (isis == NULL)
+        return 0;
     dissect_isis_psnp(tvb, pinfo, tree, 0, clv_l2_psnp_opts, isis);
     return tvb_captured_length(tvb);
 }

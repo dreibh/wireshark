@@ -127,6 +127,7 @@ static int ett_icq_body_parts;
 static expert_field ei_icq_unknown_meta_subcmd;
 static expert_field ei_icq_unknown_command;
 static expert_field ei_icq_too_deep;
+static expert_field ei_icq_bad_length;
 
 /* This is not IANA registered */
 #define UDP_PORT_ICQ    4000
@@ -488,6 +489,20 @@ decrypt_v5(unsigned char *bfr, uint32_t size,uint32_t key)
     }
 }
 
+/*
+ * Size of a 0xFE-separated field starting at offset, including the
+ * separator; the rest of the data if there is no separator.
+ */
+static unsigned
+icq_sep_field_size(tvbuff_t *tvb, unsigned offset, unsigned left)
+{
+    unsigned sep_offset;
+
+    if (left != 0 && tvb_find_uint8_length(tvb, offset, left, 0xfe, &sep_offset))
+        return sep_offset - offset + 1;
+    return left;
+}
+
 static void
 icqv5_decode_msgType(proto_tree *tree, tvbuff_t *tvb, unsigned offset, unsigned size, packet_info *pinfo)
 {
@@ -530,6 +545,10 @@ icqv5_decode_msgType(proto_tree *tree, tvbuff_t *tvb, unsigned offset, unsigned 
     };
 #define N_USER_ADDED_FIELDS array_length(user_added_field_descr)
 
+    if (size < 2) {
+        proto_tree_add_expert(tree, pinfo, &ei_icq_bad_length, tvb, offset, 0);
+        return;
+    }
     msgType = tvb_get_letohs(tvb, offset);
     subtree = proto_tree_add_subtree_format(tree, tvb, offset, size, ett_icq_body_parts, NULL,
                  "%s Message", val_to_str_const(msgType, msgTypeCode, "Unknown"));
@@ -542,6 +561,10 @@ icqv5_decode_msgType(proto_tree *tree, tvbuff_t *tvb, unsigned offset, unsigned 
          * XXX - does a MSG_AUTH message really have 3 bytes of information
          * rather than a length field?
          */
+        if (left < 2) {
+            proto_tree_add_expert(subtree, pinfo, &ei_icq_bad_length, tvb, offset, 0);
+            return;
+        }
         proto_tree_add_item(subtree, hf_icq_msg_length, tvb, offset, 2, ENC_LITTLE_ENDIAN);
         offset += 2;
         left -= 2;
@@ -560,8 +583,7 @@ icqv5_decode_msgType(proto_tree *tree, tvbuff_t *tvb, unsigned offset, unsigned 
     case MSG_URL:
         for (n = 0; n < N_URL_FIELDS; n++) {
             if (n != N_URL_FIELDS - 1) {
-                tvb_find_uint8_length(tvb, offset, left, 0xfe, &sep_offset);
-                sz = sep_offset - offset + 1;
+                sz = icq_sep_field_size(tvb, offset, left);
             } else {
                 sz = left;
             }
@@ -578,8 +600,7 @@ icqv5_decode_msgType(proto_tree *tree, tvbuff_t *tvb, unsigned offset, unsigned 
     case MSG_EMAIL:
     for (n = 0; n < N_EMAIL_FIELDS; n++) {
         if (n != N_EMAIL_FIELDS - 1) {
-            tvb_find_uint8_length(tvb, offset, left, 0xfe, &sep_offset);
-            sz = sep_offset - offset + 1;
+            sz = icq_sep_field_size(tvb, offset, left);
         } else {
             sz = left;
         }
@@ -610,8 +631,7 @@ icqv5_decode_msgType(proto_tree *tree, tvbuff_t *tvb, unsigned offset, unsigned 
     case MSG_AUTH_REQ:
         for (n = 0; n < N_AUTH_REQ_FIELDS; n++) {
             if (n != N_AUTH_REQ_FIELDS - 1) {
-                tvb_find_uint8_length(tvb, offset, left, 0xfe, &sep_offset);
-                sz = sep_offset - offset + 1;
+                sz = icq_sep_field_size(tvb, offset, left);
             } else {
                 sz = left;
             }
@@ -628,8 +648,7 @@ icqv5_decode_msgType(proto_tree *tree, tvbuff_t *tvb, unsigned offset, unsigned 
     case MSG_USER_ADDED:
     for (n = 0; n < N_USER_ADDED_FIELDS; n++) {
         if (n != N_USER_ADDED_FIELDS - 1) {
-            tvb_find_uint8_length(tvb, offset, left, 0xfe, &sep_offset);
-            sz = sep_offset - offset + 1;
+            sz = icq_sep_field_size(tvb, offset, left);
         } else {
             sz = left;
         }
@@ -815,12 +834,18 @@ icqv5_srv_multi(proto_tree *tree, /* Tree to put the data in */
     for (i = 0; i < num; i++) {
         pktSz = tvb_get_letohs(tvb, offset);
         offset += 2;
+        if (pktSz < ICQ5_SRV_HDRSIZE || !tvb_bytes_exist(tvb, offset, pktSz)) {
+            /* The entry must fit in the data that is left; this also
+               stops entries from overlapping. */
+            proto_tree_add_expert(tree, pinfo, &ei_icq_bad_length, tvb, offset - 2, 2);
+            return;
+        }
         if (pinfo->dissection_depth + 16 >= prefs.gui_max_tree_depth) {
             proto_tree_add_expert(tree, pinfo, &ei_icq_too_deep, tvb, offset, 0);
             return;
         }
         increment_dissection_depth(pinfo);
-        dissect_icqv5Server(tvb, offset, pinfo, tree, pktSz);
+        dissect_icqv5Server(tvb_new_subset_length(tvb, offset, pktSz), 0, pinfo, tree, pktSz);
         decrement_dissection_depth(pinfo);
         offset += pktSz;
     }
@@ -1167,7 +1192,7 @@ dissect_icqv5Server(tvbuff_t *tvb, unsigned offset, packet_info *pinfo,
     proto_tree_add_item(icq_header_tree, hf_icq_uin, tvb, offset + ICQ5_SRV_UIN, 4, ENC_LITTLE_ENDIAN);
     proto_tree_add_item(icq_header_tree, hf_icq_checkcode, tvb, offset + ICQ5_SRV_CHECKCODE, 4, ENC_LITTLE_ENDIAN);
 
-    icq_body_tree = proto_tree_add_subtree(tree, tvb, ICQ5_CL_HDRSIZE, pktsize - ICQ5_SRV_HDRSIZE, ett_icq_body, NULL, "Body");
+    icq_body_tree = proto_tree_add_subtree(tree, tvb, offset + ICQ5_SRV_HDRSIZE, pktsize - ICQ5_SRV_HDRSIZE, ett_icq_body, NULL, "Body");
 
     switch (cmd) {
     case SRV_RAND_USER:
@@ -1363,6 +1388,7 @@ proto_register_icq(void)
         { &ei_icq_unknown_meta_subcmd, { "icq.unknown_meta_subcmd", PI_UNDECODED, PI_WARN, "Unknown meta subcmd", EXPFILL }},
         { &ei_icq_unknown_command, { "icq.unknown_command", PI_UNDECODED, PI_WARN, "Unknown command", EXPFILL }},
         { &ei_icq_too_deep, { "icq.too_deep", PI_PROTOCOL, PI_WARN, "Multi packet nesting too deep", EXPFILL }},
+        { &ei_icq_bad_length, { "icq.bad_length", PI_MALFORMED, PI_ERROR, "Invalid length", EXPFILL }},
     };
 
     expert_module_t *expert_icq;

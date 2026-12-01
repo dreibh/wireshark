@@ -86,6 +86,7 @@ static bool http3_decompress_body;
 
 #define PROTO_DATA_KEY_HEADER 0
 #define PROTO_DATA_KEY_QPACK 1
+#define PROTO_DATA_KEY_BUDGET 2
 
 static int proto_http3;
 static int hf_http3_stream_uni;
@@ -519,6 +520,7 @@ static http3_session_info_t *http3_session_lookup_or_create(packet_info *pinfo);
  * https://stackoverflow.com/questions/3326210/can-http-headers-be-too-big-for-browsers
  */
 #define QPACK_MAX_HEADER_SIZE   1048576 /**< Max size of decompressed headers (1 MiB) */
+#define QPACK_MAX_PACKET_SIZE   1048576 /**< Max size of decompressed headers per packet, all header blocks together (1 MiB) */
 
 /**
  * Header caching scheme
@@ -776,9 +778,9 @@ http3_get_request_full_uri(packet_info *pinfo, http3_stream_info_t *http3_stream
             /* The Extended CONNECT uses the standard URL construction
              * https://www.rfc-editor.org/rfc/rfc8441.html#section-4 */
             uri = wmem_strdup_printf(pinfo->pool, "%s://%s%s",
-                http3_stream->pseudo_headers.scheme,
+                http3_stream->pseudo_headers.scheme ? http3_stream->pseudo_headers.scheme : "",
                 http3_stream->pseudo_headers.authority,
-                http3_stream->pseudo_headers.path);
+                http3_stream->pseudo_headers.path ? http3_stream->pseudo_headers.path : "");
         }
     }
     return uri;
@@ -1211,9 +1213,18 @@ decode_http3_headers(tvbuff_t *tvb, packet_info *pinfo, proto_tree *tree, unsign
 
         DISSECTOR_ASSERT(decoder);
         DISSECTOR_ASSERT(header_data);
-        DISSECTOR_ASSERT(header_data->encoded.bytes == NULL);
-        DISSECTOR_ASSERT(header_data->encoded.len == 0);
-        DISSECTOR_ASSERT(header_data->header_fields == NULL);
+        if (header_data->encoded.bytes != NULL || header_data->encoded.len != 0 ||
+            header_data->header_fields != NULL) {
+            /* The header data block was already used by another frame. */
+            proto_tree_add_expert_format(tree, pinfo, &ei_http3_header_decoding_failed, tvb, tvb_offset, 0,
+                "HTTP3 header data block already in use");
+            return tvb_offset;
+        }
+        unsigned *packet_used = (unsigned *)p_get_proto_data(pinfo->pool, pinfo, proto_http3, PROTO_DATA_KEY_BUDGET);
+        if (packet_used == NULL) {
+            packet_used = wmem_new0(pinfo->pool, unsigned);
+            p_add_proto_data(pinfo->pool, pinfo, proto_http3, PROTO_DATA_KEY_BUDGET, packet_used);
+        }
 
         header_data->encoded.bytes = tvb_memdup(wmem_file_scope(), tvb, tvb_offset, length);
         header_data->encoded.pos   = 0;
@@ -1237,7 +1248,7 @@ decode_http3_headers(tvbuff_t *tvb, packet_info *pinfo, proto_tree *tree, unsign
             nghttp3_qpack_nv nv;
             uint8_t          flags;
 
-            if (header_len >= QPACK_MAX_HEADER_SIZE) {
+            if (header_len >= QPACK_MAX_HEADER_SIZE || *packet_used + header_len >= QPACK_MAX_PACKET_SIZE) {
                 header_data->header_size_exceeded = true;
                 break;
             }
@@ -1263,13 +1274,10 @@ decode_http3_headers(tvbuff_t *tvb, packet_info *pinfo, proto_tree *tree, unsign
              * Check whether the QPACK decoder is blocked on QPACK encoder stream.
              */
             if (flags & NGHTTP3_QPACK_DECODE_FLAG_BLOCKED) {
-                uint64_t wicnt, ricnt;
-
                 header_data->state  = HTTP3_HD_DECODER_BLOCKED;
-                ricnt               = nghttp3_qpack_stream_context_get_ricnt(sctx);
-                wicnt               = nghttp3_qpack_decoder_get_icnt(decoder);
                 ws_debug("Early return nread=%d blocked=%" PRIu8 " ricnt=%" PRIu64 " wicnt=%" PRIu64,
-                    nread, flags, ricnt, wicnt);
+                    nread, flags, nghttp3_qpack_stream_context_get_ricnt(sctx),
+                    nghttp3_qpack_decoder_get_icnt(decoder));
                 break;
             }
 
@@ -1315,6 +1323,7 @@ decode_http3_headers(tvbuff_t *tvb, packet_info *pinfo, proto_tree *tree, unsign
             HEADER_BLOCK_ENC_ITER_INC(header_data, nread);
         }
         nghttp3_qpack_stream_context_del(sctx);
+        *packet_used += header_len;
 
         if (stream_info->from_server) {
             if (!http3_stream->response_header_data) {
@@ -1349,6 +1358,9 @@ decode_http3_headers(tvbuff_t *tvb, packet_info *pinfo, proto_tree *tree, unsign
     }
 
     if ((header_data->header_fields == NULL) || (wmem_array_get_count(header_data->header_fields) == 0)) {
+        if (header_data->header_size_exceeded) {
+            proto_tree_add_expert(tree, pinfo, &ei_http3_header_size, tvb, tvb_offset, 0);
+        }
         return tvb_offset;
     }
 
@@ -1512,7 +1524,7 @@ decode_http3_headers(tvbuff_t *tvb, packet_info *pinfo, proto_tree *tree, unsign
         /* HTTP/1.1 and HTTP/2 only add the method and path here */
         uri = http3_get_request_full_uri(pinfo, http3_stream);
         col_append_sep_fstr(pinfo->cinfo, COL_INFO, ": ", "%s %s",
-            pseudo_headers.method, uri);
+            pseudo_headers.method, uri ? uri : (pseudo_headers.path ? pseudo_headers.path : ""));
     } else if (pseudo_headers.status != NULL) {
         DISSECTOR_ASSERT(pseudo_headers.reason_phrase); /* Must be filled together with `:status' */
         /* append the status code and the reason phrase (for example, HEADERS: 200 OK) */
@@ -2148,7 +2160,7 @@ dissect_http3_frame(tvbuff_t *tvb, packet_info *pinfo, proto_tree *tree, int off
     } break;
     case HTTP3_HEADERS: {
         tvbuff_t *next_tvb = tvb_new_subset_length(tvb, offset, payload_length);
-        dissect_http3_headers(next_tvb, pinfo, ft_tree, 0, offset, stream_info, http3_stream);
+        dissect_http3_headers(next_tvb, pinfo, ft_tree, 0, 0, stream_info, http3_stream);
     } break;
     case HTTP3_CANCEL_PUSH: {
         uint64_t push_id;
@@ -2168,7 +2180,7 @@ dissect_http3_frame(tvbuff_t *tvb, packet_info *pinfo, proto_tree *tree, int off
         proto_item_append_text(ti_ft, " Push ID=%" PRIu64, push_id);
         if (payload_length > push_id_len) {
             tvbuff_t *next_tvb = tvb_new_subset_length(tvb, offset + push_id_len, payload_length - push_id_len);
-            dissect_http3_headers(next_tvb, pinfo, ft_tree, 0, offset + push_id_len, stream_info, http3_stream);
+            dissect_http3_headers(next_tvb, pinfo, ft_tree, 0, 0, stream_info, http3_stream);
         }
     } break;
     case HTTP3_GOAWAY: {

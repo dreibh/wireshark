@@ -44,6 +44,7 @@ UatDialog::UatDialog(QWidget *parent, epan_uat *uat) :
     include_parent_check_box_(NULL)
 {
     ui->setupUi(this);
+    commit_editor_on_click(ui->buttonBox);
 
     ListEditButtons::ToolTips tool_tips;
     tool_tips.add = tr("Create a new entry.");
@@ -460,6 +461,10 @@ void UatDialog::on_buttonBox_helpRequested()
 
 void UatDialog::resizeColumns()
 {
+    // Without records only the headers would set the widths
+    if (uat_model_->rowCount() == 0)
+        return;
+
     for (int i = 0; i < uat_model_->columnCount(); i++) {
         ui->uatTreeView->resizeColumnToContents(i);
     }

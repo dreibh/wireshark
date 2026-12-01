@@ -445,7 +445,7 @@ kerberos_nesting_enter(asn1_ctx_t *actx, proto_tree *tree, tvbuff_t *tvb, unsign
 	kerberos_private_data_t *private_data = kerberos_get_private_data(actx);
 
 	if (private_data->nesting >= KERBEROS_MAX_NESTING) {
-		proto_tree_add_expert(tree, actx->pinfo, &ei_kerberos_nesting, tvb, offset, -1);
+		proto_tree_add_expert_remaining(tree, actx->pinfo, &ei_kerberos_nesting, tvb, offset);
 		return false;
 	}
 	private_data->nesting++;
@@ -506,11 +506,52 @@ static kerberos_conv_t *krb5_conv_find_or_create(packet_info *pinfo)
 	return kconv;
 }
 
+/*
+ * The frames of a conversation are kept in a list sorted by frame number.
+ * Frames are normally dissected in order on the first pass, so a new
+ * entry goes at the tail. The entry of each frame is remembered in the
+ * frame's proto data, so that later passes don't have to search the
+ * list (searching from the head made a long conversation quadratic).
+ */
+#define KRB5_FRAME_PROTO_KEY 0
+
+static wmem_list_frame_t *
+krb5_conf_frame_entry(kerberos_conv_t *kconv, packet_info *pinfo,
+		      kerberos_frame_t *kf)
+{
+	wmem_list_frame_t *wf;
+
+	if (pinfo->fd->visited) {
+		return (wmem_list_frame_t *)p_get_proto_data(wmem_file_scope(),
+							     pinfo, proto_kerberos,
+							     KRB5_FRAME_PROTO_KEY);
+	}
+
+	wf = wmem_list_tail(kconv->frames);
+	if (wf == NULL ||
+	    ((kerberos_frame_t *)wmem_list_frame_data(wf))->frame <= kf->frame) {
+		wmem_list_append(kconv->frames, kf);
+		wf = wmem_list_tail(kconv->frames);
+	} else {
+		wmem_list_insert_sorted(kconv->frames, kf, krb5_frame_compare);
+		wf = wmem_list_find_custom(kconv->frames, kf, krb5_frame_compare);
+	}
+
+	/* A second message in the same frame uses the entry of the first. */
+	wmem_list_frame_t *first = (wmem_list_frame_t *)p_get_proto_data(
+		wmem_file_scope(), pinfo, proto_kerberos, KRB5_FRAME_PROTO_KEY);
+	if (first != NULL) {
+		return first;
+	}
+	p_add_proto_data(wmem_file_scope(), pinfo, proto_kerberos,
+			 KRB5_FRAME_PROTO_KEY, wf);
+	return wf;
+}
+
 static void krb5_conf_add_request(asn1_ctx_t *actx)
 {
 	kerberos_private_data_t *private_data = kerberos_get_private_data(actx);
 	packet_info *pinfo = actx->pinfo;
-	kerberos_frame_t _krqf = { .frame = 0, };
 	kerberos_frame_t *krqf = NULL;
 	wmem_list_frame_t *wf = NULL;
 	kerberos_frame_t *krpf = NULL;
@@ -531,27 +572,19 @@ static void krb5_conf_add_request(asn1_ctx_t *actx)
 		if (krqf == NULL) {
 			return;
 		}
-	} else {
-		krqf = &_krqf;
-	}
 
-	krqf->frame = pinfo->num;
-	krqf->frame_time = pinfo->abs_ts;
-	krqf->msg_type = private_data->msg_type;
+		krqf->frame = pinfo->num;
+		krqf->frame_time = pinfo->abs_ts;
+		krqf->msg_type = private_data->msg_type;
 #ifdef HAVE_KERBEROS
-	if (private_data->PA_TGS_REQ_subkey != NULL) {
-		krqf->tgs_authenticator_subkey = true;
-	}
+		if (private_data->PA_TGS_REQ_subkey != NULL) {
+			krqf->tgs_authenticator_subkey = true;
+		}
 #endif
-	krqf->srt_idx = -1;
-
-	if (!pinfo->fd->visited) {
-		wmem_list_insert_sorted(private_data->krb5_conv->frames,
-					krqf, krb5_frame_compare);
+		krqf->srt_idx = -1;
 	}
 
-	wf = wmem_list_find_custom(private_data->krb5_conv->frames,
-				   krqf, krb5_frame_compare);
+	wf = krb5_conf_frame_entry(private_data->krb5_conv, pinfo, krqf);
 	if (wf != NULL) {
 		/* The next one should be the response */
 		wf = wmem_list_frame_next(wf);
@@ -577,7 +610,6 @@ static void krb5_conf_add_response(asn1_ctx_t *actx)
 {
 	kerberos_private_data_t *private_data = kerberos_get_private_data(actx);
 	packet_info *pinfo = actx->pinfo;
-	kerberos_frame_t _krpf = { .frame = 0, };
 	kerberos_frame_t *krpf = NULL;
 	wmem_list_frame_t *wf = NULL;
 	kerberos_frame_t *krqf = NULL;
@@ -599,22 +631,14 @@ static void krb5_conf_add_response(asn1_ctx_t *actx)
 		if (krpf == NULL) {
 			return;
 		}
-	} else {
-		krpf = &_krpf;
+
+		krpf->frame = pinfo->num;
+		krpf->frame_time = pinfo->abs_ts;
+		krpf->msg_type = private_data->msg_type;
+		krpf->srt_idx = -1;
 	}
 
-	krpf->frame = pinfo->num;
-	krpf->frame_time = pinfo->abs_ts;
-	krpf->msg_type = private_data->msg_type;
-	krpf->srt_idx = -1;
-
-	if (!pinfo->fd->visited) {
-		wmem_list_insert_sorted(private_data->krb5_conv->frames,
-					krpf, krb5_frame_compare);
-	}
-
-	wf = wmem_list_find_custom(private_data->krb5_conv->frames,
-				   krpf, krb5_frame_compare);
+	wf = krb5_conf_frame_entry(private_data->krb5_conv, pinfo, krpf);
 	if (wf != NULL) {
 		/*
 		 * replace the pointer with the one allocated on
@@ -5486,41 +5510,73 @@ kerberos_keylog_parse_etype(const char *token, int *etypep)
 	return false;
 }
 
+/*
+ * The keys of a decryption secrets block are tried for every encrypted
+ * part of the same etype, so their number is limited. They are also
+ * indexed by (etype, key), so that adding a key and checking whether
+ * a key came from the block don't have to walk the list.
+ */
+#define KERBEROS_MAX_DSB_KEYS 1000
+
+static wmem_map_t *kerberos_dsb_map;
+static bool kerberos_dsb_cap_logged;
+
+static unsigned
+kerberos_dsb_key_hash(const void *k)
+{
+	const enc_key_t *ek = (const enc_key_t *)k;
+	unsigned hash = 2166136261u ^ (unsigned)ek->keytype;
+	int i;
+
+	for (i = 0; i < ek->keylength && i < KRB_MAX_KEY_LENGTH; i++) {
+		hash = (hash ^ ek->keyvalue[i]) * 16777619u;
+	}
+	return hash;
+}
+
+static gboolean
+kerberos_dsb_key_equal(const void *a, const void *b)
+{
+	const enc_key_t *ka = (const enc_key_t *)a;
+	const enc_key_t *kb = (const enc_key_t *)b;
+
+	return ka->keytype == kb->keytype && ka->keylength == kb->keylength &&
+	       ka->keylength >= 0 && ka->keylength <= KRB_MAX_KEY_LENGTH &&
+	       memcmp(ka->keyvalue, kb->keyvalue, (size_t)ka->keylength) == 0;
+}
+
+static enc_key_t *
+kerberos_dsb_lookup(int etype, const uint8_t *key, unsigned keylength)
+{
+	enc_key_t probe;
+
+	if (kerberos_dsb_map == NULL || keylength > KRB_MAX_KEY_LENGTH) {
+		return NULL;
+	}
+	memset(&probe, 0, sizeof(probe));
+	probe.keytype = etype;
+	probe.keylength = (int)keylength;
+	memcpy(probe.keyvalue, key, keylength);
+	return (enc_key_t *)wmem_map_lookup(kerberos_dsb_map, &probe);
+}
+
 static bool
 kerberos_dsb_have_key(int etype, const uint8_t *key, unsigned keylength)
 {
-	wmem_list_frame_t *frame;
-
-	if (kerberos_dsb_keys == NULL) {
-		return false;
-	}
-	for (frame = wmem_list_head(kerberos_dsb_keys); frame != NULL;
-	     frame = wmem_list_frame_next(frame)) {
-		const enc_key_t *ek = (const enc_key_t *)wmem_list_frame_data(frame);
-
-		if (ek->keytype == etype && (unsigned)ek->keylength == keylength &&
-		    memcmp(ek->keyvalue, key, keylength) == 0) {
-			return true;
-		}
-	}
-	return false;
+	return kerberos_dsb_lookup(etype, key, keylength) != NULL;
 }
 
 static bool
 kerberos_dsb_is_key(const enc_key_t *ek)
 {
-	wmem_list_frame_t *frame;
-
-	if (ek == NULL || kerberos_dsb_keys == NULL) {
+	if (ek == NULL || kerberos_dsb_map == NULL) {
 		return false;
 	}
-	for (frame = wmem_list_head(kerberos_dsb_keys); frame != NULL;
-	     frame = wmem_list_frame_next(frame)) {
-		if (wmem_list_frame_data(frame) == (void *)ek) {
-			return true;
-		}
-	}
-	return false;
+	/* Several keys can't have the same contents, so this is the one key
+	 * of the block with the contents of ek, if any. */
+	return kerberos_dsb_lookup(ek->keytype, ek->keyvalue,
+				   (ek->keylength < 0) ? KRB_MAX_KEY_LENGTH + 1 :
+				   (unsigned)ek->keylength) == ek;
 }
 
 static void
@@ -5544,9 +5600,21 @@ kerberos_keylog_add_key(int etype, const uint8_t *key, unsigned keylength)
 
 	if (kerberos_dsb_keys == NULL) {
 		kerberos_dsb_keys = wmem_list_new(wmem_file_scope());
+		kerberos_dsb_map = wmem_map_new(wmem_file_scope(),
+						kerberos_dsb_key_hash,
+						kerberos_dsb_key_equal);
+		kerberos_dsb_cap_logged = false;
 		dsb_ids = 0;
 	}
-	if (kerberos_dsb_keys == NULL) {
+	if (kerberos_dsb_keys == NULL || kerberos_dsb_map == NULL) {
+		return;
+	}
+	if (wmem_list_count(kerberos_dsb_keys) >= KERBEROS_MAX_DSB_KEYS) {
+		if (!kerberos_dsb_cap_logged) {
+			kerberos_dsb_cap_logged = true;
+			ws_info("kerberos key log: more than %d keys, ignoring the rest",
+				KERBEROS_MAX_DSB_KEYS);
+		}
 		return;
 	}
 
@@ -5562,6 +5630,7 @@ kerberos_keylog_add_key(int etype, const uint8_t *key, unsigned keylength)
 	new_key->next = (enc_key_t *)keytab_get_enc_key_list();
 	keytab_set_enc_key_list(new_key);
 	wmem_list_append(kerberos_dsb_keys, new_key);
+	wmem_map_insert(kerberos_dsb_map, new_key, new_key);
 	kerberos_dsb_decrypt = true;
 }
 
@@ -5706,6 +5775,8 @@ kerberos_secrets_cleanup(void)
 	keytab_set_enc_key_list(head);
 
 	kerberos_dsb_keys = NULL;
+	kerberos_dsb_map = NULL;
+	kerberos_dsb_cap_logged = false;
 	kerberos_dsb_decrypt = false;
 }
 

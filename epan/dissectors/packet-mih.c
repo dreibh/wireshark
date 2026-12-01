@@ -933,7 +933,7 @@ static const value_string typevaluenames[] = {
 {0, NULL}
 };
 
-static int16_t dissect_mih_list(tvbuff_t *tvb, int16_t offset, proto_tree *tlv_tree, int16_t (*base_dissect)(tvbuff_t *tvb, int16_t offset, proto_tree *tlv_tree))
+static unsigned dissect_mih_list(tvbuff_t *tvb, unsigned offset, proto_tree *tlv_tree, unsigned (*base_dissect)(tvbuff_t *tvb, unsigned offset, proto_tree *tlv_tree))
 {
         uint8_t i = 0;
         uint8_t list_len = tvb_get_uint8(tvb, offset);
@@ -943,32 +943,32 @@ static int16_t dissect_mih_list(tvbuff_t *tvb, int16_t offset, proto_tree *tlv_t
         return (offset);
 }
 
-static int16_t dissect_ip_addr(tvbuff_t *tvb, int16_t offset, proto_tree *tlv_tree)
+static unsigned dissect_ip_addr(tvbuff_t *tvb, unsigned offset, proto_tree *tlv_tree)
 {
         uint16_t addr_type = tvb_get_ntohs(tvb, offset);
         uint8_t len = 0;
         if(addr_type == 1 )
         {
                 /*IPv4 Addr*/
-                len = tvb_get_uint8(tvb, offset + 3);
-                proto_tree_add_item(tlv_tree, hf_ipv4_addr, tvb, offset+2, len, ENC_BIG_ENDIAN);
+                len = tvb_get_uint8(tvb, offset + 2);
+                proto_tree_add_item(tlv_tree, hf_ipv4_addr, tvb, offset+3, len, ENC_BIG_ENDIAN);
                 return (offset+3+len);
         }
         if(addr_type == 2)
         {
                 /*IPv6 Addr*/
-                len = tvb_get_uint8(tvb, offset + 3);
-                proto_tree_add_item(tlv_tree,hf_ipv6_addr, tvb, offset+2, len, ENC_NA);
+                len = tvb_get_uint8(tvb, offset + 2);
+                proto_tree_add_item(tlv_tree,hf_ipv6_addr, tvb, offset+3, len, ENC_NA);
                 return (offset+3+len);
         }
         else
         {
-                len = tvb_get_uint8(tvb, offset + 3);
+                len = tvb_get_uint8(tvb, offset + 2);
                 return (offset+3+len);
         }
 }
 
-static int16_t dissect_qos_val(tvbuff_t *tvb, int16_t offset, proto_tree *tlv_tree)
+static unsigned dissect_qos_val(tvbuff_t *tvb, unsigned offset, proto_tree *tlv_tree)
 {
         proto_tree_add_item(tlv_tree, hf_cos_id, tvb, offset, 1, ENC_BIG_ENDIAN);
         offset++ ;
@@ -977,7 +977,7 @@ static int16_t dissect_qos_val(tvbuff_t *tvb, int16_t offset, proto_tree *tlv_tr
         return (offset);
 }
 
-static int16_t dissect_link_addr(tvbuff_t *tvb, int16_t offset, proto_tree *tlv_tree )
+static unsigned dissect_link_addr(tvbuff_t *tvb, unsigned offset, proto_tree *tlv_tree )
 {
         uint8_t link_addr_choice = tvb_get_uint8(tvb, offset);
         uint8_t len = 0;
@@ -1019,7 +1019,7 @@ static int16_t dissect_link_addr(tvbuff_t *tvb, int16_t offset, proto_tree *tlv_
         return offset;
 }
 
-static int16_t dissect_tsp_container(tvbuff_t *tvb, int16_t offset, proto_tree *tlv_tree)
+static unsigned dissect_tsp_container(tvbuff_t *tvb, unsigned offset, proto_tree *tlv_tree)
 {
         uint8_t len = 0;
         if(tvb_get_uint8(tvb, offset) == 1)
@@ -1037,7 +1037,7 @@ static int16_t dissect_tsp_container(tvbuff_t *tvb, int16_t offset, proto_tree *
                 return (offset + 1);
 }
 
-static int16_t dissect_iq_rdf_data(tvbuff_t *tvb, int16_t offset, proto_tree *tlv_tree)
+static unsigned dissect_iq_rdf_data(tvbuff_t *tvb, unsigned offset, proto_tree *tlv_tree)
 {
         uint8_t len = 0;
         if(tvb_get_uint8(tvb, offset))
@@ -1052,7 +1052,7 @@ static int16_t dissect_iq_rdf_data(tvbuff_t *tvb, int16_t offset, proto_tree *tl
         return (offset+len+1);
 }
 
-static int16_t dissect_qos_list(tvbuff_t *tvb, int16_t offset, proto_tree *tlv_tree)
+static unsigned dissect_qos_list(tvbuff_t *tvb, unsigned offset, proto_tree *tlv_tree)
 {
         proto_tree *subtree;
 
@@ -1071,7 +1071,7 @@ static int16_t dissect_qos_list(tvbuff_t *tvb, int16_t offset, proto_tree *tlv_t
         return (offset);
 }
 
-static int16_t dissect_dev_states(tvbuff_t *tvb, int16_t offset, proto_tree *tlv_tree)
+static unsigned dissect_dev_states(tvbuff_t *tvb, unsigned offset, proto_tree *tlv_tree)
 {
         uint8_t len = 0;
         proto_item *item;
@@ -1097,7 +1097,7 @@ static int16_t dissect_dev_states(tvbuff_t *tvb, int16_t offset, proto_tree *tlv
         }
 }
 
-static int16_t dissect_net_type(tvbuff_t *tvb, int16_t offset, proto_tree *tlv_tree)
+static unsigned dissect_net_type(tvbuff_t *tvb, unsigned offset, proto_tree *tlv_tree)
 {
         uint8_t len = 0;
         uint8_t type = 0;
@@ -1152,14 +1152,14 @@ static int16_t dissect_net_type(tvbuff_t *tvb, int16_t offset, proto_tree *tlv_t
         return (offset);
 }
 
-static int16_t dissect_net_type_addr(tvbuff_t *tvb, int16_t offset, proto_tree *tlv_tree)
+static unsigned dissect_net_type_addr(tvbuff_t *tvb, unsigned offset, proto_tree *tlv_tree)
 {
         offset = dissect_net_type(tvb, offset, tlv_tree);
         offset = dissect_link_addr(tvb, offset, tlv_tree);
         return (offset) ;
 }
 
-static int16_t dissect_mbb_ho_supp(tvbuff_t *tvb, int16_t offset, proto_tree *tlv_tree)
+static unsigned dissect_mbb_ho_supp(tvbuff_t *tvb, unsigned offset, proto_tree *tlv_tree)
 {
         offset = dissect_net_type(tvb, offset, tlv_tree);
         offset = dissect_net_type(tvb, offset, tlv_tree);
@@ -1168,7 +1168,7 @@ static int16_t dissect_mbb_ho_supp(tvbuff_t *tvb, int16_t offset, proto_tree *tl
         return (offset);
 }
 
-static int16_t dissect_tgt_net_info(tvbuff_t *tvb, int16_t offset, proto_tree *tlv_tree)
+static unsigned dissect_tgt_net_info(tvbuff_t *tvb, unsigned offset, proto_tree *tlv_tree)
 {
         uint8_t len = 0;
         if(!tvb_get_uint8(tvb, offset))
@@ -1198,10 +1198,10 @@ static int16_t dissect_tgt_net_info(tvbuff_t *tvb, int16_t offset, proto_tree *t
         }
 }
 
-static int16_t dissect_link_id(tvbuff_t *tvb, int16_t offset, proto_tree *tlv_tree)
+static unsigned dissect_link_id(tvbuff_t *tvb, unsigned offset, proto_tree *tlv_tree)
 {
 
-        int16_t next_offset = 0;
+        unsigned next_offset = 0;
 
         /*LINK_TYPE*/
         proto_tree_add_item(tlv_tree, hf_link_type, tvb, offset, 1, ENC_BIG_ENDIAN);
@@ -1209,14 +1209,14 @@ static int16_t dissect_link_id(tvbuff_t *tvb, int16_t offset, proto_tree *tlv_tr
         return (next_offset);
 }
 
-static int16_t dissect_link_poa(tvbuff_t *tvb, int16_t offset, proto_tree *tlv_tree)
+static unsigned dissect_link_poa(tvbuff_t *tvb, unsigned offset, proto_tree *tlv_tree)
 {
         offset = dissect_link_id(tvb, offset, tlv_tree);
         offset = dissect_mih_list(tvb, offset, tlv_tree, dissect_link_addr);
         return (offset);
 }
 
-static int16_t dissect_rq_result(tvbuff_t *tvb, int16_t offset, proto_tree *tlv_tree)
+static unsigned dissect_rq_result(tvbuff_t *tvb, unsigned offset, proto_tree *tlv_tree)
 {
         proto_tree *subtree;
         subtree = proto_tree_add_subtree(tlv_tree, tvb, offset, 1, ett_list_prefer_link, NULL, "List of preferred links");
@@ -1270,7 +1270,7 @@ static int16_t dissect_rq_result(tvbuff_t *tvb, int16_t offset, proto_tree *tlv_
         return (offset+1);
 }
 
-static int16_t dissect_link_det_info(tvbuff_t *tvb, int16_t offset, proto_tree *tlv_tree)
+static unsigned dissect_link_det_info(tvbuff_t *tvb, unsigned offset, proto_tree *tlv_tree)
 {
         uint8_t len = 0;
         offset = dissect_link_id(tvb, offset, tlv_tree);
@@ -1303,7 +1303,7 @@ static int16_t dissect_link_det_info(tvbuff_t *tvb, int16_t offset, proto_tree *
         return (offset);
 }
 
-static int16_t dissect_link_scan_rsp(tvbuff_t *tvb, int16_t offset, proto_tree *tlv_tree)
+static unsigned dissect_link_scan_rsp(tvbuff_t *tvb, unsigned offset, proto_tree *tlv_tree)
 {
         uint8_t len = 0;
         offset = dissect_link_addr(tvb, offset, tlv_tree);
@@ -1317,7 +1317,7 @@ static int16_t dissect_link_scan_rsp(tvbuff_t *tvb, int16_t offset, proto_tree *
         return offset+2;
 }
 
-static int16_t dissect_link_action_rsp(tvbuff_t *tvb, int16_t offset, proto_tree *tlv_tree)
+static unsigned dissect_link_action_rsp(tvbuff_t *tvb, unsigned offset, proto_tree *tlv_tree)
 {
         offset = dissect_link_id(tvb, offset, tlv_tree);
         proto_tree_add_item(tlv_tree, hf_link_ac_result, tvb, offset, 1, ENC_BIG_ENDIAN);
@@ -1332,7 +1332,7 @@ static int16_t dissect_link_action_rsp(tvbuff_t *tvb, int16_t offset, proto_tree
 
 }
 
-static int16_t dissect_link_action_req(tvbuff_t *tvb, int16_t offset, proto_tree *tlv_tree)
+static unsigned dissect_link_action_req(tvbuff_t *tvb, unsigned offset, proto_tree *tlv_tree)
 {
         offset = dissect_link_id(tvb, offset, tlv_tree);
         if(tvb_get_uint8(tvb, offset))
@@ -1351,7 +1351,7 @@ static int16_t dissect_link_action_req(tvbuff_t *tvb, int16_t offset, proto_tree
         return (offset+2);
 }
 
-static int16_t dissect_link_states_rsp(tvbuff_t *tvb, int16_t offset, proto_tree *tlv_tree)
+static unsigned dissect_link_states_rsp(tvbuff_t *tvb, unsigned offset, proto_tree *tlv_tree)
 {
         if(!tvb_get_uint8(tvb, offset))
         {
@@ -1366,7 +1366,7 @@ static int16_t dissect_link_states_rsp(tvbuff_t *tvb, int16_t offset, proto_tree
         return (offset);
 }
 
-static int16_t dissect_link_param_type(tvbuff_t *tvb, int16_t offset, proto_tree *tlv_tree)
+static unsigned dissect_link_param_type(tvbuff_t *tvb, unsigned offset, proto_tree *tlv_tree)
 {
         uint8_t type = tvb_get_uint8(tvb, offset);
         offset++;
@@ -1425,7 +1425,7 @@ static int16_t dissect_link_param_type(tvbuff_t *tvb, int16_t offset, proto_tree
         return (offset+1);
 }
 
-static void dissect_link_status_req(tvbuff_t *tvb, int16_t offset, proto_tree *tlv_tree)
+static void dissect_link_status_req(tvbuff_t *tvb, unsigned offset, proto_tree *tlv_tree)
 {
         proto_tree *subtree;
 
@@ -1457,7 +1457,7 @@ static void dissect_link_status_req(tvbuff_t *tvb, int16_t offset, proto_tree *t
                 proto_tree_add_item(subtree, hf_num_queue, tvb, offset, 1, ENC_BIG_ENDIAN);
 }
 
-static int16_t dissect_link_cfg_status(tvbuff_t *tvb, int16_t offset, proto_tree *tlv_tree)
+static unsigned dissect_link_cfg_status(tvbuff_t *tvb, unsigned offset, proto_tree *tlv_tree)
 {
         offset = dissect_link_param_type(tvb, offset, tlv_tree);
         proto_tree_add_item(tlv_tree, hf_threshold_val, tvb, offset, 2, ENC_BIG_ENDIAN);
@@ -1468,7 +1468,7 @@ static int16_t dissect_link_cfg_status(tvbuff_t *tvb, int16_t offset, proto_tree
         return (offset+1);
 }
 
-static int16_t dissect_link_param(tvbuff_t *tvb, int16_t offset, proto_tree *tlv_tree)
+static unsigned dissect_link_param(tvbuff_t *tvb, unsigned offset, proto_tree *tlv_tree)
 {
         /*LINK_PARAM_TYPE*/
         offset = dissect_link_param_type(tvb, offset, tlv_tree);
@@ -1515,7 +1515,7 @@ static int16_t dissect_link_param(tvbuff_t *tvb, int16_t offset, proto_tree *tlv
         return offset;
 }
 
-static int16_t dissect_link_param_rpt(tvbuff_t *tvb, int16_t offset, proto_tree *tlv_tree)
+static unsigned dissect_link_param_rpt(tvbuff_t *tvb, unsigned offset, proto_tree *tlv_tree)
 {
         /*LINK_PARAM*/
         offset = dissect_link_param(tvb, offset, tlv_tree);
@@ -1532,7 +1532,7 @@ static int16_t dissect_link_param_rpt(tvbuff_t *tvb, int16_t offset, proto_tree 
                 return (offset+1);
 }
 
-static int16_t dissect_link_desc_rsp(tvbuff_t *tvb, int16_t offset, proto_tree *tlv_tree)
+static unsigned dissect_link_desc_rsp(tvbuff_t *tvb, unsigned offset, proto_tree *tlv_tree)
 {
         if(!tvb_get_uint8(tvb, offset))
                 proto_tree_add_item(tlv_tree, hf_num_cos, tvb, offset+1, 1, ENC_BIG_ENDIAN);
@@ -1541,7 +1541,7 @@ static int16_t dissect_link_desc_rsp(tvbuff_t *tvb, int16_t offset, proto_tree *
         return (offset+2);
 }
 
-static int16_t dissect_status_list(tvbuff_t *tvb, int16_t offset, proto_tree *tlv_tree)
+static unsigned dissect_status_list(tvbuff_t *tvb, unsigned offset, proto_tree *tlv_tree)
 {
         /*LINK_ID*/
         offset = dissect_link_id(tvb, offset, tlv_tree);
@@ -1557,7 +1557,7 @@ static int16_t dissect_status_list(tvbuff_t *tvb, int16_t offset, proto_tree *tl
         return offset;
 }
 
-static int16_t dissect_link_det_cfg(tvbuff_t *tvb, int16_t offset, proto_tree *tlv_tree)
+static unsigned dissect_link_det_cfg(tvbuff_t *tvb, unsigned offset, proto_tree *tlv_tree)
 {
         uint8_t len = 0;
         if(tvb_get_uint8(tvb, offset))
@@ -1584,7 +1584,7 @@ static int16_t dissect_link_det_cfg(tvbuff_t *tvb, int16_t offset, proto_tree *t
         return (offset+1);
 }
 
-static int16_t dissect_link_cfg_param(tvbuff_t *tvb, int16_t offset, proto_tree *tlv_tree)
+static unsigned dissect_link_cfg_param(tvbuff_t *tvb, unsigned offset, proto_tree *tlv_tree)
 {
         offset = dissect_link_param_type(tvb, offset, tlv_tree);
         if(tvb_get_uint8(tvb, offset))
@@ -1601,19 +1601,20 @@ static int16_t dissect_link_cfg_param(tvbuff_t *tvb, int16_t offset, proto_tree 
         return (offset+1) ;
 }
 
-static int16_t dissect_mih_evt_cfg_info(tvbuff_t *tvb, int16_t offset, proto_tree *tlv_tree)
+static unsigned dissect_mih_evt_cfg_info(tvbuff_t *tvb, unsigned offset, proto_tree *tlv_tree)
 {
         offset = dissect_mih_list(tvb, offset, tlv_tree, dissect_link_det_cfg);
         offset = dissect_mih_list(tvb, offset, tlv_tree, dissect_link_cfg_param);
         return offset;
 }
 
-static void dissect_mih_tlv(tvbuff_t *tvb,int offset, proto_tree *tlv_tree, uint8_t type, uint32_t length)
+static void dissect_mih_tlv(tvbuff_t *tvb, unsigned offset, proto_tree *tlv_tree, uint8_t type, uint32_t length)
 {
 
         uint8_t mihf_id_len = 0;
         char mihf_id_first_char = 0;
         uint8_t i = 0;
+        uint8_t count;
         uint8_t len = 0;
 
         tvbuff_t *volatile tvb_mihf_id = NULL;
@@ -1898,11 +1899,13 @@ static void dissect_mih_tlv(tvbuff_t *tvb,int offset, proto_tree *tlv_tree, uint
 
                 case IQ_RDF_SCHM_LIST :
                         /*IQ_RDF_SCHM*/
-                        for(i=0; i < tvb_get_uint8(tvb, offset); i++)
+                        count = tvb_get_uint8(tvb, offset);
+                        offset++;
+                        for(i=0; i < count; i++)
                         {
-                                len = tvb_get_uint8(tvb, offset+1);
-                                proto_tree_add_item(tlv_tree, hf_rdf_sch, tvb, offset+2, len, ENC_ASCII);
-                                offset += len;
+                                len = tvb_get_uint8(tvb, offset);
+                                proto_tree_add_item(tlv_tree, hf_rdf_sch, tvb, offset+1, len, ENC_ASCII);
+                                offset += 1 + len;
                         }
                         break;
 
@@ -1918,11 +1921,13 @@ static void dissect_mih_tlv(tvbuff_t *tvb,int offset, proto_tree *tlv_tree, uint
 
                 case IR_SCHM_URL_LIST :
                         /*IR_SCHM_URL*/
-                        for(i=0; i < tvb_get_uint8(tvb, offset); i++)
+                        count = tvb_get_uint8(tvb, offset);
+                        offset++;
+                        for(i=0; i < count; i++)
                         {
-                                len = tvb_get_uint8(tvb, offset+1);
-                                proto_tree_add_item(tlv_tree, hf_rdf_sch_url, tvb, offset+2, len, ENC_ASCII);
-                                offset += len;
+                                len = tvb_get_uint8(tvb, offset);
+                                proto_tree_add_item(tlv_tree, hf_rdf_sch_url, tvb, offset+1, len, ENC_ASCII);
+                                offset += 1 + len;
                         }
                         break;
 
@@ -2162,11 +2167,12 @@ static int dissect_mih(tvbuff_t *tvb, packet_info *pinfo, proto_tree *tree, void
                 if(len <= (uint64_t)payload_length)
                 {
                         /*for type...*/
+                        type = tvb_get_uint8(tvb, offset);
                         tlv_tree = proto_tree_add_subtree_format(mih_tree, tvb, offset, 1 + len_of_len + (uint32_t)len, ett_tlv, NULL,
                                                 "MIH TLV : %s", val_to_str_const(tvb_get_uint8(tvb, offset), typevaluenames, "UNKNOWN"));
                         if(tlv_tree)
                         {
-                                proto_tree_add_item_ret_uint8(tlv_tree, hf_mih_type, tvb, offset, 1, ENC_BIG_ENDIAN, &type);
+                                proto_tree_add_item(tlv_tree, hf_mih_type, tvb, offset, 1, ENC_BIG_ENDIAN);
 
                                 /*for length...*/
                                 if(len_of_len == 1)
