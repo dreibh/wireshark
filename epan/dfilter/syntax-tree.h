@@ -120,6 +120,7 @@ typedef struct stnode {
     char     *repr_debug;   /**< Internal debug representation of this node */
     df_loc_t  location;     /**< Source location (offset/length) of this node in the filter string */
     uint16_t  flags;        /**< Bitmask of STFLAG_* flags (e.g., STFLAG_UNPARSED) */
+    unsigned  depth;        /**< Height of the subtree rooted at this node, 1 for a leaf, as built by the parser */
 } stnode_t;
 
 
@@ -131,6 +132,7 @@ typedef enum {
     STNODE_OP_NOT,           /**< Logical NOT */
     STNODE_OP_AND,           /**< Logical AND */
     STNODE_OP_OR,            /**< Logical OR */
+    STNODE_OP_XOR,           /**< Logical exclusive OR */
     STNODE_OP_ALL_EQ,        /**< All-quantified equality (all values ==) */
     STNODE_OP_ANY_EQ,        /**< Any-quantified equality (any value ==) */
     STNODE_OP_ALL_NE,        /**< All-quantified inequality (all values !=) */
@@ -455,6 +457,31 @@ stnode_set_flags(stnode_t *node, uint16_t flags);
  */
 void
 stnode_merge_location(stnode_t *dst, stnode_t *n1, stnode_t *n2);
+
+/**
+ * @brief Get the height of the subtree rooted at a node.
+ *
+ * This is 1 for a leaf. It is kept up to date while the parser builds
+ * the tree, so that the parser can reject trees too deep for the
+ * recursive functions that walk them; later changes to the tree don't
+ * update it.
+ *
+ * @param node Pointer to the syntax tree node.
+ * @return The height of the subtree.
+ */
+unsigned
+stnode_depth(const stnode_t *node);
+
+/**
+ * @brief Update a node's depth for a child node.
+ *
+ * Make the node at least one deeper than the child.
+ *
+ * @param node Pointer to the parent syntax tree node.
+ * @param child Pointer to the child node, or NULL (which is ignored).
+ */
+void
+stnode_update_depth(stnode_t *node, const stnode_t *child);
 
 /**
  * @brief Convert a syntax tree node to a string representation.

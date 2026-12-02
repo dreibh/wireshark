@@ -36,6 +36,17 @@ resolve_unparsed(dfsyntax_t *dfs, stnode_t *node);
         dfilter_fail(dfs, DF_ERROR_GENERIC, stnode_location(node), __VA_ARGS__); \
     } while (0)
 
+/* Fail if a node we just built makes the tree too deep for the recursive
+ * functions that walk it (including stnode_dup() and stnode_free() in the
+ * parser itself). Check every node with children as we build it. */
+#define CHECK_DEPTH(dfs, node) \
+    do { \
+        if (stnode_depth(node) > DFILTER_MAX_DEPTH) { \
+            FAIL(dfs, node, "Filter expression is nested too deeply (more than %u levels).", \
+                (unsigned)DFILTER_MAX_DEPTH); \
+        } \
+    } while (0)
+
 DIAG_OFF_LEMON()
 } /* end of %include */
 
@@ -80,6 +91,20 @@ any "error" symbols are shifted, if possible. */
     FAIL(dfs, TOKEN, "\"%s\" was unexpected in this context.", stnode_token(TOKEN));
 }
 
+/* This is called if the parser's stack (YYSTACKDEPTH entries) overflows,
+ * e.g. with deeply nested parentheses or function calls. The parser
+ * has emptied its stack, and would otherwise carry on parsing the rest
+ * of the filter as if it were at the start. It also drops the token it
+ * was given without calling the destructor, so free that (it's the
+ * token the scanner just returned). */
+%stack_overflow {
+    if (dfs->lval) {
+        stnode_free(dfs->lval);
+        dfs->lval = NULL;
+    }
+    dfilter_fail(dfs, DF_ERROR_GENERIC, DFILTER_LOC_EMPTY, "Filter expression is nested too deeply.");
+}
+
 /* ----------------- The grammar -------------- */
 
 /* Associativity */
@@ -107,6 +132,7 @@ expr(X) ::= expr(Y) TEST_AND(T) expr(Z).
     X = T;
     sttype_oper_set2(X, STNODE_OP_AND, Y, Z);
     stnode_merge_location(X, Y, Z);
+    CHECK_DEPTH(dfs, X);
 }
 
 expr(X) ::= expr(Y) TEST_OR(T) expr(Z).
@@ -114,25 +140,15 @@ expr(X) ::= expr(Y) TEST_OR(T) expr(Z).
     X = T;
     sttype_oper_set2(X, STNODE_OP_OR, Y, Z);
     stnode_merge_location(X, Y, Z);
+    CHECK_DEPTH(dfs, X);
 }
 
-expr(X) ::= expr(Y) TEST_XOR expr(Z).
+expr(X) ::= expr(Y) TEST_XOR(T) expr(Z).
 {
-    /* If we cared, we could check the XOR token and make all the derived
-     * tokens consistently either symbols or words. */
-
-    stnode_t *A = stnode_new(STTYPE_TEST, NULL, NULL, DFILTER_LOC_EMPTY);
-    sttype_oper_set2(A, STNODE_OP_OR, stnode_dup(Y), stnode_dup(Z));
-
-    stnode_t *B = stnode_new(STTYPE_TEST, NULL, NULL, DFILTER_LOC_EMPTY);
-    sttype_oper_set2(B, STNODE_OP_AND, Y, Z);
-
-    stnode_t *C = stnode_new(STTYPE_TEST, NULL, NULL, DFILTER_LOC_EMPTY);
-    sttype_oper_set1(C, STNODE_OP_NOT, B);
-
-    X = stnode_new_empty(STTYPE_TEST);
-    sttype_oper_set2(X, STNODE_OP_AND, A, C);
+    X = T;
+    sttype_oper_set2(X, STNODE_OP_XOR, Y, Z);
     stnode_merge_location(X, Y, Z);
+    CHECK_DEPTH(dfs, X);
 }
 
 expr(X) ::= TEST_NOT(T) expr(Y).
@@ -140,6 +156,7 @@ expr(X) ::= TEST_NOT(T) expr(Y).
     X = T;
     sttype_oper_set1(X, STNODE_OP_NOT, Y);
     stnode_merge_location(X, T, Y);
+    CHECK_DEPTH(dfs, X);
 }
 
 /* Any expression inside parens is simply that expression */
@@ -275,6 +292,7 @@ arithmetic_expr(T) ::= MINUS(M) arithmetic_expr(N). [UNARY_MINUS]
     T = M;
     sttype_oper_set1(T, STNODE_OP_UNARY_MINUS, N);
     stnode_merge_location(T, M, N);
+    CHECK_DEPTH(dfs, T);
 }
 
 arithmetic_expr(T) ::= arithmetic_expr(F) BITWISE_AND(O) arithmetic_expr(M).
@@ -282,6 +300,7 @@ arithmetic_expr(T) ::= arithmetic_expr(F) BITWISE_AND(O) arithmetic_expr(M).
     T = O;
     sttype_oper_set2(T, STNODE_OP_BITWISE_AND, F, M);
     stnode_merge_location(T, F, M);
+    CHECK_DEPTH(dfs, T);
 }
 
 arithmetic_expr(T) ::= arithmetic_expr(F) PLUS(O) arithmetic_expr(M).
@@ -289,6 +308,7 @@ arithmetic_expr(T) ::= arithmetic_expr(F) PLUS(O) arithmetic_expr(M).
     T = O;
     sttype_oper_set2(T, STNODE_OP_ADD, F, M);
     stnode_merge_location(T, F, M);
+    CHECK_DEPTH(dfs, T);
 }
 
 arithmetic_expr(T) ::= arithmetic_expr(F) MINUS(O) arithmetic_expr(M).
@@ -296,6 +316,7 @@ arithmetic_expr(T) ::= arithmetic_expr(F) MINUS(O) arithmetic_expr(M).
     T = O;
     sttype_oper_set2(T, STNODE_OP_SUBTRACT, F, M);
     stnode_merge_location(T, F, M);
+    CHECK_DEPTH(dfs, T);
 }
 
 arithmetic_expr(T) ::= arithmetic_expr(F) STAR(O) arithmetic_expr(M).
@@ -303,6 +324,7 @@ arithmetic_expr(T) ::= arithmetic_expr(F) STAR(O) arithmetic_expr(M).
     T = O;
     sttype_oper_set2(T, STNODE_OP_MULTIPLY, F, M);
     stnode_merge_location(T, F, M);
+    CHECK_DEPTH(dfs, T);
 }
 
 arithmetic_expr(T) ::= arithmetic_expr(F) RSLASH(O) arithmetic_expr(M).
@@ -310,6 +332,7 @@ arithmetic_expr(T) ::= arithmetic_expr(F) RSLASH(O) arithmetic_expr(M).
     T = O;
     sttype_oper_set2(T, STNODE_OP_DIVIDE, F, M);
     stnode_merge_location(T, F, M);
+    CHECK_DEPTH(dfs, T);
 }
 
 arithmetic_expr(T) ::= arithmetic_expr(F) PERCENT(O) arithmetic_expr(M).
@@ -317,6 +340,7 @@ arithmetic_expr(T) ::= arithmetic_expr(F) PERCENT(O) arithmetic_expr(M).
     T = O;
     sttype_oper_set2(T, STNODE_OP_MODULO, F, M);
     stnode_merge_location(T, F, M);
+    CHECK_DEPTH(dfs, T);
 }
 
 arithmetic_expr(T) ::= LBRACE(L) arithmetic_expr(F) RBRACE(R).
@@ -381,6 +405,7 @@ comparison_test(T) ::= arithmetic_expr(E) cmp_op(O) arithmetic_expr(F).
     T = O;
     sttype_oper_set2_args(O, E, F);
     stnode_merge_location(T, E, F);
+    CHECK_DEPTH(dfs, T);
 }
 
 /* 'a == b == c' or 'a < b <= c <= d < e' */
@@ -399,6 +424,7 @@ comparison_test(T) ::= arithmetic_expr(E) cmp_op(O) comparison_test(R).
     T = stnode_new_empty(STTYPE_TEST);
     sttype_oper_set2(T, STNODE_OP_AND, L, R);
     stnode_merge_location(T, E, R);
+    CHECK_DEPTH(dfs, T);
 }
 
 relation_test(T) ::= comparison_test(C).    { T = C; }
@@ -408,6 +434,7 @@ relation_test(T) ::= entity(E) TEST_CONTAINS(L) entity(F).
     T = L;
     sttype_oper_set2(T, STNODE_OP_CONTAINS, E, F);
     stnode_merge_location(T, E, F);
+    CHECK_DEPTH(dfs, T);
 }
 
 relation_test(T) ::= entity(E) TEST_MATCHES(L) entity(F).
@@ -415,6 +442,7 @@ relation_test(T) ::= entity(E) TEST_MATCHES(L) entity(F).
     T = L;
     sttype_oper_set2(T, STNODE_OP_MATCHES, E, F);
     stnode_merge_location(T, E, F);
+    CHECK_DEPTH(dfs, T);
 }
 
 relation_test(T) ::= entity(E) TEST_IN(O) set(S).
@@ -422,6 +450,7 @@ relation_test(T) ::= entity(E) TEST_IN(O) set(S).
     T = O;
     sttype_oper_set2(T, STNODE_OP_IN, E, S);
     stnode_merge_location(T, E, S);
+    CHECK_DEPTH(dfs, T);
 }
 
 relation_test(T) ::= entity(E) TEST_NOT TEST_IN set(S).
@@ -431,6 +460,7 @@ relation_test(T) ::= entity(E) TEST_NOT TEST_IN set(S).
     T = stnode_new_empty(STTYPE_TEST);
     sttype_oper_set2(T, STNODE_OP_NOT_IN, E, S);
     stnode_merge_location(T, E, S);
+    CHECK_DEPTH(dfs, T);
 }
 
 relation(R) ::= relation_test(T).   { R = T; }
@@ -478,9 +508,15 @@ set_list(L) ::= set_list(P) COMMA set_element_list(N).
 set(S) ::= LBRACE(LB) set_list(L) RBRACE(RB).
 {
     S = stnode_new(STTYPE_SET, L, NULL, DFILTER_LOC_EMPTY);
+    /* The list has a pair of nodes for each element, the second NULL
+     * unless the element is a range. */
+    for (GSList *l = L; l != NULL; l = l->next) {
+        stnode_update_depth(S, l->data);
+    }
     stnode_merge_location(S, LB, RB);
     stnode_free(LB);
     stnode_free(RB);
+    CHECK_DEPTH(dfs, S);
 }
 
 /* Slices */
@@ -489,6 +525,7 @@ slice(R) ::= entity(E) LBRACKET range_node_list(L) RBRACKET.
 {
     R = stnode_new(STTYPE_SLICE, NULL, NULL, DFILTER_LOC_EMPTY);
     sttype_slice_set(R, E, L);
+    CHECK_DEPTH(dfs, R);
 
     /* Delete the list, but not the drange_nodes that
      * the list contains. */
@@ -543,6 +580,7 @@ function(F) ::= IDENTIFIER(U) LPAREN func_params_list(P) RPAREN(R).
     sttype_function_set_params(F, P);
     stnode_merge_location(F, U, R);
     stnode_free(R);
+    CHECK_DEPTH(dfs, F);
 }
 
 /* A function can have zero parameters. */

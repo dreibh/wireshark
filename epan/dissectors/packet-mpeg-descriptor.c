@@ -12,6 +12,9 @@
 #include "config.h"
 
 #include <epan/packet.h>
+#include <epan/expert.h>
+#include <epan/exceptions.h>
+#include <epan/proto_data.h>
 #include <epan/dvb_chartbl.h>
 #include <epan/tfs.h>
 #include <epan/unit_strings.h>
@@ -23,6 +26,10 @@
 void proto_register_mpeg_descriptor(void);
 
 static int proto_mpeg_descriptor;
+
+static expert_field ei_mpeg_descr_nesting;
+
+#define MPEG_DESCR_MAX_NESTING 16
 static int hf_mpeg_descriptor_tag;
 static int hf_mpeg_descriptor_length;
 static int hf_mpeg_descriptor_data;
@@ -4068,7 +4075,7 @@ proto_mpeg_descriptor_dissect_nordig_lcd_v2(tvbuff_t *tvb, unsigned offset, unsi
         cnt    -= 1;
 
         descriptor_length = MIN(descriptor_length, cnt);
-        while (descriptor_length > 0) {
+        while (descriptor_length >= 4) {
             uint16_t svc_id;
             proto_tree * svc_tree;
 
@@ -4091,7 +4098,10 @@ proto_mpeg_descriptor_dissect_nordig_lcd_v2(tvbuff_t *tvb, unsigned offset, unsi
             cnt    -= 2;
             descriptor_length -= 2;
         }
-
+        /* Skip a trailing partial service entry (an odd or short length)
+         * so the next channel list starts where the descriptor says. */
+        offset += descriptor_length;
+        cnt    -= descriptor_length;
     }
 }
 
@@ -4287,18 +4297,46 @@ proto_mpeg_descriptor_dissect_rcs_content(tvbuff_t *tvb, unsigned offset, unsign
  * descriptors. Their semantics are intentionally not further constrained by
  * ST 2038, so use the common descriptor-loop dissector.
  *
- * Recursion through the common descriptor parser is bounded: the enclosing
- * descriptor length is one octet and every nested descriptor consumes at
- * least its tag and length octets.
+ * Recursion through the common descriptor parser is bounded: the nested
+ * descriptors are dissected in a subset of the enclosing descriptor
+ * payload, so a nested descriptor cannot be longer than its parent, and
+ * the nesting is limited to MPEG_DESCR_MAX_NESTING levels.
  */
+static void
+// NOLINTNEXTLINE(misc-no-recursion)
+st2038_nested_loop(tvbuff_t *tvb, packet_info *pinfo, unsigned len,
+        proto_tree *tree, unsigned depth)
+{
+    /* The depth is restored even if a nested descriptor throws, as the
+     * caller (e.g. MP2T) may go on dissecting the same frame. */
+    p_set_proto_depth(pinfo, proto_mpeg_descriptor, depth + 1);
+    TRY {
+        proto_mpeg_descriptor_loop_dissect(tvb, pinfo, 0, len, tree);
+    }
+    FINALLY {
+        p_set_proto_depth(pinfo, proto_mpeg_descriptor, depth);
+    }
+    ENDTRY;
+}
+
 static void
 // NOLINTNEXTLINE(misc-no-recursion)
 proto_mpeg_descriptor_dissect_st2038_anc_data(tvbuff_t *tvb, packet_info *pinfo,
         unsigned offset, unsigned len, proto_tree *tree)
 {
-    if (len > 0) {
-        proto_mpeg_descriptor_loop_dissect(tvb, pinfo, offset, len, tree);
+    unsigned depth;
+    tvbuff_t *sub_tvb;
+
+    if (len == 0) {
+        return;
     }
+    depth = p_get_proto_depth(pinfo, proto_mpeg_descriptor);
+    if (depth >= MPEG_DESCR_MAX_NESTING) {
+        proto_tree_add_expert_remaining(tree, pinfo, &ei_mpeg_descr_nesting, tvb, offset);
+        return;
+    }
+    sub_tvb = tvb_new_subset_length(tvb, offset, len);
+    st2038_nested_loop(sub_tvb, pinfo, len, tree, depth);
 }
 
 /* Private descriptors
@@ -4368,17 +4406,21 @@ proto_mpeg_descriptor_dissect_private_ciplus(tvbuff_t *tvb, unsigned offset, pro
     offset += 1;
 
     if (tag==CIPLUS_DESC_TAG_CNT_LBL) {
-        proto_tree_add_item(tree, hf_mpeg_descr_ciplus_cl_cb_min, tvb, offset, 1, ENC_BIG_ENDIAN);
+        /* min, max and the language code take 5 octets, the rest of the
+         * descriptor is the label. */
+        unsigned label_len = len > 5 ? len - 5U : 0;
+
+        proto_tree_add_item(descriptor_tree, hf_mpeg_descr_ciplus_cl_cb_min, tvb, offset, 1, ENC_BIG_ENDIAN);
         offset += 1;
 
-        proto_tree_add_item(tree, hf_mpeg_descr_ciplus_cl_cb_max, tvb, offset, 1, ENC_BIG_ENDIAN);
+        proto_tree_add_item(descriptor_tree, hf_mpeg_descr_ciplus_cl_cb_max, tvb, offset, 1, ENC_BIG_ENDIAN);
         offset += 1;
 
-        proto_tree_add_item(tree, hf_mpeg_descr_ciplus_cl_lang, tvb, offset, 3, ENC_ASCII);
+        proto_tree_add_item(descriptor_tree, hf_mpeg_descr_ciplus_cl_lang, tvb, offset, 3, ENC_ASCII);
         offset += 3;
 
-        proto_tree_add_item(tree, hf_mpeg_descr_ciplus_cl_label, tvb, offset, len-offset, ENC_ASCII);
-        offset += len-offset;
+        proto_tree_add_item(descriptor_tree, hf_mpeg_descr_ciplus_cl_label, tvb, offset, label_len, ENC_ASCII);
+        offset += label_len;
     }
     else if (tag==CIPLUS_DESC_TAG_SVC) {
         uint8_t str_len_byte;
@@ -6941,6 +6983,13 @@ proto_register_mpeg_descriptor(void)
     proto_mpeg_descriptor = proto_register_protocol("MPEG2 Descriptors", "MPEG Descriptor", "mpeg_descr");
     proto_register_field_array(proto_mpeg_descriptor, hf, array_length(hf));
     proto_register_subtree_array(ett, array_length(ett));
+
+    static ei_register_info ei[] = {
+        { &ei_mpeg_descr_nesting, { "mpeg_descr.nesting_too_deep", PI_PROTOCOL, PI_WARN,
+            "Nested descriptors too deep", EXPFILL }},
+    };
+    expert_module_t *expert_mpeg_descr = expert_register_protocol(proto_mpeg_descriptor);
+    expert_register_field_array(expert_mpeg_descr, ei, array_length(ei));
 
     iso_ext_tag_table = register_dissector_table("mpeg_descr.iso_ext.tag", "MPEG Descriptor ISO Extension tag", proto_mpeg_descriptor, FT_UINT8, BASE_HEX);
 }

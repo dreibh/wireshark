@@ -6437,6 +6437,7 @@ static expert_field ei_nbap_no_find_port_info;
 static expert_field ei_nbap_no_set_comm_context_id;
 static expert_field ei_nbap_hsdsch_entity_not_specified;
 static expert_field ei_nbap_invalid_transport_format;
+static expert_field ei_nbap_too_many_ddi_entries;
 
 static int proto_fp;
 
@@ -6543,7 +6544,7 @@ typedef struct nbap_ib_segment_t {
 
 static nbap_ib_segment_t* nbap_parse_ib_sg_data_var1(packet_info *pinfo, tvbuff_t *tvb,bool is_short)
 {
-  uint8_t bit_length;
+  unsigned bit_length;
   uint8_t* data;
   nbap_ib_segment_t* output;
   if ( tvb_captured_length(tvb) < 2 ) {
@@ -8555,7 +8556,7 @@ dissect_nbap_UL_ScramblingCodeNumber(tvbuff_t *tvb _U_, uint32_t offset _U_, asn
 
   nbap_get_private_data(actx->pinfo)->ul_scrambling_code = ul_scrambling_code;
   com_context_id = nbap_get_private_data(actx->pinfo)->com_context_id;
-  if(ul_scrambling_code != 0 && com_context_id != 0) {
+  if(!PINFO_FD_VISITED(actx->pinfo) && ul_scrambling_code != 0 && com_context_id != 0) {
     wmem_tree_insert32(nbap_scrambling_code_crncc_map,ul_scrambling_code,GUINT_TO_POINTER(com_context_id));
   }
 
@@ -10447,9 +10448,13 @@ nbap_hsdsch_channel_info = nbap_private_data->nbap_hsdsch_channel_info;
                                CONVERSATION_UDP, nbap_hsdsch_channel_info[i].crnc_port, 0, NO_ADDR_B);
             if(conversation != NULL){
                 umts_fp_conversation_info = (umts_fp_conversation_info_t *)conversation_get_proto_data(conversation, proto_fp);
-                DISSECTOR_ASSERT(umts_fp_conversation_info != NULL);
+                /* Only HS-DSCH conversations have an fp_hsdsch_channel_info_t */
+                if (umts_fp_conversation_info == NULL || umts_fp_conversation_info->channel_specific_info == NULL ||
+                    (umts_fp_conversation_info->channel != CHANNEL_HSDSCH &&
+                     umts_fp_conversation_info->channel != CHANNEL_HSDSCH_COMMON)) {
+                    continue;
+                }
                 fp_hsdsch_channel_info = (fp_hsdsch_channel_info_t*)umts_fp_conversation_info->channel_specific_info;
-                DISSECTOR_ASSERT(fp_hsdsch_channel_info != NULL);
                 fp_hsdsch_channel_info->hrnti = nbap_private_data->hrnti;
             }
          }
@@ -18425,8 +18430,12 @@ nbap_edch_channel_info = nbap_private_data->nbap_edch_channel_info;
         return offset;
 
     no_ddi_entries = fp_edch_channel_info->no_ddi_entries = nbap_edch_channel_info[e_dch_macdflow_id].no_ddi_entries;
-    /* This should always hold because of the PER sequence constraint. */
-    DISSECTOR_ASSERT_CMPINT(no_ddi_entries, <=, MAX_EDCH_DDIS);
+    /* The count comes from the shared num_items, which nested lists in
+     * extensions can change, so it is not bounded by the PER constraint. */
+    if (no_ddi_entries > MAX_EDCH_DDIS) {
+        no_ddi_entries = fp_edch_channel_info->no_ddi_entries = MAX_EDCH_DDIS;
+        expert_add_info(actx->pinfo, NULL, &ei_nbap_too_many_ddi_entries);
+    }
     for (i = 0; i < no_ddi_entries; i++) {
         fp_edch_channel_info->edch_ddi[i]            = nbap_edch_channel_info[e_dch_macdflow_id].edch_ddi[i];
         fp_edch_channel_info->edch_macd_pdu_size[i]  = nbap_edch_channel_info[e_dch_macdflow_id].edch_macd_pdu_size[i];
@@ -18718,8 +18727,12 @@ nbap_private_data->num_items = 1;
         return offset;
 
     no_ddi_entries = fp_edch_channel_info->no_ddi_entries = nbap_edch_channel_info[e_dch_macdflow_id].no_ddi_entries;
-    /* This should always hold because of the PER sequence constraint. */
-    DISSECTOR_ASSERT_CMPINT(no_ddi_entries, <=, MAX_EDCH_DDIS);
+    /* The count comes from the shared num_items, which nested lists in
+     * extensions can change, so it is not bounded by the PER constraint. */
+    if (no_ddi_entries > MAX_EDCH_DDIS) {
+        no_ddi_entries = fp_edch_channel_info->no_ddi_entries = MAX_EDCH_DDIS;
+        expert_add_info(actx->pinfo, NULL, &ei_nbap_too_many_ddi_entries);
+    }
     for (i = 0; i < no_ddi_entries; i++) {
         fp_edch_channel_info->edch_ddi[i]            = nbap_edch_channel_info[e_dch_macdflow_id].edch_ddi[i];
         fp_edch_channel_info->edch_macd_pdu_size[i]  = nbap_edch_channel_info[e_dch_macdflow_id].edch_macd_pdu_size[i];
@@ -26509,7 +26522,7 @@ dissect_nbap_IB_SG_DATA(tvbuff_t *tvb _U_, uint32_t offset _U_, asn1_ctx_t *actx
   wmem_list_t *list = NULL;
   wmem_list_frame_t *curr_frame;
   uint8_t *final_arr;
-  uint8_t final_byte_off = 0;
+  uint32_t final_byte_off = 0;
   uint8_t final_bit_off = 0x80;
   uint8_t *source;
   uint32_t bit_length;
@@ -70616,6 +70629,7 @@ void proto_register_nbap(void)
     { &ei_nbap_no_find_port_info, { "nbap.no_find_port_info", PI_MALFORMED, PI_WARN, "Couldn't not find port information for reconfigured E-DCH flow, unable to reconfigure", EXPFILL }},
     { &ei_nbap_hsdsch_entity_not_specified, { "nbap.hsdsch_entity_not_specified", PI_MALFORMED,PI_ERROR, "HSDSCH Entity not specified!", EXPFILL }},
     { &ei_nbap_invalid_transport_format, { "nbap.invalid_transport_format", PI_MALFORMED, PI_WARN, "Invalid transport format", EXPFILL }},
+    { &ei_nbap_too_many_ddi_entries, { "nbap.too_many_ddi_entries", PI_MALFORMED, PI_WARN, "Too many E-DCH DDI entries, ignoring the excess", EXPFILL }},
   };
 
   expert_module_t* expert_nbap;

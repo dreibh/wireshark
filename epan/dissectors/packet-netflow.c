@@ -132,6 +132,7 @@
 #include <epan/sminmpec.h>
 #include <epan/to_str.h>
 #include <epan/expert.h>
+#include <epan/exceptions.h>
 #include <epan/addr_resolv.h>
 #include <epan/conversation.h>
 #include <epan/proto_data.h>
@@ -4419,7 +4420,7 @@ static void store_sequence_analysis_info(uint32_t domain_id, uint32_t seqnum, un
         *result_state = *domain_state;
 
         /* Add into result table for current frame number */
-        p_add_proto_data(wmem_file_scope(), pinfo, proto_netflow, 0, result_state);
+        p_add_proto_data(wmem_file_scope(), pinfo, proto_netflow, (uint8_t)pinfo->curr_layer_num, result_state);
     }
 
     /* Update domain info for the next frame to consult.
@@ -4435,7 +4436,7 @@ static void show_sequence_analysis_info(uint32_t domain_id, uint32_t seqnum,
                                         proto_item *flow_sequence_ti, proto_tree *tree)
 {
     /* Look for info stored for this frame */
-    netflow_domain_state_t *state = (netflow_domain_state_t *)p_get_proto_data(wmem_file_scope(), pinfo, proto_netflow, 0);
+    netflow_domain_state_t *state = (netflow_domain_state_t *)p_get_proto_data(wmem_file_scope(), pinfo, proto_netflow, (uint8_t)pinfo->curr_layer_num);
     if (state != NULL) {
         proto_item *ti;
 
@@ -5294,18 +5295,62 @@ enum duration_type_e {
     duration_type_max    /* not used - for sizing only */
 };
 
+/* Dissect the items of a subTemplateList; the dissection depth is restored
+   also when an exception unwinds. *offset_p is advanced past the items. */
+static void
+// NOLINTNEXTLINE(misc-no-recursion)
+dissect_subtemplate_items(tvbuff_t *tvb, packet_info *pinfo, proto_tree *pdutree, int *offset_p,
+                          int end_offset, v9_v10_tmplt_t *subtmplt_p, hdrinfo_t *hdrinfo_p)
+{
+    int count = 1;
+
+    increment_dissection_depth(pinfo);
+    TRY {
+        while (*offset_p < end_offset) {
+            proto_tree *sub_tree = proto_tree_add_subtree_format(pdutree, tvb, *offset_p, subtmplt_p->length,
+                                                     ett_subtemplate_list, NULL, "List Item %d", count++);
+            unsigned consumed = dissect_v9_v10_pdu_data(tvb, pinfo, sub_tree, *offset_p, subtmplt_p, hdrinfo_p, TF_ENTRIES);
+            if (0 == consumed) {
+                /* To protect against infinite loop in case of malformed records with
+                   0 length template or tmplt_p->fields_p[1] == NULL or tmplt_p->field_count == 0
+                */
+                break;
+            }
+            *offset_p += consumed;
+        }
+    }
+    FINALLY {
+        decrement_dissection_depth(pinfo);
+    }
+    ENDTRY;
+}
+
 /* SubTemplateList reference https://tools.ietf.org/html/rfc6313#section-4.5.2 */
 static void
 // NOLINTNEXTLINE(misc-no-recursion)
 dissect_v10_pdu_subtemplate_list(tvbuff_t* tvb, packet_info* pinfo, proto_item* pduitem, int offset,
                                  uint16_t length, hdrinfo_t* hdrinfo_p)
 {
-    int            start_offset = offset;
-    int            end_offset   = offset + length;
+    int            start_offset;
+    int            end_offset;
     uint32_t       semantic, subtemplate_id;
     v9_v10_tmplt_t *subtmplt_p;
     v9_v10_tmplt_t  tmplt_key;
     proto_tree     *pdutree = proto_item_add_subtree(pduitem, ett_subtemplate_list);
+
+    if (length < 3) {
+        proto_tree_add_expert_format(pdutree, pinfo, &ei_cflow_subtemplate_bad_length,
+                                     tvb, offset, length,
+                                     "Field Length (%u bytes) is too short for a subTemplateList header",
+                                     length);
+        return;
+    }
+    /* Confine the list to its own field, so that the items cannot overlap
+       the following fields of the record. */
+    tvb = tvb_new_subset_length(tvb, offset, length);
+    offset = 0;
+    start_offset = offset;
+    end_offset   = offset + length;
 
     proto_tree_add_item_ret_uint(pdutree, hf_cflow_subtemplate_semantic, tvb, offset, 1, ENC_BIG_ENDIAN, &semantic);
     proto_tree_add_item_ret_uint(pdutree, hf_cflow_subtemplate_id, tvb, offset+1, 2, ENC_BIG_ENDIAN, &subtemplate_id);
@@ -5318,9 +5363,6 @@ dissect_v10_pdu_subtemplate_list(tvbuff_t* tvb, packet_info* pinfo, proto_item* 
 
     if (subtmplt_p != NULL) {
         proto_item *ti;
-        int        count = 1;
-        proto_tree *sub_tree;
-        unsigned   consumed;
 
         /* Provide a link back to template frame */
         ti = proto_tree_add_uint(pdutree, hf_template_frame, tvb,
@@ -5330,20 +5372,7 @@ dissect_v10_pdu_subtemplate_list(tvbuff_t* tvb, packet_info* pinfo, proto_item* 
         }
         proto_item_set_generated(ti);
 
-        increment_dissection_depth(pinfo);
-        while (offset < end_offset) {
-            sub_tree = proto_tree_add_subtree_format(pdutree, tvb, offset, subtmplt_p->length,
-                                                     ett_subtemplate_list, NULL, "List Item %d", count++);
-            consumed = dissect_v9_v10_pdu_data(tvb, pinfo, sub_tree, offset, subtmplt_p, hdrinfo_p, TF_ENTRIES);
-            if (0 == consumed) {
-                /* To protect against infinite loop in case of malformed records with
-                   0 length template or tmplt_p->fields_p[1] == NULL or tmplt_p->field_count == 0
-                */
-                break;
-            }
-            offset += consumed;
-        }
-        decrement_dissection_depth(pinfo);
+        dissect_subtemplate_items(tvb, pinfo, pdutree, &offset, end_offset, subtmplt_p, hdrinfo_p);
         if (offset != end_offset) {
             int data_bytes = offset - start_offset;
             proto_tree_add_expert_format(pdutree, NULL, &ei_cflow_subtemplate_bad_length,
@@ -5357,6 +5386,63 @@ dissect_v10_pdu_subtemplate_list(tvbuff_t* tvb, packet_info* pinfo, proto_item* 
                                      "Subtemplate Data (%u byte%s), template %u not found",
                                      length, plurality(length, "", "s"), subtemplate_id);
     }
+}
+
+/* Dissect the L2 frame of IE 315 and always restore the state of the
+ * netflow packet, also when the sub-dissector throws an exception.
+ *
+ * Before passing the packet to the eth dissector to decode IE315,
+ * need to save the addresses of the current netflow packet.
+ * This is because when we pass the packet to the next dissector,
+ * it will overwrite the info column
+ * (which currently displays the addresses of the netflow packet)
+ * with the addresses of the l2 packet carried by IE315.
+ * Once the decode of this IE is done we rewrite the info column with
+ * the saved addresses.
+ */
+static void
+dissect_data_link_frame_section(tvbuff_t *tvb_new, packet_info *pinfo, proto_tree *tree)
+{
+    bool        save_writable;
+    port_type   save_ptype;
+    uint32_t    save_srcport, save_destport;
+    address     save_dl_src, save_dl_dst, save_net_src, save_net_dst, save_src, save_dst;
+
+    /* Save Writable Context */
+    save_writable = col_get_writable (pinfo->cinfo, -1);
+
+    /* Disable overwriting of the info column by the sub dissectors*/
+    col_set_writable (pinfo->cinfo, -1, false);
+    /* Save the source and destination addresses and ports */
+    copy_address_shallow(&save_dl_src, &pinfo->dl_src);
+    copy_address_shallow(&save_dl_dst, &pinfo->dl_dst);
+    copy_address_shallow(&save_net_src, &pinfo->net_src);
+    copy_address_shallow(&save_net_dst, &pinfo->net_dst);
+    copy_address_shallow(&save_src, &pinfo->src);
+    copy_address_shallow(&save_dst, &pinfo->dst);
+    save_ptype = pinfo->ptype;
+    save_srcport = pinfo->srcport;
+    save_destport = pinfo->destport;
+
+    TRY {
+        /* Call the L2 dissector */
+        call_dissector(eth_handle, tvb_new, pinfo, tree);
+    }
+    FINALLY {
+        /* reset the state of the info column */
+        col_set_writable (pinfo->cinfo, -1, save_writable);
+        /* Copy back the source and the destination addresses */
+        copy_address_shallow(&pinfo->dl_src, &save_dl_src);
+        copy_address_shallow(&pinfo->dl_dst, &save_dl_dst);
+        copy_address_shallow(&pinfo->net_src, &save_net_src);
+        copy_address_shallow(&pinfo->net_dst, &save_net_dst);
+        copy_address_shallow(&pinfo->src, &save_src);
+        copy_address_shallow(&pinfo->dst, &save_dst);
+        pinfo->ptype = save_ptype;
+        pinfo->srcport = save_srcport;
+        pinfo->destport = save_destport;
+    }
+    ENDTRY;
 }
 
 static unsigned
@@ -6226,10 +6312,14 @@ dissect_v9_v10_pdu_data(tvbuff_t *tvb, packet_info *pinfo, proto_tree *pdutree, 
             break;
 
         case 95: /* NBAR applicationId */
+            if (length == 0)
+                break;
             ti = proto_tree_add_item(pdutree, hf_cflow_nbar_appl_id_class_eng_id,
                                      tvb, offset, 1, ENC_BIG_ENDIAN);
-            proto_tree_add_item(pdutree, hf_cflow_nbar_appl_id_selector_id,
-                                tvb, offset+1, length -1, ENC_NA);
+            if (length > 1) {
+                proto_tree_add_item(pdutree, hf_cflow_nbar_appl_id_selector_id,
+                                    tvb, offset+1, length-1, ENC_NA);
+            }
             break;
 
         case 96: /* NBAR applicationName */
@@ -7142,56 +7232,12 @@ dissect_v9_v10_pdu_data(tvbuff_t *tvb, packet_info *pinfo, proto_tree *pdutree, 
 
         case 315: /* Data Link Frame Section */
             {
-                bool save_writable;
-                port_type save_ptype;
-                uint32_t save_srcport, save_destport;
-                address save_dl_src, save_dl_dst, save_net_src, save_net_dst, save_src, save_dst;
                 ti = proto_tree_add_item(pdutree, hf_cflow_data_link_frame_section,
                         tvb, offset, length, ENC_NA);
                 dl_frame_sec_tree = proto_item_add_subtree (ti, ett_data_link_frame_sec);
                 tvbuff_t *tvb_new = tvb_new_subset_length (tvb, offset, length);
 
-                /* Before passing the packet to the eth dissector to decode IE315,
-                 * need to save the addresses of the current netflow packet.
-                 * This is because when we pass the packet to the next dissector,
-                 * it will overwrite the info column
-                 * (which currently displays the addresses of the netflow packet)
-                 * with the addresses of the l2 packet carried by IE315.
-                 * Once the decode of this IE is done we rewrite the info column with
-                 * the saved addresses.
-                 */
-
-                /* Save Writable Context */
-                save_writable = col_get_writable (pinfo->cinfo, -1);
-
-                /* Disable overwriting of the info column by the sub dissectors*/
-                col_set_writable (pinfo->cinfo, -1, false);
-                /* Save the source and destination addresses and ports */
-                copy_address_shallow(&save_dl_src, &pinfo->dl_src);
-                copy_address_shallow(&save_dl_dst, &pinfo->dl_dst);
-                copy_address_shallow(&save_net_src, &pinfo->net_src);
-                copy_address_shallow(&save_net_dst, &pinfo->net_dst);
-                copy_address_shallow(&save_src, &pinfo->src);
-                copy_address_shallow(&save_dst, &pinfo->dst);
-                save_ptype = pinfo->ptype;
-                save_srcport = pinfo->srcport;
-                save_destport = pinfo->destport;
-
-                /* Call the L2 dissector */
-                call_dissector(eth_handle, tvb_new, pinfo, dl_frame_sec_tree);
-
-                /* reset the state of the info column */
-                col_set_writable (pinfo->cinfo, -1, save_writable);
-                /* Copy back the source and the destination addresses */
-                copy_address_shallow(&pinfo->dl_src, &save_dl_src);
-                copy_address_shallow(&pinfo->dl_dst, &save_dl_dst);
-                copy_address_shallow(&pinfo->net_src, &save_net_src);
-                copy_address_shallow(&pinfo->net_dst, &save_net_dst);
-                copy_address_shallow(&pinfo->src, &save_src);
-                copy_address_shallow(&pinfo->dst, &save_dst);
-                pinfo->ptype = save_ptype;
-                pinfo->srcport = save_srcport;
-                pinfo->destport = save_destport;
+                dissect_data_link_frame_section(tvb_new, pinfo, dl_frame_sec_tree);
             }
             break;
 
@@ -12517,13 +12563,21 @@ dissect_v9_v10_pdu_data(tvbuff_t *tvb, packet_info *pinfo, proto_tree *pdutree, 
                                      tvb, offset, length, ENC_BIG_ENDIAN);
             break;
         case ((VENDOR_CISCO << 16) | 9357):
+            if (length < 3) {
+                /* Too short for the trailing count: show the bytes as they are */
+                ti = proto_tree_add_item(pdutree, hf_pie_cisco_application_http_uri_statistics,
+                                         tvb, offset, length, ENC_UTF_8);
+                break;
+            }
             cti = proto_tree_add_item(pdutree, hf_pie_cisco_application_http_uri_statistics,
                                      tvb, offset, length - 3, ENC_UTF_8);
             string_tree = proto_item_add_subtree(cti, ett_str_len);
             proto_tree_add_item(string_tree, hf_pie_cisco_application_http_uri_statistics_count,
                                      tvb, offset + (length - 2), 2, ENC_BIG_ENDIAN);
-            proto_tree_add_uint(string_tree, hf_string_len_short, tvb,
-                                gen_str_offset-vstr_len, 1, string_len_short);
+            if (vstr_len != 0) {
+                proto_tree_add_uint(string_tree, hf_string_len_short, tvb,
+                                    gen_str_offset-vstr_len, 1, string_len_short);
+            }
             break;
         case ((VENDOR_CISCO << 16) | 12232):
             ti = proto_tree_add_item(pdutree, hf_pie_cisco_application_category_name,
@@ -12538,6 +12592,12 @@ dissect_v9_v10_pdu_data(tvbuff_t *tvb, packet_info *pinfo, proto_tree *pdutree, 
                                      tvb, offset, length, ENC_UTF_8);
             break;
         case ((VENDOR_CISCO << 16) | 12235):
+            if (length < 6) {
+                /* Too short for the application ids: show the bytes as they are */
+                ti = proto_tree_add_item(pdutree, hf_pie_cisco_application_http_host,
+                                         tvb, offset, length, ENC_ASCII);
+                break;
+            }
             cti = proto_tree_add_item(pdutree, hf_pie_cisco_application_http_host,
                                      tvb, offset + 6 , length - 6, ENC_ASCII);
             string_tree = proto_item_add_subtree(cti, ett_str_len);
@@ -12545,8 +12605,10 @@ dissect_v9_v10_pdu_data(tvbuff_t *tvb, packet_info *pinfo, proto_tree *pdutree, 
                                      tvb, offset, 4, ENC_NA);
             proto_tree_add_item(string_tree, hf_pie_cisco_application_http_host_sub_app_id,
                                      tvb, offset + 4, 2, ENC_NA);
-            proto_tree_add_uint(string_tree, hf_string_len_short, tvb,
-                                gen_str_offset-vstr_len, 1, string_len_short);
+            if (vstr_len != 0) {
+                proto_tree_add_uint(string_tree, hf_string_len_short, tvb,
+                                    gen_str_offset-vstr_len, 1, string_len_short);
+            }
             break;
         case ((VENDOR_CISCO << 16) | 12236):
             ti = proto_tree_add_item(pdutree, hf_pie_cisco_connection_client_ipv4_address,
@@ -13595,12 +13657,23 @@ static unsigned
 v9_v10_tmplt_table_hash(const void *k)
 {
     const v9_v10_tmplt_t *tmplt_p = (const v9_v10_tmplt_t *)k;
+    uint32_t              key[6];
     uint32_t              val;
 
-    val = tmplt_p->src_id + (tmplt_p->tmplt_id << 9) + tmplt_p->src_port + tmplt_p->dst_port;
+    /* The exporter chooses every field of the key, so use the seeded hash
+       over all of them; a linear combination is easy to make collide. */
+    key[0] = tmplt_p->src_id;
+    key[1] = tmplt_p->tmplt_id;
+    key[2] = tmplt_p->src_port;
+    key[3] = tmplt_p->dst_port;
+    key[4] = (uint32_t)tmplt_p->src_addr.type << 16 | (uint32_t)tmplt_p->src_addr.len;
+    key[5] = (uint32_t)tmplt_p->dst_addr.type << 16 | (uint32_t)tmplt_p->dst_addr.len;
+    val = (uint32_t)wmem_strong_hash((const uint8_t *)key, sizeof key);
 
-    val = add_address_to_hash(val, &tmplt_p->src_addr);
-    val = add_address_to_hash(val, &tmplt_p->dst_addr);
+    if (tmplt_p->src_addr.len > 0 && tmplt_p->src_addr.data != NULL)
+        val ^= (uint32_t)wmem_strong_hash((const uint8_t *)tmplt_p->src_addr.data, (size_t)tmplt_p->src_addr.len) * 31;
+    if (tmplt_p->dst_addr.len > 0 && tmplt_p->dst_addr.data != NULL)
+        val ^= (uint32_t)wmem_strong_hash((const uint8_t *)tmplt_p->dst_addr.data, (size_t)tmplt_p->dst_addr.len) * 37;
 
     return val;
 }
@@ -22774,16 +22847,19 @@ static unsigned
 get_netflow_pdu_len(packet_info *pinfo _U_, tvbuff_t *tvb, int offset, void *data _U_)
 {
     unsigned int    ver;
-    uint16_t        plen;
+    unsigned        plen;
 
     ver = tvb_get_ntohs(tvb, offset);
     if (ver == 10) {
         plen = tvb_get_ntohs(tvb, offset+2);
-    } else {
-        plen = tvb_reported_length(tvb);
+        /* A length shorter than the IPFIX header is bogus; do not ask TCP
+           for one more segment again and again, take what is left. */
+        if (plen < 16)
+            return tvb_reported_length_remaining(tvb, offset);
+        return plen;
     }
 
-  return plen;
+    return tvb_reported_length_remaining(tvb, offset);
 }
 
 static int

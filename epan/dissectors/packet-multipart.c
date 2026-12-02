@@ -46,6 +46,7 @@
 
 #include <epan/packet.h>
 #include <epan/expert.h>
+#include <epan/exceptions.h>
 #include <epan/proto_data.h>
 #include <epan/media_params.h>
 #include <epan/prefs.h>
@@ -83,8 +84,13 @@ static int ett_multipart_body;
 static expert_field ei_multipart_no_required_parameter;
 static expert_field ei_multipart_decryption_not_possible;
 static expert_field ei_multipart_too_deep;
+static expert_field ei_multipart_uncompress_limit;
 
 #define MULTIPART_MAX_NESTING 16
+
+/* Maximum total size of inflated parts per frame */
+#define MULTIPART_MAX_UNCOMPRESSED (16*1024*1024)
+#define MULTIPART_PROTO_KEY_UNCOMPRESSED 1
 
 /* Not sure that compact_name exists for multipart, but choose to keep
  * the structure from SIP dissector, all the content- is also from SIP */
@@ -393,7 +399,8 @@ find_first_boundary(tvbuff_t *tvb, unsigned start, const char *boundary,
             }
             /* Look for line end of the boundary line */
             if (!tvb_find_line_end_remaining(tvb, offset, &line_len, &offset)) {
-                *boundary_line_len = -1;
+                /* No line end: the delimiter runs to the end of the data. */
+                *boundary_line_len = tvb_captured_length_remaining(tvb, boundary_start);
             } else {
                 *boundary_line_len = offset - boundary_start;
             }
@@ -782,10 +789,22 @@ process_body_part(proto_tree *tree, tvbuff_t *tvb,
                    g_ascii_strncasecmp(content_encoding_str,"x-gzip",6) == 0 ||
                    g_ascii_strncasecmp(content_encoding_str,"x-deflate",9) == 0){
                    /* The body is gzip:ed */
-                    tvbuff_t *uncompress_tvb = tvb_child_uncompress_zlib(tmp_tvb, tmp_tvb, 0, tvb_reported_length(tmp_tvb));
+                    unsigned used = GPOINTER_TO_UINT(p_get_proto_data(pinfo->pool, pinfo, proto_multipart, MULTIPART_PROTO_KEY_UNCOMPRESSED));
+                    tvbuff_t *uncompress_tvb = NULL;
+                    if (used < MULTIPART_MAX_UNCOMPRESSED) {
+                        uncompress_tvb = tvb_child_uncompress_zlib_max(tmp_tvb, tmp_tvb, 0,
+                                tvb_reported_length(tmp_tvb), MULTIPART_MAX_UNCOMPRESSED - used);
+                    }
                     if (uncompress_tvb) {
+                        if (p_get_proto_data(pinfo->pool, pinfo, proto_multipart, MULTIPART_PROTO_KEY_UNCOMPRESSED)) {
+                            p_remove_proto_data(pinfo->pool, pinfo, proto_multipart, MULTIPART_PROTO_KEY_UNCOMPRESSED);
+                        }
+                        p_add_proto_data(pinfo->pool, pinfo, proto_multipart, MULTIPART_PROTO_KEY_UNCOMPRESSED,
+                                GUINT_TO_POINTER(used + tvb_reported_length(uncompress_tvb)));
                         tmp_tvb = uncompress_tvb;
                         add_new_data_source(pinfo, tmp_tvb, "gunzipped data");
+                    } else if (used >= MULTIPART_MAX_UNCOMPRESSED) {
+                        proto_tree_add_expert(tree, pinfo, &ei_multipart_uncompress_limit, tmp_tvb, 0, 0);
                     }
                 }
             }
@@ -828,6 +847,32 @@ process_body_part(proto_tree *tree, tvbuff_t *tvb,
  * Call this method to actually dissect the multipart body.
  * NOTE - Only do so if a boundary string has been found!
  */
+/* Process all body parts one nesting level deeper; the depth is restored
+ * even if a part throws an exception. */
+static bool
+process_body_parts(proto_tree *tree, tvbuff_t *tvb, media_content_info_t *content_info,
+        multipart_info_t *m_info, packet_info *pinfo, unsigned *header_start,
+        bool *last_boundary, unsigned depth)
+{
+    unsigned body_index = 0;
+    volatile bool ok = true;
+
+    p_set_proto_depth(pinfo, proto_multipart, depth + 1);
+    TRY {
+        while (*last_boundary == false) {
+            if (!process_body_part(tree, tvb, content_info, m_info, pinfo, header_start, body_index++, last_boundary)) {
+                ok = false;
+                break;
+            }
+        }
+    }
+    FINALLY {
+        p_set_proto_depth(pinfo, proto_multipart, depth);
+    }
+    ENDTRY;
+    return ok;
+}
+
 static int dissect_multipart(tvbuff_t *tvb, packet_info *pinfo, proto_tree *tree, void* data)
 {
     proto_tree *subtree;
@@ -836,7 +881,6 @@ static int dissect_multipart(tvbuff_t *tvb, packet_info *pinfo, proto_tree *tree
     media_content_info_t *content_info = (media_content_info_t *)data;
     multipart_info_t *m_info = get_multipart_info(pinfo, content_info);
     unsigned header_start = 0;
-    unsigned body_index = 0;
     bool last_boundary = false;
     unsigned depth = p_get_proto_depth(pinfo, proto_multipart);
 
@@ -882,14 +926,9 @@ static int dissect_multipart(tvbuff_t *tvb, packet_info *pinfo, proto_tree *tree
     /*
      * Process the encapsulated bodies
      */
-    p_set_proto_depth(pinfo, proto_multipart, depth + 1);
-    while (last_boundary == false) {
-        if (!process_body_part(subtree, tvb, content_info, m_info, pinfo, &header_start, body_index++, &last_boundary)) {
-            p_set_proto_depth(pinfo, proto_multipart, depth);
-            return tvb_reported_length(tvb);
-        }
+    if (!process_body_parts(subtree, tvb, content_info, m_info, pinfo, &header_start, &last_boundary, depth)) {
+        return tvb_reported_length(tvb);
     }
-    p_set_proto_depth(pinfo, proto_multipart, depth);
     /*
      * Process the multipart trailer
      */
@@ -1044,6 +1083,7 @@ proto_register_multipart(void)
 
     static ei_register_info ei[] = {
         { &ei_multipart_no_required_parameter, { "mime_multipart.no_required_parameter", PI_PROTOCOL, PI_ERROR, "The multipart dissector could not find a required parameter.", EXPFILL }},
+        { &ei_multipart_uncompress_limit, { "mime_multipart.uncompress_limit", PI_PROTOCOL, PI_WARN, "Uncompressed data limit for this frame reached, part not inflated", EXPFILL }},
         { &ei_multipart_too_deep, { "mime_multipart.too_deep", PI_PROTOCOL, PI_WARN, "Multipart nesting too deep", EXPFILL }},
         { &ei_multipart_decryption_not_possible, { "mime_multipart.decryption_not_possible", PI_UNDECODED, PI_WARN, "The multipart dissector could not decrypt the message.", EXPFILL }},
     };

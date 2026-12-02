@@ -47,6 +47,8 @@ struct epan_dfilter {
     GPtrArray   *insns;                  /**< Array of compiled instructions. */
     unsigned    num_registers;           /**< Number of registers used by the filter. */
     df_cell_t   *registers;              /**< Array of registers storing cell data. */
+    unsigned    num_saved_accums;        /**< Number of slots for saved boolean results. */
+    bool        *saved_accums;           /**< Array of slots for saved boolean results (for XOR). */
     int     *interesting_fields;         /**< Array of field IDs that are interesting to the filter. */
     int     num_interesting_fields;      /**< Count of interesting fields. */
     GPtrArray   *deprecated;             /**< Array of deprecated items used in the filter. */
@@ -99,6 +101,7 @@ typedef struct {
     GHashTable  *interesting_fields;/**< Hash table of interesting fields. */
     int     next_insn_id;   /**< ID for the next instruction. */
     int     next_register;  /**< ID for the next register. */
+    unsigned next_saved_accum; /**< ID for the next slot for a saved boolean result. */
     GPtrArray   *deprecated;/**< Array of deprecated items encountered. */
     GHashTable  *references; /**< hfinfo -> pointer to array of references. */
     GHashTable  *raw_references; /**< hfinfo -> pointer to array of references. */
@@ -138,6 +141,15 @@ void Dfilter(void *yyp, int yymajor, stnode_t *yyminor, dfsyntax_t *);
  * Not 0, as 0 means end-of-input.
  */
 #define SCAN_FAILED -1
+
+/**
+ * @brief Deepest syntax tree the parser builds.
+ * The functions that check the tree and generate code from it are
+ * recursive, so this bounds how much stack they use. The parser's own
+ * stack limits nesting with parentheses and function calls, but not long
+ * chains of left-associative operators like "a or b or c ...".
+ */
+#define DFILTER_MAX_DEPTH 1000
 
 /**
  * @brief Report a failure in a display filter.

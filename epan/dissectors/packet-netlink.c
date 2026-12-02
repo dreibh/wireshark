@@ -197,8 +197,6 @@ dissect_netlink_attributes_common(tvbuff_t *tvb, int hf_type, int ett_tree, int 
 		return offset + data_length;
 	}
 	nl_data->depth++;
-	if (nl_data->pinfo)
-		increment_dissection_depth(nl_data->pinfo);
 
 	while (data_length >= 4) {
 		unsigned rta_len, rta_type, type;
@@ -282,9 +280,7 @@ dissect_netlink_attributes_common(tvbuff_t *tvb, int hf_type, int ett_tree, int 
 			offset += 2;
 			proto_item_append_text(ti, " %u", rta_type);
 
-			// In theory we should use increment_dissection_depth here, but that
-			// requires adding pinfo all over packet-netlink*.[ch] and we're limited
-			// to 262144 bytes (WTAP_MAX_PACKET_SIZE_STANDARD).
+			// Recursion is bounded by NETLINK_MAX_NESTING (nl_data->depth).
 			dissect_netlink_attributes(tvb, hf_type, ett_attrib, data, nl_data, attr_tree, offset, rta_len - 4, cb);
 		}
 
@@ -304,8 +300,6 @@ dissect_netlink_attributes_common(tvbuff_t *tvb, int hf_type, int ett_tree, int 
 		data_length -= rta_len;
 	}
 
-	if (nl_data->pinfo)
-		decrement_dissection_depth(nl_data->pinfo);
 	nl_data->depth--;
 
 	return offset;
@@ -401,11 +395,7 @@ dissect_netlink_header(tvbuff_t *tvb, packet_info* pinfo, proto_tree *tree, int 
 static void
 dissect_netlink_error(tvbuff_t *tvb, packet_info* pinfo, proto_tree *tree, int offset, int encoding)
 {
-	/*
-	 * XXX - this should make sure we don't run past the end of the
-	 * message.
-	 */
-
+	/* tvb must end at the end of the netlink message. */
 	/*
 	 * Assume sizeof(int) == 4; RFC 3549 doesn't say "32 bits", it
 	 * says "integer (typically 32 bits)".
@@ -549,7 +539,13 @@ dissect_netlink(tvbuff_t *tvb, packet_info *pinfo, proto_tree *tree, void *data 
 			offset = dissect_netlink_header(tvb, pinfo, fh_msg, offset, encoding, -1, NULL);
 
 			if (msg_type == WS_NLMSG_ERROR) {
-				dissect_netlink_error(tvb, pinfo, fh_msg, offset, encoding);
+				if (pkt_end_offset - offset >= 4 + 16) {
+					tvbuff_t *err_tvb = tvb_new_subset_length(tvb, 0, pkt_end_offset);
+					dissect_netlink_error(err_tvb, pinfo, fh_msg, offset, encoding);
+				} else if (pkt_end_offset > offset) {
+					proto_tree_add_expert_format(fh_msg, pinfo, &ei_netlink_bad_length, tvb, offset, pkt_end_offset - offset,
+						"Error message too short");
+				}
 			} else if (pkt_len > 16) {
 				next_tvb = tvb_new_subset_length(tvb, offset, pkt_len - 16);
 				call_data_dissector(next_tvb, pinfo, fh_msg);

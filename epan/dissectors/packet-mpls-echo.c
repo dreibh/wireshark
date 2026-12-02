@@ -23,6 +23,7 @@
 #include <epan/packet.h>
 #include <epan/addr_resolv.h>
 #include <epan/expert.h>
+#include <epan/exceptions.h>
 #include <epan/to_str.h>
 
 #include <wsutil/ws_padding_to.h>
@@ -576,7 +577,7 @@ dissect_mpls_echo_tlv_fec(tvbuff_t *tvb, packet_info *pinfo, unsigned offset, pr
 {
     proto_tree *ti, *tlv_fec_tree;
     uint16_t    idx = 1, nil_idx = 1, type, saved_type;
-    unsigned    length, nil_length, pad;
+    unsigned    length, nil_length, nil_offset, pad;
     uint32_t    label, adj_offset, adj_type, adj_proto;
     uint8_t     exp, bos, ttl;
 
@@ -824,18 +825,19 @@ dissect_mpls_echo_tlv_fec(tvbuff_t *tvb, packet_info *pinfo, unsigned offset, pr
             break;
         case TLV_FEC_STACK_NIL:
                 nil_length = length;
+                nil_offset = offset + 4;
                 while (nil_length >= 4) {
-                    decode_mpls_label(tvb, offset + 4, &label, &exp, &bos, &ttl);
+                    decode_mpls_label(tvb, nil_offset, &label, &exp, &bos, &ttl);
                     if (label <= MPLS_LABEL_MAX_RESERVED) {
                         proto_tree_add_uint_format(tlv_fec_tree, hf_mpls_echo_tlv_fec_nil_label,
-                                                   tvb, offset + 4, 3, label, "Label %u: %u (%s)", nil_idx, label,
+                                                   tvb, nil_offset, 3, label, "Label %u: %u (%s)", nil_idx, label,
                                                    val_to_str_const(label, special_labels, "Reserved - Unknown"));
                     } else {
                         proto_tree_add_uint_format(tlv_fec_tree, hf_mpls_echo_tlv_fec_nil_label,
-                                                   tvb, offset + 4, 3, label, "Label %u: %u", nil_idx, label);
+                                                   tvb, nil_offset, 3, label, "Label %u: %u", nil_idx, label);
                     }
                     nil_length -= 4;
-                    offset     += 4;
+                    nil_offset += 4;
                     nil_idx++;
                 }
             break;
@@ -1409,7 +1411,9 @@ dissect_mpls_echo_tlv_dd_map(tvbuff_t *tvb, packet_info *pinfo, unsigned offset,
                 break;
             }
 
-            rem -= (multipath_length + 4);
+            /* The whole sub-TLV value, already checked against rem. */
+            rem    -= subtlv_length;
+            offset += subtlv_length;
             break;
 
         case TLV_FEC_LABEL_STACK:
@@ -1434,6 +1438,9 @@ dissect_mpls_echo_tlv_dd_map(tvbuff_t *tvb, packet_info *pinfo, unsigned offset,
                 offset        += 4;
                 idx++;
             }
+            /* Skip any bytes left over after the label elements. */
+            rem    -= subtlv_length;
+            offset += subtlv_length;
             break;
 
         case TLV_FEC_STACK_CHANGE: {
@@ -1465,7 +1472,8 @@ dissect_mpls_echo_tlv_dd_map(tvbuff_t *tvb, packet_info *pinfo, unsigned offset,
             offset += 4;
             dissect_mpls_echo_tlv_fec(tvb, pinfo, offset, tlv_dd_map_tree, fec_tlv_length);
 
-            rem -= (fec_tlv_length + 4);
+            rem    -= (fec_tlv_length + 4);
+            offset += fec_tlv_length;
             break;
         }
 
@@ -1474,7 +1482,8 @@ dissect_mpls_echo_tlv_dd_map(tvbuff_t *tvb, packet_info *pinfo, unsigned offset,
             proto_tree_add_item(tlv_dd_map_tree, hf_mpls_echo_tlv_dd_map_type,   tvb, offset - 4, 2, ENC_BIG_ENDIAN);
             proto_tree_add_item(tlv_dd_map_tree, hf_mpls_echo_tlv_dd_map_length, tvb, offset - 2, 2, ENC_BIG_ENDIAN);
             proto_tree_add_item(tlv_dd_map_tree, hf_mpls_echo_tlv_dd_map_value,  tvb, offset, subtlv_length, ENC_NA);
-            rem -= subtlv_length;
+            rem    -= subtlv_length;
+            offset += subtlv_length;
             break;
         }
     }
@@ -1578,17 +1587,30 @@ dissect_mpls_echo_tlv(tvbuff_t *tvb, packet_info *pinfo, unsigned offset, proto_
  */
 static void
 // NOLINTNEXTLINE(misc-no-recursion)
-dissect_mpls_echo_tlv_errored(tvbuff_t *tvb, packet_info *pinfo, unsigned offset, proto_tree *tree, int rem)
+dissect_mpls_echo_tlv_errored_list(tvbuff_t *tvb, packet_info *pinfo, unsigned offset, proto_tree *tree, int rem)
 {
     int errored_tlv_length;
 
-    increment_dissection_depth(pinfo);
     while (rem >= 4) {
         errored_tlv_length = dissect_mpls_echo_tlv(tvb, pinfo, offset, tree, rem, true);
         rem    -= errored_tlv_length;
         offset += errored_tlv_length;
     }
+}
+
+static void
+// NOLINTNEXTLINE(misc-no-recursion)
+dissect_mpls_echo_tlv_errored(tvbuff_t *tvb, packet_info *pinfo, unsigned offset, proto_tree *tree, int rem)
+{
     increment_dissection_depth(pinfo);
+    /* Restore the depth also when a nested TLV throws. */
+    TRY {
+        dissect_mpls_echo_tlv_errored_list(tvb, pinfo, offset, tree, rem);
+    }
+    FINALLY {
+        decrement_dissection_depth(pinfo);
+    }
+    ENDTRY;
 }
 
 /*

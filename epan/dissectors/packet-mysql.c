@@ -1440,6 +1440,7 @@ static expert_field ei_mysql_unknown_response;
 static expert_field ei_mysql_command;
 static expert_field ei_mysql_invalid_length;
 static expert_field ei_mysql_compression;
+static expert_field ei_mysql_too_many_pdus;
 
 /* Reassembly of decompressed packets in compressed packets {{{ */
 
@@ -1586,10 +1587,19 @@ typedef enum mysql_resultset_fmt {
 
 #define MAX_MY_METADATA_COUNT INT16_MAX // Arbitrary; is 32k enough?
 typedef struct {
+	uint16_t flags;
+	uint8_t type;
+	unsigned encoding;
+} my_metadata_t;
+
+/* The announced number of entries (taken from the packet) and the
+ * entries received so far. The entries are appended as the definitions
+ * are dissected, so the memory used follows the bytes received and
+ * not the announced count. The array is shared between copies of the
+ * list. */
+typedef struct {
 	uint16_t count;
-	uint16_t* flags;
-	uint8_t* types;
-	unsigned* encodings;
+	wmem_array_t *metas;
 } my_metadata_list_t;
 
 /* Data for the entire conversation. Most data is fixed once known.
@@ -1705,6 +1715,62 @@ static int mariadb_dissect_caps_or_flags(tvbuff_t *tvb, int offset, enum ftenum 
 
 static int my_tvb_strsize(tvbuff_t *tvb, int offset);
 static int tvb_get_fle(tvbuff_t *tvb, proto_tree* tree, int offset, uint64_t *res, uint8_t *is_null);
+
+/*
+ * Check that a length taken from the packet fits in what is left of the
+ * tvbuff starting at offset, so that it can be used as an int length
+ * and offset step. Report it and stop dissecting otherwise.
+ */
+static unsigned
+mysql_check_length(tvbuff_t *tvb, packet_info *pinfo, proto_tree *tree, int offset, uint64_t len)
+{
+	if (len > (uint64_t)tvb_reported_length_remaining(tvb, offset)) {
+		expert_add_info_format(pinfo, tree, &ei_mysql_invalid_length, "Invalid length: %" PRIu64, len);
+		THROW(ReportedBoundsError);
+	}
+	return (unsigned)len;
+}
+
+static my_metadata_list_t *
+mysql_new_metadata_list(wmem_allocator_t *scope, unsigned count)
+{
+	my_metadata_list_t *list = wmem_new(scope, my_metadata_list_t);
+
+	list->count = (uint16_t)count;
+	list->metas = wmem_array_new(scope, sizeof(my_metadata_t));
+	return list;
+}
+
+/* Entries which have not been received (yet) are all zero. */
+static my_metadata_t
+mysql_get_metadata(const my_metadata_list_t *list, unsigned pos)
+{
+	my_metadata_t zero = { 0, 0, 0 };
+
+	if (list->metas == NULL || pos >= list->count || pos >= wmem_array_get_count(list->metas))
+		return zero;
+	return *(my_metadata_t *)wmem_array_index(list->metas, pos);
+}
+
+/* Entries are normally set in order. A gap (lost frames) is filled
+ * only if it is small; the entry is dropped otherwise. */
+static void
+mysql_set_metadata(const my_metadata_list_t *list, unsigned pos, const my_metadata_t *meta)
+{
+	my_metadata_t zero = { 0, 0, 0 };
+	unsigned len;
+
+	if (list->metas == NULL || pos >= list->count)
+		return;
+	len = wmem_array_get_count(list->metas);
+	if (pos > len + 256)
+		return;
+	while (len <= pos) {
+		wmem_array_append_one(list->metas, zero);
+		len++;
+	}
+	*(my_metadata_t *)wmem_array_index(list->metas, pos) = *meta;
+}
 
 static int mysql_field_add_lestring(tvbuff_t *tvb, int offset, proto_tree *tree, int field, unsigned encoding);
 static int dissect_mysql_pdu(tvbuff_t *tvb, packet_info *pinfo, proto_tree *tree, void* data _U_);
@@ -1990,6 +2056,8 @@ mysql_dissect_greeting(tvbuff_t *tvb, packet_info *pinfo, int offset,
 	int protocol;
 	int lenstr;
 	int ver_offset;
+	uint16_t srv_caps = 0, srv_caps_ext = 0;
+	uint32_t mariadb_ext_caps = 0;
 
 	proto_item *tf;
 	proto_item *greeting_tree;
@@ -2019,7 +2087,9 @@ mysql_dissect_greeting(tvbuff_t *tvb, packet_info *pinfo, int offset,
 	tvb_get_raw_bytes_as_string(tvb, offset, buffer, 7);
 	if (lenstr > 6 && strncmp(buffer, MARIADB_RPL_VERSION_HACK, sizeof(MARIADB_RPL_VERSION_HACK) - 1) == 0)
 	{
-		conn_data->is_mariadb_server= 1;
+		if (!PINFO_FD_VISITED(pinfo)) {
+			conn_data->is_mariadb_server= 1;
+		}
 		col_append_fstr(pinfo->cinfo, COL_INFO, " version=%s ",
 				tvb_format_text(pinfo->pool, tvb, offset + 6, lenstr - 7));
 	} else {
@@ -2030,11 +2100,13 @@ mysql_dissect_greeting(tvbuff_t *tvb, packet_info *pinfo, int offset,
 	col_set_fence(pinfo->cinfo, COL_INFO);
 
 	proto_tree_add_item(greeting_tree, hf_mysql_version, tvb, offset, lenstr, ENC_ASCII);
-	conn_data->major_version = 0;
-	for (ver_offset = 0; ver_offset < lenstr; ver_offset++) {
-		uint8_t ver_char = tvb_get_uint8(tvb, offset + ver_offset);
-		if (ver_char == '.') break;
-		conn_data->major_version = conn_data->major_version * 10 + ver_char - '0';
+	if (!PINFO_FD_VISITED(pinfo)) {
+		conn_data->major_version = 0;
+		for (ver_offset = 0; ver_offset < lenstr; ver_offset++) {
+			uint8_t ver_char = tvb_get_uint8(tvb, offset + ver_offset);
+			if (ver_char == '.') break;
+			conn_data->major_version = conn_data->major_version * 10 + ver_char - '0';
+		}
 	}
 	offset += lenstr;
 
@@ -2051,10 +2123,13 @@ mysql_dissect_greeting(tvbuff_t *tvb, packet_info *pinfo, int offset,
 	if (!tvb_reported_length_remaining(tvb, offset)) return offset;
 
 	/* 2 bytes CAPS */
-	offset = mysql_dissect_caps(tvb, offset, greeting_tree, hf_mysql_caps_server, &conn_data->srv_caps);
+	offset = mysql_dissect_caps(tvb, offset, greeting_tree, hf_mysql_caps_server, &srv_caps);
+	if (!PINFO_FD_VISITED(pinfo)) {
+		conn_data->srv_caps = srv_caps;
+	}
 
 	/* MariaDB server don't have the CLIENT_MYSQL/CLIENT_LONG_PASSWORD capability */
-	if (!(conn_data->srv_caps & MYSQL_CAPS_LP))
+	if (!(srv_caps & MYSQL_CAPS_LP) && !PINFO_FD_VISITED(pinfo))
 	{
 		conn_data->is_mariadb_server= 1;
 	}
@@ -2068,7 +2143,10 @@ mysql_dissect_greeting(tvbuff_t *tvb, packet_info *pinfo, int offset,
 	offset = mysql_dissect_server_status(tvb, offset, greeting_tree, NULL);
 
 	/* 2 bytes ExtCAPS */
-	offset = mysql_dissect_extcaps(tvb, offset, greeting_tree, hf_mysql_extcaps_server, &conn_data->srv_caps_ext);
+	offset = mysql_dissect_extcaps(tvb, offset, greeting_tree, hf_mysql_extcaps_server, &srv_caps_ext);
+	if (!PINFO_FD_VISITED(pinfo)) {
+		conn_data->srv_caps_ext = srv_caps_ext;
+	}
 
 	/* 1 byte Auth Plugin Length */
 	proto_tree_add_item(greeting_tree, hf_mysql_auth_plugin_length, tvb, offset, 1, ENC_NA);
@@ -2081,7 +2159,10 @@ mysql_dissect_greeting(tvbuff_t *tvb, packet_info *pinfo, int offset,
 		offset += 6;
 		/* MariaDB specific extended capabilities */
 		offset= mariadb_dissect_caps_or_flags(tvb, offset, FT_UINT32, greeting_tree,
-										hf_mariadb_extcaps_server, mariadb_extcaps_flags, &conn_data->mariadb_server_ext_caps);
+										hf_mariadb_extcaps_server, mariadb_extcaps_flags, &mariadb_ext_caps);
+		if (!PINFO_FD_VISITED(pinfo)) {
+			conn_data->mariadb_server_ext_caps = mariadb_ext_caps;
+		}
 	} else {
 		/* 10 bytes unused */
 		proto_tree_add_item(greeting_tree, hf_mysql_unused, tvb, offset, 10, ENC_NA);
@@ -2113,7 +2194,7 @@ mysql_dissect_greeting(tvbuff_t *tvb, packet_info *pinfo, int offset,
   return bytes read
 */
 static int
-add_connattrs_entry_to_tree(tvbuff_t *tvb, packet_info *pinfo _U_, proto_item *tree, int offset) {
+add_connattrs_entry_to_tree(tvbuff_t *tvb, packet_info *pinfo, proto_item *tree, int offset) {
 	uint64_t lenstr;
 	int orig_offset = offset, lenfle;
 	proto_item *ti;
@@ -2126,6 +2207,7 @@ add_connattrs_entry_to_tree(tvbuff_t *tvb, packet_info *pinfo _U_, proto_item *t
 	lenfle = tvb_get_fle(tvb, connattrs_tree, offset, &lenstr, NULL);
 	proto_tree_add_uint64(connattrs_tree, hf_mysql_connattrs_name_length, tvb, offset, lenfle, lenstr);
 	offset += lenfle;
+	mysql_check_length(tvb, pinfo, connattrs_tree, offset, lenstr);
 
 	proto_tree_add_item_ret_string(connattrs_tree, hf_mysql_connattrs_name, tvb, offset, (int)lenstr, ENC_ASCII|ENC_NA, pinfo->pool, &str);
 	proto_item_append_text(ti, " - %s", str);
@@ -2134,6 +2216,7 @@ add_connattrs_entry_to_tree(tvbuff_t *tvb, packet_info *pinfo _U_, proto_item *t
 	lenfle = tvb_get_fle(tvb, connattrs_tree, offset, &lenstr, NULL);
 	proto_tree_add_uint64(connattrs_tree, hf_mysql_connattrs_value_length, tvb, offset, lenfle, lenstr);
 	offset += lenfle;
+	mysql_check_length(tvb, pinfo, connattrs_tree, offset, lenstr);
 
 	proto_tree_add_item_ret_string(connattrs_tree, hf_mysql_connattrs_value, tvb, offset, (int)lenstr, ENC_ASCII|ENC_NA, pinfo->pool, &str);
 	proto_item_append_text(ti, ": %s", str);
@@ -2149,6 +2232,8 @@ mysql_dissect_login(tvbuff_t *tvb, packet_info *pinfo, int offset,
 		    proto_tree *tree, mysql_conn_data_t *conn_data)
 {
 	int lenstr;
+	uint16_t clnt_caps = 0, clnt_caps_ext = 0;
+	uint32_t mariadb_ext_caps = 0;
 
 	proto_item *tf;
 	proto_item *login_tree;
@@ -2163,21 +2248,27 @@ mysql_dissect_login(tvbuff_t *tvb, packet_info *pinfo, int offset,
 	tf = proto_tree_add_item(tree, hf_mysql_login_request, tvb, offset, -1, ENC_NA);
 	login_tree = proto_item_add_subtree(tf, ett_login_request);
 
-	offset = mysql_dissect_caps(tvb, offset, login_tree, hf_mysql_caps_client, &conn_data->clnt_caps);
+	offset = mysql_dissect_caps(tvb, offset, login_tree, hf_mysql_caps_client, &clnt_caps);
+	if (!PINFO_FD_VISITED(pinfo)) {
+		conn_data->clnt_caps = clnt_caps;
+	}
 
 	/* MariaDB clients don't have the CLIENT_MYSQL/CLIENT_LONG_PASSWORD capability */
-	if (!(conn_data->clnt_caps & MYSQL_CAPS_LP))
+	if (!(clnt_caps & MYSQL_CAPS_LP) && !PINFO_FD_VISITED(pinfo))
 	{
 		conn_data->is_mariadb_client= 1;
 	}
 
-	if (!(conn_data->frame_start_ssl) && conn_data->clnt_caps & MYSQL_CAPS_SL) /* Next packet will be use SSL */
+	if (!(conn_data->frame_start_ssl) && clnt_caps & MYSQL_CAPS_SL) /* Next packet will be use SSL */
 	{
 		conn_data->frame_start_ssl = pinfo->num;
 		ssl_starttls_ack(tls_handle, pinfo, mysql_handle);
 	}
 	if (conn_data->clnt_caps & MYSQL_CAPS_CU) /* 4.1 protocol */{
-		offset = mysql_dissect_extcaps(tvb, offset, login_tree, hf_mysql_extcaps_client, &conn_data->clnt_caps_ext);
+		offset = mysql_dissect_extcaps(tvb, offset, login_tree, hf_mysql_extcaps_client, &clnt_caps_ext);
+		if (!PINFO_FD_VISITED(pinfo)) {
+			conn_data->clnt_caps_ext = clnt_caps_ext;
+		}
 
 		proto_tree_add_item(login_tree, hf_mysql_max_packet, tvb, offset, 4, ENC_LITTLE_ENDIAN);
 		offset += 4;
@@ -2193,7 +2284,10 @@ mysql_dissect_login(tvbuff_t *tvb, packet_info *pinfo, int offset,
 			/* 19 bytes unused */
 			proto_tree_add_item(login_tree, hf_mysql_unused, tvb, offset, 19, ENC_NA);
 			offset += 19;
-			offset= mariadb_dissect_caps_or_flags(tvb, offset, FT_UINT32, login_tree, hf_mariadb_extcaps_client, mariadb_extcaps_flags, &conn_data->mariadb_client_ext_caps);
+			offset= mariadb_dissect_caps_or_flags(tvb, offset, FT_UINT32, login_tree, hf_mariadb_extcaps_client, mariadb_extcaps_flags, &mariadb_ext_caps);
+			if (!PINFO_FD_VISITED(pinfo)) {
+				conn_data->mariadb_client_ext_caps = mariadb_ext_caps;
+			}
 		} else {
 			/* 23 bytes unused */
 			proto_tree_add_item(login_tree, hf_mysql_unused, tvb, offset, 23, ENC_NA);
@@ -2304,7 +2398,7 @@ mysql_dissect_login(tvbuff_t *tvb, packet_info *pinfo, int offset,
 }
 
 static void
-mysql_dissect_exec_string(tvbuff_t *tvb, packet_info *pinfo _U_, int *param_offset, proto_item *field_tree, unsigned encoding)
+mysql_dissect_exec_string(tvbuff_t *tvb, packet_info *pinfo, int *param_offset, proto_item *field_tree, unsigned encoding)
 {
 	int lenfle;
 	uint64_t param_len;
@@ -2312,6 +2406,7 @@ mysql_dissect_exec_string(tvbuff_t *tvb, packet_info *pinfo _U_, int *param_offs
 	lenfle = tvb_get_fle(tvb, field_tree, *param_offset, &param_len, NULL);
 	proto_tree_add_item(field_tree, hf_mysql_exec_field_string_length, tvb, *param_offset, lenfle, ENC_BIG_ENDIAN);
 	*param_offset += lenfle;
+	param_len = mysql_check_length(tvb, pinfo, field_tree, *param_offset, param_len);
 
 	if (encoding == ENC_NA) {
 		proto_tree_add_item(field_tree, hf_mysql_exec_field_blob,
@@ -2324,7 +2419,7 @@ mysql_dissect_exec_string(tvbuff_t *tvb, packet_info *pinfo _U_, int *param_offs
 }
 
 static void
-mysql_dissect_exec_bit(tvbuff_t *tvb, packet_info *pinfo _U_, int *param_offset, proto_item *field_tree, unsigned encoding _U_)
+mysql_dissect_exec_bit(tvbuff_t *tvb, packet_info *pinfo, int *param_offset, proto_item *field_tree, unsigned encoding _U_)
 {
 	int lenfle;
 	uint64_t param_len;
@@ -2332,6 +2427,7 @@ mysql_dissect_exec_bit(tvbuff_t *tvb, packet_info *pinfo _U_, int *param_offset,
 	lenfle = tvb_get_fle(tvb, field_tree, *param_offset, &param_len, NULL);
 	proto_tree_add_item(field_tree, hf_mysql_exec_field_bit_length, tvb, *param_offset, lenfle, ENC_BIG_ENDIAN);
 	*param_offset += lenfle;
+	param_len = mysql_check_length(tvb, pinfo, field_tree, *param_offset, param_len);
 
 	proto_tree_add_item(field_tree, hf_mysql_exec_field_bit,
 			    tvb, *param_offset, (int)param_len, ENC_NA);
@@ -2339,7 +2435,7 @@ mysql_dissect_exec_bit(tvbuff_t *tvb, packet_info *pinfo _U_, int *param_offset,
 }
 
 static void
-mysql_dissect_exec_blob(tvbuff_t *tvb, packet_info *pinfo _U_, int *param_offset, proto_item *field_tree, unsigned encoding _U_)
+mysql_dissect_exec_blob(tvbuff_t *tvb, packet_info *pinfo, int *param_offset, proto_item *field_tree, unsigned encoding _U_)
 {
 	int lenfle;
 	uint64_t param_len;
@@ -2347,6 +2443,7 @@ mysql_dissect_exec_blob(tvbuff_t *tvb, packet_info *pinfo _U_, int *param_offset
 	lenfle = tvb_get_fle(tvb, field_tree, *param_offset, &param_len, NULL);
 	proto_tree_add_item(field_tree, hf_mysql_exec_field_blob_length, tvb, *param_offset, lenfle, ENC_BIG_ENDIAN);
 	*param_offset += lenfle;
+	param_len = mysql_check_length(tvb, pinfo, field_tree, *param_offset, param_len);
 
 	proto_tree_add_item(field_tree, hf_mysql_exec_field_blob,
 			    tvb, *param_offset, (int)param_len, ENC_NA);
@@ -2354,7 +2451,7 @@ mysql_dissect_exec_blob(tvbuff_t *tvb, packet_info *pinfo _U_, int *param_offset
 }
 
 static void
-mysql_dissect_exec_geometry(tvbuff_t *tvb, packet_info *pinfo _U_, int *param_offset, proto_item *field_tree, unsigned encoding _U_)
+mysql_dissect_exec_geometry(tvbuff_t *tvb, packet_info *pinfo, int *param_offset, proto_item *field_tree, unsigned encoding _U_)
 {
 	int lenfle;
 	uint64_t param_len;
@@ -2362,6 +2459,7 @@ mysql_dissect_exec_geometry(tvbuff_t *tvb, packet_info *pinfo _U_, int *param_of
 	lenfle = tvb_get_fle(tvb, field_tree, *param_offset, &param_len, NULL);
 	proto_tree_add_item(field_tree, hf_mysql_exec_field_geometry_length, tvb, *param_offset, lenfle, ENC_BIG_ENDIAN);
 	*param_offset += lenfle;
+	param_len = mysql_check_length(tvb, pinfo, field_tree, *param_offset, param_len);
 
 	proto_tree_add_item(field_tree, hf_mysql_exec_field_geometry,
 			    tvb, *param_offset, (int)param_len, ENC_NA);
@@ -2380,6 +2478,7 @@ mysql_dissect_exec_json(tvbuff_t *tvb, packet_info *pinfo, int *param_offset, pr
 	lenfle = tvb_get_fle(tvb, field_tree, *param_offset, &param_len, NULL);
 	proto_tree_add_item(field_tree, hf_mysql_exec_field_json_length, tvb, *param_offset, lenfle, ENC_BIG_ENDIAN);
 	*param_offset += lenfle;
+	param_len = mysql_check_length(tvb, pinfo, field_tree, *param_offset, param_len);
 
 	next_tvb = tvb_new_subset_length(tvb, *param_offset, (int)param_len);
 	call_dissector_only(json_handle, next_tvb, pinfo, field_tree, NULL);
@@ -2550,6 +2649,7 @@ mysql_dissect_exec_param(proto_item *req_tree, tvbuff_t *tvb, int *offset,
 	if (queryattrs) {
 		lenfle = tvb_get_fle(tvb, field_tree, *offset, &param_name_len, NULL);
 		*offset += lenfle;
+		mysql_check_length(tvb, pinfo, field_tree, *offset, param_name_len);
 		if (param_name_len>0) {
 			proto_tree_add_item(field_tree, hf_mysql_param_name, tvb, *offset, (int)param_name_len, ENC_ASCII);
 			*offset += (int)param_name_len;
@@ -2590,7 +2690,8 @@ mysql_exec_param_offset(tvbuff_t *tvb, proto_tree *req_tree, int offset, int par
 		lenfle = tvb_get_fle(tvb, req_tree, offset, &param_length, NULL);
 		offset += lenfle;
 		// param data
-		tvb_ensure_bytes_exist(tvb, offset, (int)param_length);
+		if (param_length > (uint64_t)tvb_reported_length_remaining(tvb, offset))
+			THROW(ReportedBoundsError);
 		offset += (int)param_length;
 	}
 
@@ -2874,8 +2975,10 @@ mysql_dissect_request(tvbuff_t *tvb,packet_info *pinfo, int offset, proto_tree *
 		stmt_data = (my_stmt_data_t *)wmem_tree_lookup32(conn_data->stmts, stmt_id);
 		if (stmt_data != NULL) {
 			uint16_t data_param = tvb_get_letohs(tvb, offset);
-			if (stmt_data->param_metas.count > data_param) {
-				stmt_data->param_metas.flags[data_param] |= MYSQL_PARAM_FLAG_STREAMED;
+			if (stmt_data->param_metas.count > data_param && !PINFO_FD_VISITED(pinfo)) {
+				my_metadata_t meta = mysql_get_metadata(&stmt_data->param_metas, data_param);
+				meta.flags |= MYSQL_PARAM_FLAG_STREAMED;
+				mysql_set_metadata(&stmt_data->param_metas, data_param, &meta);
 			}
 		}
 
@@ -2908,21 +3011,37 @@ mysql_dissect_request(tvbuff_t *tvb,packet_info *pinfo, int offset, proto_tree *
 		if (stmt_data != NULL) {
 			uint32_t row_nr = 1;
 			proto_item *param_tree;
+			uint16_t bulk_flags = 0;
+			/* The types sent in this PDU are used for its rows on
+			 * every pass; the statement keeps them (for later
+			 * PDUs) only from the first pass. */
+			const my_metadata_list_t *bulk_metas = &stmt_data->param_metas;
+			my_metadata_list_t *sent_metas = NULL;
 
-			mariadb_dissect_caps_or_flags(tvb, offset, FT_UINT16, req_tree, hf_mariadb_bulk_caps_flags, mariadb_bulk_caps_flags, &stmt_data->bulk_flags);
+			mariadb_dissect_caps_or_flags(tvb, offset, FT_UINT16, req_tree, hf_mariadb_bulk_caps_flags, mariadb_bulk_caps_flags, &bulk_flags);
+			if (!PINFO_FD_VISITED(pinfo)) {
+				stmt_data->bulk_flags = bulk_flags;
+			}
 			offset += 2;
 
-			if ((stmt_data->bulk_flags & MARIADB_BULK_SEND_TYPES) && stmt_data->param_metas.count)
+			if ((bulk_flags & MARIADB_BULK_SEND_TYPES) && stmt_data->param_metas.count)
 			{
+				sent_metas = mysql_new_metadata_list(pinfo->pool, stmt_data->param_metas.count);
+				bulk_metas = sent_metas;
 				tf = proto_tree_add_item(req_tree, hf_mariadb_bulk_paramtypes, tvb, offset, -1, ENC_NA);
 				param_tree = proto_item_add_subtree(tf, ett_exec_param);
 				for (stmt_pos = 0; stmt_pos < stmt_data->param_metas.count; stmt_pos++) {
-					stmt_data->param_metas.types[stmt_pos] = tvb_get_uint8(tvb, offset);
+					my_metadata_t meta = { 0, 0, 0 };
+					meta.type = tvb_get_uint8(tvb, offset);
 					proto_tree_add_item(param_tree, hf_mysql_fld_type, tvb, offset, 1, ENC_NA);
 					offset+= 1;
-					stmt_data->param_metas.flags[stmt_pos] = tvb_get_uint8(tvb, offset);
+					meta.flags = tvb_get_uint8(tvb, offset);
 					proto_tree_add_item(param_tree, hf_mysql_exec_unsigned, tvb, offset, 1, ENC_NA);
 					offset+= 1;
+					mysql_set_metadata(sent_metas, (unsigned)stmt_pos, &meta);
+					if (!PINFO_FD_VISITED(pinfo)) {
+						mysql_set_metadata(&stmt_data->param_metas, (unsigned)stmt_pos, &meta);
+					}
 				}
 			}
 			while (tvb_reported_length_remaining(tvb, offset) > 0){
@@ -2940,7 +3059,7 @@ mysql_dissect_request(tvbuff_t *tvb,packet_info *pinfo, int offset, proto_tree *
 					if (!indicator) {
 						int dissector_index= 0;
 						while (mysql_exec_dissectors[dissector_index].dissector != NULL) {
-							if (mysql_exec_dissectors[dissector_index].type == stmt_data->param_metas.types[stmt_pos])
+							if (mysql_exec_dissectors[dissector_index].type == mysql_get_metadata(bulk_metas, (unsigned)stmt_pos).type)
 	/*	&&
 								mysql_exec_dissectors[dissector_index].unsigned_flag == stmt_data->param_flags[stmt_pos]) */
 							{
@@ -2994,6 +3113,11 @@ mysql_dissect_request(tvbuff_t *tvb,packet_info *pinfo, int offset, proto_tree *
 				proto_tree_add_uint64(req_tree, hf_mysql_num_params, tvb, offset, lenfle, param_count);
 				offset += lenfle;
 			}
+			if (param_count > (uint64_t)tvb_reported_length_remaining(tvb, offset) * 8) {
+				/* The NULL bitmap alone would not fit. */
+				expert_add_info_format(pinfo, req_tree, &ei_mysql_invalid_length, "Invalid length: %" PRIu64, param_count);
+				THROW(ReportedBoundsError);
+			}
 			if (param_count != 0) {
 				uint8_t stmt_bound;
 				int null_bitmap_length;
@@ -3020,7 +3144,7 @@ mysql_dissect_request(tvbuff_t *tvb,packet_info *pinfo, int offset, proto_tree *
 							// this means we don't have flags for them.
 							flags = 0;
 						} else {
-							flags = (uint8_t)stmt_data->param_metas.flags[stmt_pos];
+							flags = (uint8_t)mysql_get_metadata(&stmt_data->param_metas, (unsigned)stmt_pos).flags;
 						}
 						if (!mysql_dissect_exec_param(req_tree, tvb, &offset, &param_offset,
 									      flags, pinfo, encoding,
@@ -3262,7 +3386,7 @@ mysql_dissect_response(tvbuff_t *tvb, packet_info *pinfo, int offset,
 			offset+=1;
 			proto_item_append_text(pi, " - %s", val_to_str(pinfo->pool, RESPONSE_OK, state_vals, "Unknown (%u)"));
 			offset = mysql_dissect_ok_packet(tvb, pinfo, offset, tree, conn_data);
-			if (conn_data->compressed_state == MYSQL_COMPRESS_INIT) {
+			if (!PINFO_FD_VISITED(pinfo) && conn_data->compressed_state == MYSQL_COMPRESS_INIT) {
 				/* This is the OK packet which follows the compressed protocol setup */
 				conn_data->compressed_state = MYSQL_COMPRESS_ACTIVE;
 				conn_data->frame_start_compressed = pinfo->num;
@@ -3451,12 +3575,14 @@ add_session_tracker_entry_to_tree(tvbuff_t *tvb, packet_info *pinfo, proto_item 
 	lenfle = tvb_get_fle(tvb, session_track_tree, offset, &length, NULL);
 	proto_tree_add_uint64(session_track_tree, hf_mysql_session_track_length, tvb, offset, lenfle, length);
 	offset += lenfle;
+	mysql_check_length(tvb, pinfo, session_track_tree, offset, length);
 
 	switch (data_type) {
 	case 0: /* SESSION_SYSVARS_TRACKER */
 		lenfle = tvb_get_fle(tvb, session_track_tree, offset, &lenstr, NULL);
 		proto_tree_add_uint64(session_track_tree, hf_mysql_session_track_sysvar_length, tvb, offset, lenfle, lenstr);
 		offset += lenfle;
+		mysql_check_length(tvb, pinfo, session_track_tree, offset, lenstr);
 
 		proto_tree_add_item(session_track_tree, hf_mysql_session_track_sysvar_name, tvb, offset, (int)lenstr, ENC_ASCII);
 		if (tvb_strneql(tvb, offset, "character_set_client", lenstr) == 0) {
@@ -3469,6 +3595,7 @@ add_session_tracker_entry_to_tree(tvbuff_t *tvb, packet_info *pinfo, proto_item 
 		lenfle = tvb_get_fle(tvb, session_track_tree, offset, &lenstr, NULL);
 		proto_tree_add_uint64(session_track_tree, hf_mysql_session_track_sysvar_length, tvb, offset, lenfle, lenstr);
 		offset += lenfle;
+		mysql_check_length(tvb, pinfo, session_track_tree, offset, lenstr);
 
 		proto_tree_add_item_ret_string(session_track_tree, hf_mysql_session_track_sysvar_value, tvb, offset, (int)lenstr, ENC_ASCII, pinfo->pool, &sysvar_value);
 		if (charset_client) {
@@ -3482,6 +3609,7 @@ add_session_tracker_entry_to_tree(tvbuff_t *tvb, packet_info *pinfo, proto_item 
 		lenfle = tvb_get_fle(tvb, session_track_tree, offset, &lenstr, NULL);
 		proto_tree_add_uint64(session_track_tree, hf_mysql_session_track_schema_length, tvb, offset, lenfle, lenstr);
 		offset += lenfle;
+		mysql_check_length(tvb, pinfo, session_track_tree, offset, lenstr);
 
 		proto_tree_add_item(session_track_tree, hf_mysql_session_track_schema, tvb, offset, (int)lenstr, ENC_ASCII);
 		offset += (int)lenstr;
@@ -3496,6 +3624,7 @@ add_session_tracker_entry_to_tree(tvbuff_t *tvb, packet_info *pinfo, proto_item 
 		lenfle = tvb_get_fle(tvb, session_track_tree, offset, &lenstr, NULL);
 		proto_tree_add_uint64(session_track_tree, hf_mysql_session_track_gtids_length, tvb, offset, lenfle, lenstr);
 		offset += lenfle;
+		mysql_check_length(tvb, pinfo, session_track_tree, offset, lenstr);
 
 		proto_tree_add_item(session_track_tree, hf_mysql_session_track_gtids, tvb, offset, (int)lenstr, ENC_ASCII);
 		offset += (int)lenstr;
@@ -3504,6 +3633,7 @@ add_session_tracker_entry_to_tree(tvbuff_t *tvb, packet_info *pinfo, proto_item 
 		lenfle = tvb_get_fle(tvb, session_track_tree, offset, &lenstr, NULL);
 		proto_tree_add_uint64(session_track_tree, hf_mysql_session_track_transaction_characteristics_length, tvb, offset, lenfle, lenstr);
 		offset += lenfle;
+		mysql_check_length(tvb, pinfo, session_track_tree, offset, lenstr);
 
 		proto_tree_add_item(session_track_tree, hf_mysql_session_track_transaction_characteristics, tvb, offset, (int)lenstr, ENC_ASCII);
 		offset += (int)lenstr;
@@ -3512,6 +3642,7 @@ add_session_tracker_entry_to_tree(tvbuff_t *tvb, packet_info *pinfo, proto_item 
 		lenfle = tvb_get_fle(tvb, session_track_tree, offset, &lenstr, NULL);
 		proto_tree_add_uint64(session_track_tree, hf_mysql_session_track_transaction_state_length, tvb, offset, lenfle, lenstr);
 		offset += lenfle;
+		mysql_check_length(tvb, pinfo, session_track_tree, offset, lenstr);
 
 		proto_tree_add_item(session_track_tree, hf_mysql_session_track_transaction_state, tvb, offset, (int)lenstr, ENC_ASCII);
 		offset += (int)lenstr;
@@ -3550,6 +3681,7 @@ add_extended_meta_entry_to_tree(tvbuff_t *tvb, packet_info *pinfo, proto_item *t
 	lenfle = tvb_get_fle(tvb, extmeta_tree, offset, &lenstr, NULL);
 	proto_tree_add_uint64(extmeta_tree, hf_mariadb_extmeta_length, tvb, offset, lenfle, lenstr);
 	offset += lenfle;
+	mysql_check_length(tvb, pinfo, extmeta_tree, offset, lenstr);
 
 	switch (data_type) {
 	case 0: /* TYPE */
@@ -3745,12 +3877,10 @@ mysql_dissect_result_header(tvbuff_t *tvb, packet_info *pinfo, int offset,
 		expert_add_info_format(pinfo, tree, &ei_mysql_invalid_length, "Invalid length: %" PRIu64, num_fields);
 		return tvb_reported_length_remaining(tvb, 0);
 	} else if (send_meta) {
-		field_metas = wmem_new(wmem_file_scope(), my_metadata_list_t);
-		field_metas->count = (uint16_t)num_fields;
-		field_metas->flags = (uint16_t *)wmem_alloc0_array(wmem_file_scope(), uint16_t, (size_t)num_fields);
-		field_metas->types = (uint8_t *)wmem_alloc0_array(wmem_file_scope(), uint8_t, (size_t)num_fields);
-		field_metas->encodings = (unsigned *)wmem_alloc0_array(wmem_file_scope(), unsigned, (size_t)num_fields);
-		mysql_set_field_metas(pinfo, conn_data, field_metas);
+		if (!PINFO_FD_VISITED(pinfo)) {
+			field_metas = mysql_new_metadata_list(wmem_file_scope(), (unsigned)num_fields);
+			mysql_set_field_metas(pinfo, conn_data, field_metas);
+		}
 	} else {
 		if (my_frame_data->stmt_id) {
 			stmt_data = (my_stmt_data_t *)wmem_tree_lookup32(conn_data->stmts, my_frame_data->stmt_id);
@@ -3935,10 +4065,14 @@ mysql_dissect_field_packet(tvbuff_t *tvb, proto_item *pi _U_, int offset, proto_
 				expert_add_info_format(pinfo, tree, &ei_mysql_invalid_length, "Invalid length: %" PRIu64, fieldpos);
 				return tvb_reported_length_remaining(tvb, 0);
 			}
-			my_frame_data->field_metas.types[fieldpos] = fld_type;
-			my_frame_data->field_metas.flags[fieldpos] = fld_flag;
-			if (conn_data->clnt_caps & MYSQL_CAPS_CU) {
-				my_frame_data->field_metas.encodings[fieldpos] = fld_encoding;
+			if (!PINFO_FD_VISITED(pinfo)) {
+				my_metadata_t meta = mysql_get_metadata(&my_frame_data->field_metas, (unsigned)fieldpos);
+				meta.type = fld_type;
+				meta.flags = fld_flag;
+				if (conn_data->clnt_caps & MYSQL_CAPS_CU) {
+					meta.encoding = fld_encoding;
+				}
+				mysql_set_metadata(&my_frame_data->field_metas, (unsigned)fieldpos, &meta);
 			}
 		}
 	}
@@ -3966,7 +4100,7 @@ mysql_dissect_text_row_packet(tvbuff_t *tvb, int offset, proto_tree *tree, const
 	unsigned encoding;
 	while (tvb_reported_length_remaining(tvb, offset) > 0) {
 		if (fieldpos < my_frame_data->field_metas.count) {
-			encoding = my_frame_data->field_metas.encodings[fieldpos];
+			encoding = mysql_get_metadata(&my_frame_data->field_metas, fieldpos).encoding;
 		} else {
 			encoding = my_frame_data->encoding_results;
 		}
@@ -4000,10 +4134,9 @@ mysql_dissect_binary_row_packet(tvbuff_t *tvb, packet_info *pinfo, proto_item *p
 				// data is not null
 				if (tvb_reported_length_remaining(tvb, offset) > 0) {
 					bf_tree = proto_tree_add_subtree(tree, tvb, offset, -1, ett_mysql_binary_field, &ti, "Binary Field");
+					my_metadata_t meta = mysql_get_metadata(&my_frame_data->field_metas, fieldpos);
 					if (!mysql_dissect_binary_row_value(tvb, pinfo, pi, &offset, bf_tree,
-					                                    my_frame_data->field_metas.types[fieldpos],
-					                                    my_frame_data->field_metas.flags[fieldpos],
-														my_frame_data->field_metas.encodings[fieldpos]))
+					                                    meta.type, meta.flags, meta.encoding))
 						break;
 				}
 			} else {
@@ -4041,8 +4174,6 @@ mysql_dissect_response_prepare(tvbuff_t *tvb, packet_info *pinfo, int offset, pr
 {
 	my_stmt_data_t *stmt_data;
 	my_metadata_list_t *field_metas;
-	my_metadata_list_t *param_metas;
-
 	uint32_t stmt_id;
 	uint16_t stmt_num_fields;
 	uint16_t stmt_num_params;
@@ -4067,25 +4198,12 @@ mysql_dissect_response_prepare(tvbuff_t *tvb, packet_info *pinfo, int offset, pr
 		}
 #endif
 
-		stmt_data = wmem_new(wmem_file_scope(), struct my_stmt_data);
-		param_metas = wmem_new(wmem_file_scope(), my_metadata_list_t);
-		param_metas->count = stmt_num_params;
-		param_metas->flags = (uint16_t *)wmem_alloc0_array(wmem_file_scope(), uint16_t, param_metas->count);
-		param_metas->types = (uint8_t *)wmem_alloc0_array(wmem_file_scope(), uint8_t, param_metas->count);
-		/* parameters always come from the client, and so are always in
-		 * character_set_client, so this should not be used. We can
-		 * allocate it to reduce the chance of deferencing a NULL
-		 * pointer dereference, but perhaps the parameter metadata
-		 * should be a different type. */
-		param_metas->encodings = (unsigned *)wmem_alloc0_array(wmem_file_scope(), unsigned, param_metas->count);
-		stmt_data->param_metas = *param_metas;
-
-		field_metas = wmem_new(wmem_file_scope(), my_metadata_list_t);
-		field_metas->count = stmt_num_fields;
-		field_metas->flags = (uint16_t *)wmem_alloc0_array(wmem_file_scope(), uint16_t, field_metas->count);
-		field_metas->types = (uint8_t *)wmem_alloc0_array(wmem_file_scope(), uint8_t, field_metas->count);
-		field_metas->encodings = (unsigned *)wmem_alloc0_array(wmem_file_scope(), unsigned, field_metas->count);
-		stmt_data->field_metas = *field_metas;
+		stmt_data = wmem_new0(wmem_file_scope(), struct my_stmt_data);
+		/* The parameter and field definitions follow in later
+		 * packets; the entries are added as they are dissected. */
+		stmt_data->param_metas = *mysql_new_metadata_list(wmem_file_scope(), stmt_num_params);
+		stmt_data->field_metas = *mysql_new_metadata_list(wmem_file_scope(), stmt_num_fields);
+		field_metas = &stmt_data->field_metas;
 
 		wmem_tree_insert32(conn_data->stmts, stmt_id, stmt_data);
 
@@ -4767,6 +4885,11 @@ get_mysql_pdu_len(packet_info *pinfo _U_, tvbuff_t *tvb, int offset, void *data 
 	return len;
 }
 
+#define MYSQL_FRAME_TREE_KEY 0
+/* Most PDUs dissected from one (decompressed) segment; each of them takes
+ * memory for its state for the lifetime of the capture file. */
+#define MYSQL_MAX_PDUS_PER_CALL 16384
+
 /* dissector main function: handle one PDU */
 static int
 dissect_mysql_pdu(tvbuff_t *tvb, packet_info *pinfo, proto_tree *tree, void* data _U_)
@@ -4784,6 +4907,7 @@ dissect_mysql_pdu(tvbuff_t *tvb, packet_info *pinfo, proto_tree *tree, void* dat
 	proto_item *pi;
 #endif
 	struct mysql_frame_data  *mysql_frame_data_p;
+	wmem_tree_t     *frame_tree;
 
 	/* get conversation, create if necessary*/
 	conversation= find_or_create_conversation(pinfo);
@@ -4791,9 +4915,15 @@ dissect_mysql_pdu(tvbuff_t *tvb, packet_info *pinfo, proto_tree *tree, void* dat
 	/* get associated state information, create if necessary */
 	conn_data = find_or_create_mysql_conn_data(conversation);
 
-	/* Using tvb_raw_offset(tvb) allows storage of multiple "proto data" in a single frame
-	 * (when there are multiple MySQL pdus in a single frame) */
-	mysql_frame_data_p = (struct mysql_frame_data *)p_get_proto_data(wmem_file_scope(), pinfo, proto_mysql, tvb_raw_offset(tvb));
+	/* There can be many MySQL PDUs in a single frame. The per-PDU data
+	 * is kept in one tree per frame, keyed by tvb_raw_offset(tvb), because
+	 * the proto data of a frame is a list searched linearly. */
+	frame_tree = (wmem_tree_t *)p_get_proto_data(wmem_file_scope(), pinfo, proto_mysql, MYSQL_FRAME_TREE_KEY);
+	if (!frame_tree) {
+		frame_tree = wmem_tree_new(wmem_file_scope());
+		p_add_proto_data(wmem_file_scope(), pinfo, proto_mysql, MYSQL_FRAME_TREE_KEY, frame_tree);
+	}
+	mysql_frame_data_p = (struct mysql_frame_data *)wmem_tree_lookup32(frame_tree, (uint32_t)tvb_raw_offset(tvb));
 	if (!mysql_frame_data_p) {
 		/*  We haven't seen this frame before.  Store the state of the
 		 *  conversation now so if/when we dissect the frame again
@@ -4807,7 +4937,7 @@ dissect_mysql_pdu(tvbuff_t *tvb, packet_info *pinfo, proto_tree *tree, void* dat
 		mysql_frame_data_p->field_metas = conn_data->field_metas;
 		mysql_frame_data_p->encoding_client = conn_data->encoding_client;
 		mysql_frame_data_p->encoding_results = conn_data->encoding_results;
-		p_add_proto_data(wmem_file_scope(), pinfo, proto_mysql, tvb_raw_offset(tvb), mysql_frame_data_p);
+		wmem_tree_insert32(frame_tree, (uint32_t)tvb_raw_offset(tvb), mysql_frame_data_p);
 	}
 
 	ti = proto_tree_add_item(tree, proto_mysql, tvb, offset, -1, ENC_NA);
@@ -4867,7 +4997,7 @@ dissect_mysql_pdu(tvbuff_t *tvb, packet_info *pinfo, proto_tree *tree, void* dat
 			col_set_str(pinfo->cinfo, COL_INFO, "Login Request");
 			offset = mysql_dissect_login(tvb, pinfo, offset, mysql_tree, conn_data);
 
-			if (conn_data->compressed_state == MYSQL_COMPRESS_NONE) {
+			if (!PINFO_FD_VISITED(pinfo) && conn_data->compressed_state == MYSQL_COMPRESS_NONE) {
 				// If both zlib and ZSTD flags are set then zlib is used.
 				if ((conn_data->srv_caps & MYSQL_CAPS_CP) && (conn_data->clnt_caps & MYSQL_CAPS_CP)) {
 					conn_data->compressed_state = MYSQL_COMPRESS_INIT;
@@ -4925,7 +5055,12 @@ dissect_mysql_decompressed_pdus(tvbuff_t *tvb, packet_info *pinfo, proto_tree *t
 	volatile int offset = 0;
 	int offset_before;
 	unsigned int remaining, pdu_len;
+	volatile unsigned num_pdus = 0;
 	while (tvb_reported_length_remaining(tvb, offset)) {
+		if (++num_pdus > MYSQL_MAX_PDUS_PER_CALL) {
+			proto_tree_add_expert_remaining(tree, pinfo, &ei_mysql_too_many_pdus, tvb, offset);
+			break;
+		}
 		remaining = tvb_ensure_reported_length_remaining(tvb, offset);
 		if (remaining < 3) {
 			pinfo->desegment_offset = offset;
@@ -5030,7 +5165,7 @@ dissect_mysql_compressed_pdu(tvbuff_t *tvb, packet_info *pinfo, proto_tree *tree
 #endif
 		case MYSQL_COMPRESS_ALG_ZLIB:
 		default:
-			next_tvb = tvb_child_uncompress_zlib(tvb, tvb, offset, clen);
+			next_tvb = tvb_child_uncompress_zlib_max(tvb, tvb, offset, clen, ulen);
 			break;
 		}
 		if (next_tvb) {
@@ -6511,6 +6646,7 @@ void proto_register_mysql(void)
 		{ &ei_mysql_unknown_response, { "mysql.unknown_response", PI_UNDECODED, PI_WARN, "unknown/invalid response", EXPFILL }},
 		{ &ei_mysql_invalid_length, { "mysql.invalid_length", PI_MALFORMED, PI_ERROR, "Invalid length", EXPFILL }},
 		{ &ei_mysql_compression, { "mysql.uncompress_failure", PI_MALFORMED, PI_WARN, "Can't uncompress packet", EXPFILL }},
+		{ &ei_mysql_too_many_pdus, { "mysql.too_many_pdus", PI_PROTOCOL, PI_WARN, "Too many MySQL PDUs in one packet, the rest is not dissected", EXPFILL }},
 	};
 
 	module_t *mysql_module;

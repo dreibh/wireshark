@@ -551,6 +551,81 @@ class TestDfilterXor:
         dfilter = 'eth ^^ ip.proto in {"udp", "tcp"}'
         checkDFilterCount(dfilter, 2)
 
+    def test_xor_6(self, checkDFilterCount):
+        # True for an odd number of true operands. ipoipoip.pcap has
+        # a TCP frame with IP in IP in IP, and a UDP frame with one IP
+        # layer, so this matches only the UDP frame.
+        dfilter = 'tcp xor udp xor ip#3'
+        checkDFilterCount(dfilter, 1)
+
+    def test_xor_7(self, checkDFilterCount):
+        # This matches only the TCP frame.
+        dfilter = 'tcp xor (udp xor ip#2) xor ip'
+        checkDFilterCount(dfilter, 1)
+
+    def test_xor_8(self, checkDFilterCount):
+        dfilter = 'tcp xor udp xor ip'
+        checkDFilterCount(dfilter, 0)
+
+    def test_xor_chain(self, checkDFilterSucceed):
+        # This used to take time and memory exponential in the length.
+        dfilter = ' xor '.join(['frame'] * 100)
+        checkDFilterSucceed(dfilter)
+
+class TestDfilterDepth:
+    # Long chains of left-associative operators build deep syntax trees
+    # without nesting (which the parser's stack limits), and the functions
+    # that walk the tree are recursive. DFILTER_MAX_DEPTH is 1000.
+    error = "nested too deeply"
+
+    def test_depth_or_max(self, checkDFilterSucceed):
+        # 999 "or"s on top of the leaves make a tree 1000 deep.
+        dfilter = ' or '.join(['frame'] * 1000)
+        checkDFilterSucceed(dfilter)
+
+    def test_depth_or(self, checkDFilterFail):
+        dfilter = ' or '.join(['frame'] * 1001)
+        checkDFilterFail(dfilter, self.error)
+
+    def test_depth_arithmetic(self, checkDFilterFail):
+        dfilter = 'frame.len == ' + '+'.join(['1'] * 5000)
+        checkDFilterFail(dfilter, self.error)
+
+    def test_depth_slice(self, checkDFilterFail):
+        dfilter = 'frame' + '[1:]' * 5000
+        checkDFilterFail(dfilter, self.error)
+
+    def test_depth_function_param(self, checkDFilterFail):
+        dfilter = 'len(frame' + '[1:]' * 5000 + ') == 1'
+        checkDFilterFail(dfilter, self.error)
+
+    def test_depth_set_element(self, checkDFilterFail):
+        dfilter = 'frame.len in {1, ' + '+'.join(['1'] * 5000) + '}'
+        checkDFilterFail(dfilter, self.error)
+
+    def test_depth_xor(self, checkDFilterFail):
+        # A too-deep operand of "xor" fails like any other.
+        dfilter = '(' + ' or '.join(['frame'] * 1001) + ') xor frame'
+        checkDFilterFail(dfilter, self.error)
+
+    def test_depth_syntax_error(self, checkDFilterFail):
+        # The parser frees what it has built (recursively).
+        dfilter = 'frame.len == ' + '+'.join(['1'] * 5000) + ')'
+        checkDFilterFail(dfilter, self.error)
+
+    # Nesting is limited by the parser's stack (YYSTACKDEPTH).
+    def test_depth_parens(self, checkDFilterFail):
+        dfilter = '(' * 200 + 'frame' + ')' * 200
+        checkDFilterFail(dfilter, self.error)
+
+    def test_depth_not(self, checkDFilterFail):
+        dfilter = 'not ' * 200 + 'frame'
+        checkDFilterFail(dfilter, self.error)
+
+    def test_depth_function(self, checkDFilterFail):
+        dfilter = 'len(' * 200 + 'frame' + ')' * 200 + ' == 1'
+        checkDFilterFail(dfilter, self.error)
+
 class TestDfilterTFSValueString:
     trace_file = "http.pcap"
 

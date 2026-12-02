@@ -365,6 +365,12 @@ static int SMB2 = 2;
 void proto_reg_handoff_mswsp(void);
 
 static expert_field ei_mswsp_invalid_variant_type;
+static expert_field ei_mswsp_invalid_restriction_type;
+static expert_field ei_mswsp_invalid_relop;
+static expert_field ei_mswsp_invalid_sort_type;
+static expert_field ei_mswsp_invalid_length;
+static expert_field ei_mswsp_invalid_cbreserved;
+static expert_field ei_mswsp_invalid_rows;
 static expert_field ei_missing_msg_context;
 static expert_field ei_mswsp_msg_cpmsetbinding_ccolumns;
 
@@ -656,12 +662,18 @@ struct rows_data {
 };
 
 
-struct message_data {
+/* Key of a message in the per conversation message map, and of the
+ * per-request-type tree used to find the latest earlier request. */
+struct message_key {
 	uint32_t fid;
 	unsigned frame;
 	uint16_t msg_id;
 	bool is_request;
 	int smb_level;
+};
+
+struct message_data {
+	struct message_key key;
 	union {
 		struct CPMSetBindingsIn bindingsin;/* CPMBindingIn request */
 		struct rows_data rowsin; /*CPMGetRowsIn request*/
@@ -670,20 +682,32 @@ struct message_data {
 };
 
 struct mswsp_ct {
-	GSList *GSL_message_data;
+	wmem_map_t *messages;  /* struct message_key -> struct message_data */
+	wmem_map_t *requests;  /* struct message_key (frame 0) -> wmem_tree_t (frame -> message_data) */
 };
 
-static int msg_data_find(struct message_data *a, struct message_data *b)
+static unsigned message_key_hash(const void *k)
 {
-	if (a->fid == b->fid
-		&& a->frame == b->frame
-		&& a->msg_id == b->msg_id
-		&& a->smb_level == b->smb_level
-		&& a->is_request == b->is_request) {
-		return 0;
-	}
-	return 1;
+	const struct message_key *key = (const struct message_key *)k;
+	unsigned h = key->fid;
+	h = h * 31 + key->frame;
+	h = h * 31 + key->msg_id;
+	h = h * 31 + (key->is_request ? 1 : 0);
+	h = h * 31 + (unsigned)key->smb_level;
+	return h;
 }
+
+static gboolean message_key_equal(const void *a, const void *b)
+{
+	const struct message_key *ka = (const struct message_key *)a;
+	const struct message_key *kb = (const struct message_key *)b;
+	return ka->fid == kb->fid
+		&& ka->frame == kb->frame
+		&& ka->msg_id == kb->msg_id
+		&& ka->smb_level == kb->smb_level
+		&& ka->is_request == kb->is_request;
+}
+
 static  smb_fid_info_t *find_fid_info(smb_info_t *si, uint32_t frame)
 {
 	smb_fid_info_t *fid_info = NULL;
@@ -740,24 +764,40 @@ static bool get_fid_and_frame(packet_info *pinfo, uint32_t *fid, unsigned *frame
 
 static struct message_data *find_or_create_message_data(struct mswsp_ct *conv_data, packet_info *pinfo, uint16_t msg_id, bool is_request, void *data)
 {
-	struct message_data to_find = {0};
+	struct message_key to_find = {0};
 	struct message_data* msg_data = NULL;
-	GSList *result = NULL;
 	int *p_smb_level = (int*)p_get_proto_data(wmem_file_scope(), pinfo, proto_mswsp, 0);
+	if (!p_smb_level) {
+		return NULL;
+	}
 	to_find.is_request = is_request;
 	to_find.msg_id = msg_id;
 	to_find.smb_level = *p_smb_level;
 	if (!get_fid_and_frame(pinfo, &to_find.fid, &to_find.frame, data) || !conv_data) {
 		return msg_data;
 	}
-	result = g_slist_find_custom(conv_data->GSL_message_data,
-								 &to_find, (GCompareFunc)msg_data_find);
-	if (!result) {
-		msg_data = wmem_new(wmem_file_scope(), struct message_data);
-		*msg_data = to_find;
-		conv_data->GSL_message_data = g_slist_prepend(conv_data->GSL_message_data, msg_data);
-	} else {
-		msg_data = (struct message_data*)result->data;
+	msg_data = (struct message_data *)wmem_map_lookup(conv_data->messages, &to_find);
+	if (!msg_data) {
+		struct message_key req_key = {0};
+		wmem_tree_t *tree;
+
+		msg_data = wmem_new0(wmem_file_scope(), struct message_data);
+		msg_data->key = to_find;
+		wmem_map_insert(conv_data->messages, &msg_data->key, msg_data);
+
+		/* index by (fid, msg_id, is_request, smb_level), then by frame */
+		req_key.fid = to_find.fid;
+		req_key.msg_id = to_find.msg_id;
+		req_key.is_request = to_find.is_request;
+		req_key.smb_level = to_find.smb_level;
+		tree = (wmem_tree_t *)wmem_map_lookup(conv_data->requests, &req_key);
+		if (!tree) {
+			struct message_key *tree_key = wmem_new0(wmem_file_scope(), struct message_key);
+			*tree_key = req_key;
+			tree = wmem_tree_new(wmem_file_scope());
+			wmem_map_insert(conv_data->requests, tree_key, tree);
+		}
+		wmem_tree_insert32(tree, msg_data->key.frame, msg_data);
 	}
 	return msg_data;
 }
@@ -774,7 +814,8 @@ static struct mswsp_ct *get_create_converstation_data(packet_info *pinfo)
 	ct = (struct mswsp_ct*)conversation_get_proto_data(conversation, proto_mswsp);
 	if (!ct) {
 		ct = wmem_new(wmem_file_scope(), struct mswsp_ct);
-		ct->GSL_message_data = NULL;
+		ct->messages = wmem_map_new(wmem_file_scope(), message_key_hash, message_key_equal);
+		ct->requests = wmem_map_new(wmem_file_scope(), message_key_hash, message_key_equal);
 		conversation_add_proto_data(conversation, proto_mswsp, ct);
 	}
 
@@ -784,22 +825,30 @@ static struct mswsp_ct *get_create_converstation_data(packet_info *pinfo)
 static struct message_data *
 find_matching_request_by_fid(struct mswsp_ct *ct, packet_info *pinfo, uint32_t msg, bool in, void *private_data)
 {
-	uint32_t fid = 0;
-	unsigned frame = 0;
-	GSList *iter;
+	struct message_key key = {0};
+	unsigned frame;
+	wmem_tree_t *tree;
 	int *p_smb_level = (int*)p_get_proto_data(wmem_file_scope(), pinfo, proto_mswsp, 0);
 
-	struct message_data *result = NULL;
-	get_fid_and_frame(pinfo, &fid, &frame, private_data);
-	for (iter = ct->GSL_message_data; iter; iter = iter->next) {
-		struct message_data* data = (struct message_data*)iter->data;
-		if (data->frame < frame && data->fid == fid && data->is_request == in
-			&& data->msg_id == msg && data->smb_level == *p_smb_level) {
-			result = data;
-			break;
-		}
+	if (!ct || !p_smb_level) {
+		return NULL;
 	}
-	return result;
+	get_fid_and_frame(pinfo, &key.fid, &key.frame, private_data);
+	if (key.frame == 0) {
+		return NULL;
+	}
+	key.msg_id = (uint16_t)msg;
+	key.is_request = in;
+	key.smb_level = *p_smb_level;
+	/* the map of trees is keyed with frame 0 */
+	frame = key.frame;
+	key.frame = 0;
+	tree = (wmem_tree_t *)wmem_map_lookup(ct->requests, &key);
+	if (!tree) {
+		return NULL;
+	}
+	/* the latest request in an earlier frame */
+	return (struct message_data *)wmem_tree_lookup32_le(tree, frame - 1);
 }
 
 static struct CPMSetBindingsIn *
@@ -2992,7 +3041,7 @@ static int parse_uin32_array(tvbuff_t *tvb, int offset, proto_tree *tree, uint32
 
 static int parse_padding(tvbuff_t *tvb, int offset, int alignment, proto_tree *pad_tree, const char * txt)
 {
-	if (offset % alignment) {
+	if (alignment > 0 && (offset % alignment)) {
 		const int padding = alignment - (offset % alignment);
 		proto_item *ti;
 		proto_tree_add_subtree(pad_tree, tvb, offset, padding, ett_mswsp_msg_padding, &ti, txt);
@@ -3140,7 +3189,8 @@ static int parse_CTableColumn(tvbuff_t *tvb, packet_info *pinfo, int offset, pro
 	tree = proto_tree_add_subtree(parent_tree, tvb, offset, 0, ett_CTableColumn, &item, txt);
 
 	offset = parse_CFullPropSpec(tvb, pinfo, offset, tree, pad_tree, &v, "PropSpec");
-	col->name = get_name_from_fullpropspec(&v, wmem_file_scope());
+	/* only the first pass keeps the name; later passes must not grow file scope memory */
+	col->name = get_name_from_fullpropspec(&v, PINFO_FD_VISITED(pinfo) ? pinfo->pool : wmem_file_scope());
 	col->vtype = tvb_get_letohl(tvb, offset);
 	vtype_val = (enum vType)col->vtype;
 	vtype_valhi = (enum vType)(col->vtype & 0xFF00);
@@ -3250,7 +3300,7 @@ static int parse_CFullPropSpec(tvbuff_t *tvb, packet_info* pinfo, int offset, pr
 
 	if (v->kind == PRSPEC_LPWSTR) {
 		int len = 2*v->u.propid;
-		proto_tree_add_item_ret_display_string(tree, hf_mswsp_cfullpropspec_propname, tvb, offset, len, ENC_LITTLE_ENDIAN | ENC_UCS_2, wmem_file_scope(), &v->u.name);
+		proto_tree_add_item_ret_display_string(tree, hf_mswsp_cfullpropspec_propname, tvb, offset, len, ENC_LITTLE_ENDIAN | ENC_UCS_2, pinfo->pool, &v->u.name);
 		offset += len;
 	}
 
@@ -3302,7 +3352,12 @@ static int parse_relop(tvbuff_t *tvb, packet_info* pinfo, int offset,  proto_tre
 	const char *str1 = NULL, *str2 = NULL;
 	uint32_t tmp = tvb_get_letohl(tvb, offset);
 	uint32_t modifier = (tmp & 0xF00);
-	DISSECTOR_ASSERT((tmp & 0xf) < PRSomeBits +1);
+	proto_item *ti;
+	bool invalid = false;
+
+	*relop = tmp & 0xf;
+	if ((tmp & 0xf) > PRSomeBits)
+		invalid = true;
 
 	switch(tmp & 0xf) {
 		case PRLT:
@@ -3347,7 +3402,7 @@ static int parse_relop(tvbuff_t *tvb, packet_info* pinfo, int offset,  proto_tre
 				*relop |= PRAny;
 				break;
 			default:
-				DISSECTOR_ASSERT(false);
+				invalid = true;
 				break;
 		}
 		str1 = try_val_to_str((modifier), PR_VALS);
@@ -3356,7 +3411,10 @@ static int parse_relop(tvbuff_t *tvb, packet_info* pinfo, int offset,  proto_tre
 			str2 = wmem_strdup_printf(pinfo->pool, "%s%s", str1, str2);
 		}
 	}
-	proto_tree_add_string_format_value(tree, hf_mswsp_cproprestrict_relop, tvb, offset, 4, str2, "%s (0x%04x)", str2[0]=='\0' ? "" : str2, *relop);
+	ti = proto_tree_add_string_format_value(tree, hf_mswsp_cproprestrict_relop, tvb, offset, 4, str2, "%s (0x%04x)", str2[0]=='\0' ? "" : str2, *relop);
+	if (invalid) {
+		expert_add_info(pinfo, ti, &ei_mswsp_invalid_relop);
+	}
 
 	if (str) {
 		*str = str2;
@@ -3499,13 +3557,15 @@ static const value_string RT_VALS[] =  {
 	{RTReldoc, "RTReldoc"},
 	{RTReuseWhere, "RTReuseWhere"},
 	{RTInternalProp, "RTInternalProp"},
-	{RTPhrase, "RTInternalProp"},
+	{RTPhrase, "RTPhrase"},
 	{0, NULL}
 };
 
 static int parse_rType(tvbuff_t *tvb, packet_info* pinfo, int offset, proto_tree *tree, enum rType *rtype, const char **str)
 {
 	const char *txt = NULL;
+	proto_item *ti;
+	bool unknown = false;
 	uint32_t type = tvb_get_letohl(tvb, offset);
 	switch(type) {
 		case RTNone:
@@ -3562,12 +3622,21 @@ static int parse_rType(tvbuff_t *tvb, packet_info* pinfo, int offset, proto_tree
 		case RTInternalProp:
 			*rtype = RTInternalProp;
 			break;
+		case RTPhrase:
+			*rtype = RTPhrase;
+			break;
 		default:
-			DISSECTOR_ASSERT(false);
+			*rtype = RTNone;
+			unknown = true;
 			break;
 	}
-	txt = val_to_str(pinfo->pool, *rtype, RT_VALS, "0x%.8x");
-	proto_tree_add_string_format_value(tree, hf_mswsp_crestrict_ultype, tvb, offset, 4, txt, "%s (0x%.8x)",  txt[0] == '0' ? "" : txt, *rtype);
+	txt = val_to_str(pinfo->pool, type, RT_VALS, "0x%.8x");
+	ti = proto_tree_add_string_format_value(tree, hf_mswsp_crestrict_ultype, tvb, offset, 4, txt, "%s (0x%.8x)",  txt[0] == '0' ? "" : txt, type);
+	if (unknown) {
+		/* the contents of the restriction cannot be parsed */
+		expert_add_info(pinfo, ti, &ei_mswsp_invalid_restriction_type);
+		THROW(ReportedBoundsError);
+	}
 	if (str) {
 		*str = txt;
 	}
@@ -3816,7 +3885,13 @@ static int vvalue_tvb_vector_internal(tvbuff_t *tvb, packet_info* pinfo, int off
 	/*
 	 * No huge numbers from the wire; now make sure we at least have that data.
 	 */
-	tvb_ensure_bytes_exist(tvb, offset, elsize * num);
+	if (type->tvb_get == NULL) {
+		/* a type whose values this dissector cannot decode */
+		expert_add_info(pinfo, NULL, &ei_mswsp_invalid_variant_type);
+		THROW(ReportedBoundsError);
+	}
+	/* an element of a variable size type is at least a 4 octet length */
+	tvb_ensure_bytes_exist(tvb, offset, (varsize ? 4U : elsize) * num);
 
 	/*
 	 * OK, it exists; allocate a buffer into which to fetch it.
@@ -3828,8 +3903,6 @@ static int vvalue_tvb_vector_internal(tvbuff_t *tvb, packet_info* pinfo, int off
 	DISSECTOR_ASSERT((void*)&val->u == ((void*)&val->u.vt_ui1));
 
 	for (i=0; i<num; i++) {
-		DISSECTOR_ASSERT_HINT(type->tvb_get != 0,
-				      "type that we don't know yet how to handle, please submit a bug with trace");
 		len = type->tvb_get(tvb, pinfo, offset, data);
 		data += elsize;
 		offset += len;
@@ -3889,7 +3962,7 @@ static void vvalue_strbuf_append_ui2(wmem_strbuf_t *strbuf, void *ptr)
 static void vvalue_strbuf_append_ui4(wmem_strbuf_t *strbuf, void *ptr)
 {
 	uint32_t ui4 = *(uint32_t*)ptr;
-	wmem_strbuf_append_printf(strbuf, "%d", ui4);
+	wmem_strbuf_append_printf(strbuf, "%u", ui4);
 }
 
 static void vvalue_strbuf_append_ui8(wmem_strbuf_t *strbuf, void *ptr)
@@ -3924,7 +3997,7 @@ static void vvalue_strbuf_append_blob(wmem_strbuf_t *strbuf, void *ptr)
 
 static void vvalue_strbuf_append_bool(wmem_strbuf_t *strbuf, void *ptr)
 {
-	uint16_t val = *(unsigned*)ptr;
+	uint16_t val = *(uint16_t*)ptr;
 	switch (val) {
 	case 0:
 		wmem_strbuf_append(strbuf, "False");
@@ -3943,6 +4016,11 @@ static void vvalue_strbuf_append_vector(wmem_strbuf_t *strbuf, struct vt_vector 
 	unsigned i;
 	uint8_t *data = val.u.vt_ui1;
 	wmem_strbuf_append_c(strbuf, '[');
+	if (type->strbuf_append == NULL) {
+		wmem_strbuf_append(strbuf, "unsupported");
+		wmem_strbuf_append_c(strbuf, ']');
+		return;
+	}
 	for (i=0; i<val.len; i++) {
 		if (i>0) {
 			wmem_strbuf_append_c(strbuf, ',');
@@ -4019,6 +4097,10 @@ static const char *str_CBaseStorageVariant(struct CBaseStorageVariant *value, bo
 
 	switch (value->vType & 0xFF00) {
 	case 0:
+		if (value->type->strbuf_append == NULL) {
+			wmem_strbuf_append(strbuf, "unsupported");
+			break;
+		}
 		value->type->strbuf_append(strbuf, &value->vValue);
 		break;
 	case VT_ARRAY:
@@ -4075,8 +4157,11 @@ static int parse_CBaseStorageVariant(tvbuff_t *tvb, packet_info *pinfo, int offs
 
 	switch (highType) {
 	case VT_EMPTY:
-		DISSECTOR_ASSERT_HINT(value->type->tvb_get != 0,
-				      "type that we don't know yet how to handle, please submit a bug with trace");
+		if (value->type->tvb_get == NULL) {
+			/* a type that this dissector cannot decode */
+			expert_add_info(pinfo, ti_type, &ei_mswsp_invalid_variant_type);
+			THROW(ReportedBoundsError);
+		}
 		len = value->type->tvb_get(tvb, pinfo, offset, &value->vValue.vt_single);
 		offset += len;
 		break;
@@ -4091,7 +4176,7 @@ static int parse_CBaseStorageVariant(tvbuff_t *tvb, packet_info *pinfo, int offs
 	case VT_ARRAY: {
 		uint16_t cDims, fFeatures;
 		uint32_t cbElements, cElements, lLbound;
-		int num = 1;
+		uint64_t num = 1;
 
 		proto_item_append_text(ti_type, "|VT_ARRAY");
 		tr = proto_item_add_subtree(ti_val, ett_CBaseStorageVariant_Array);
@@ -4113,9 +4198,13 @@ static int parse_CBaseStorageVariant(tvbuff_t *tvb, packet_info *pinfo, int offs
 			proto_tree_add_string_format(tr, hf_mswsp_cbasestorvariant_rgsabound, tvb, offset, 8, "", "Rgsabound[%d]: (%d:%d)", i, cElements, lLbound);
 			offset += 8;
 			num *= cElements;
+			if (num > MAX_VT_VECTOR_SIZE) {
+				/* too many elements; vvalue_tvb_vector_internal() rejects this */
+				num = MAX_VT_VECTOR_SIZE + 1;
+			}
 		}
 
-		len = vvalue_tvb_vector_internal(tvb, pinfo, offset, &value->vValue.vt_array.vData, value->type, num);
+		len = vvalue_tvb_vector_internal(tvb, pinfo, offset, &value->vValue.vt_array.vData, value->type, (unsigned)num);
 		offset += len;
 		break;
 	}
@@ -4161,7 +4250,12 @@ static int parse_CDbColId(tvbuff_t *tvb, packet_info* pinfo, int offset, proto_t
 
 	if (eKind == DBKIND_GUID_NAME) {
 		char *name;
-		int len = ulId;
+		int len;
+		if (ulId > (unsigned)tvb_reported_length_remaining(tvb, offset)) {
+			expert_add_info(pinfo, tree_item, &ei_mswsp_invalid_length);
+			THROW(ReportedBoundsError);
+		}
+		len = (int)ulId;
 		name = (char*)tvb_get_string_enc(pinfo->pool, tvb, offset, len, ENC_LITTLE_ENDIAN | ENC_UCS_2);
 		proto_item_append_text(tree_item, " \"%s\"", name);
 		proto_tree_add_string_format_value(tree, hf_mswsp_cdbcolid_vstring, tvb, offset, len, name, "\"%s\"", name);
@@ -4271,7 +4365,9 @@ static int parse_PropertySetArray(tvbuff_t *tvb, packet_info *pinfo, int offset,
 	}
 
 	proto_item_set_end(item, tvb, offset);
-	DISSECTOR_ASSERT(offset - offset_in == (int)size);
+	if (offset - offset_in != (int)size) {
+		expert_add_info(pinfo, item, &ei_mswsp_invalid_length);
+	}
 	return offset;
 }
 
@@ -4503,9 +4599,10 @@ enum CInGroupSortAggregSet_type {
 	GroupIdValue = 0x03
 };
 
-static int parse_CInGroupSortAggregSet_type(tvbuff_t *tvb, int offset, proto_tree *tree, enum CInGroupSortAggregSet_type *type)
+static int parse_CInGroupSortAggregSet_type(tvbuff_t *tvb, packet_info *pinfo, int offset, proto_tree *tree, enum CInGroupSortAggregSet_type *type)
 {
 	uint8_t tmp = tvb_get_uint8(tvb, offset);
+	proto_item *ti;
 	switch(tmp) {
 		case GroupIdDefault:
 			*type = GroupIdDefault;
@@ -4520,10 +4617,13 @@ static int parse_CInGroupSortAggregSet_type(tvbuff_t *tvb, int offset, proto_tre
 			*type = GroupIdValue;
 			break;
 		default:
-			DISSECTOR_ASSERT(false);
+			*type = GroupIdDefault;
 			break;
 	}
-	proto_tree_add_uint(tree, hf_mswsp_cingroupsortaggregset_type, tvb, offset, 1, *type);
+	ti = proto_tree_add_uint(tree, hf_mswsp_cingroupsortaggregset_type, tvb, offset, 1, tmp);
+	if (tmp > GroupIdValue) {
+		expert_add_info(pinfo, ti, &ei_mswsp_invalid_sort_type);
+	}
 	return offset + 1;
 }
 
@@ -4536,7 +4636,7 @@ static int parse_CInGroupSortAggregSet(tvbuff_t *tvb, packet_info *pinfo, int of
 
 	tree = proto_tree_add_subtree(parent_tree, tvb, offset, 0, ett_CInGroupSortAggregSet, &item, txt);
 
-	offset = parse_CInGroupSortAggregSet_type(tvb, offset, tree, &type);
+	offset = parse_CInGroupSortAggregSet_type(tvb, pinfo, offset, tree, &type);
 	offset = parse_padding(tvb, offset, 4, pad_tree, "CInGroupSortAggregSet");
 
 	if (type == GroupIdValue) {
@@ -4871,6 +4971,12 @@ static int parse_VariantColVector(tvbuff_t *tvb, packet_info* pinfo, int offset,
 		count = variant->content.array_vector.i32.count;
 	}
 	sub_tree = proto_tree_add_subtree(tree, tvb, buf_offset, 0, ett_CRowVariant_Vector, NULL, "values");
+	if (count > 0 && (vt_list_type->size == -1 ?
+			vt_list_type->tvb_get_value_only == NULL : vt_list_type->tvb_get == NULL)) {
+		/* a vector of a type that this dissector cannot decode */
+		expert_add_info(pinfo, sub_tree, &ei_mswsp_invalid_variant_type);
+		THROW(ReportedBoundsError);
+	}
 	for (i = 0; i < count; i++) {
 		uint64_t item_address = 0;
 		int address_of_address = 0;
@@ -4884,14 +4990,13 @@ static int parse_VariantColVector(tvbuff_t *tvb, packet_info* pinfo, int offset,
 			proto_tree_add_uint64_format(sub_tree, hf_mswsp_rowvariant_item_address64, tvb, address_of_address, size, item_address, "address[%d] 0x%" PRIx64, i, item_address);
 		} else {
 			size = 4;
-			item_address = tvb_get_letohl(tvb, buf_offset + (i * size));
+			address_of_address = buf_offset + (i * size);
+			item_address = tvb_get_letohl(tvb, address_of_address);
 			proto_tree_add_uint_format(sub_tree, hf_mswsp_rowvariant_item_address32, tvb, address_of_address, size, (uint32_t)item_address, "address[%d] 0x%x", i, (uint32_t)item_address);
 		}
 		strbuf = wmem_strbuf_new(pinfo->pool, "");
 		if (vt_list_type->size == -1) {
 			/* dynamic type */
-			DISSECTOR_ASSERT_HINT(vt_list_type->tvb_get_value_only != 0,
-								  "appears this is a vector of dynamic types that we don't know yet how to handle, please submit a bug with trace");
 			len = vt_list_type->tvb_get_value_only(tvb, pinfo, (int)(item_address - base_address), 0, &value);
 			vt_list_type->strbuf_append(strbuf, &value);
 		} else {
@@ -4900,9 +5005,6 @@ static int parse_VariantColVector(tvbuff_t *tvb, packet_info* pinfo, int offset,
 			 * Note: not test as not seen in the wild.
 			 */
 			len = vt_list_type->size;
-			DISSECTOR_ASSERT_HINT(vt_list_type->tvb_get != 0,
-					      "appears this is a vector of fixed types that we don't know yet how to handle, please submit a bug with trace");
-
 			vt_list_type->tvb_get(tvb, pinfo, (int)(item_address - base_address), &value);
 			vt_list_type->strbuf_append(strbuf, &value);
 		}
@@ -4968,8 +5070,10 @@ static int parse_VariantCol(tvbuff_t *tvb, packet_info *pinfo, int offset, proto
 			/* single fixed size value type */
 			const char* desc = vt_type->str;
 
-			DISSECTOR_ASSERT_HINT(vt_type->tvb_get != 0,
-					      "appears fixed type that we don't know yet how to handle, please submit a bug with trace");
+			if (vt_type->tvb_get == NULL || vt_type->strbuf_append == NULL) {
+				expert_add_info(pinfo, item, &ei_mswsp_invalid_variant_type);
+				THROW(ReportedBoundsError);
+			}
 			vt_type->tvb_get(tvb, pinfo, offset, &variant->content);
 			vt_type->strbuf_append(strbuf, &variant->content);
 			proto_tree_add_string_format_value(tree, hf_mswsp_rowvariant_item_value, tvb, offset, size, desc, "%s: %s", desc, wmem_strbuf_get_str(strbuf));
@@ -4978,7 +5082,10 @@ static int parse_VariantCol(tvbuff_t *tvb, packet_info *pinfo, int offset, proto
 			int buf_offset = offset;
 			int len;
 			union vt_single non_fixed_size_val;
-			DISSECTOR_ASSERT_HINT(vt_type->tvb_get_value_only != 0, "appears this is a dynamic type that we don't know yet how to handle, please submit a bug with network trace");
+			if (vt_type->tvb_get_value_only == NULL || vt_type->strbuf_append == NULL) {
+				expert_add_info(pinfo, item, &ei_mswsp_invalid_variant_type);
+				THROW(ReportedBoundsError);
+			}
 			if (is_64bit) {
 				variant->content.hyperw = tvb_get_letoh64(tvb, offset);
 				offset += 8;
@@ -5049,6 +5156,14 @@ static int parse_RowsBuffer(tvbuff_t *tvb, packet_info *pinfo, int offset, uint3
 	uint32_t num;
 
 	tree = proto_tree_add_subtree(parent_tree, tvb, offset, 0, ett_GetRowsRow, &item, txt);
+
+	/* every row needs cbRow octets of the buffer; with a zero row size or
+	 * more rows than fit the loop would only walk the same octets */
+	if (num_rows > 0 && (bindingsin->brow == 0 ||
+			(uint64_t)num_rows * bindingsin->brow > (uint64_t)tvb_reported_length_remaining(tvb, offset))) {
+		expert_add_info(pinfo, item, &ei_mswsp_invalid_rows);
+		return offset;
+	}
 
 	for (num = 0; num < num_rows; ++num) {
 		uint32_t col;
@@ -5132,7 +5247,9 @@ static int dissect_CPMConnect(tvbuff_t *tvb, packet_info *pinfo, proto_tree *par
 
 		offset = parse_padding(tvb, offset, 8, pad_tree, "???");
 
-		DISSECTOR_ASSERT(offset == (int)tvb_reported_length(tvb));
+		if (offset != (int)tvb_reported_length(tvb)) {
+			expert_add_info(pinfo, ti, &ei_mswsp_invalid_length);
+		}
 
 		/* make "Padding" the last item */
 		proto_tree_move_item(tree, ti, proto_tree_get_parent(pad_tree));
@@ -5366,7 +5483,13 @@ static int dissect_CPMGetRows(tvbuff_t *tvb, packet_info *pinfo, proto_tree *par
 		}
 
 		if (b_has_arch && bindingsin && rowsin) {
-			offset = parse_padding(tvb, offset, rowsin->cbreserved, pad_tree,
+			if (rowsin->cbreserved == 0 || rowsin->cbreserved > (unsigned)tvb_reported_length_remaining(tvb, offset)) {
+				/* the padding alignment is cbReserved; nothing sensible can follow */
+				int nbytes = tvb_reported_length_remaining(tvb, offset);
+				proto_tree_add_expert_format_remaining(tree, pinfo, &ei_mswsp_invalid_cbreserved, tvb, offset, "Invalid cbReserved %u, %d bytes not dissected", rowsin->cbreserved, nbytes);
+				return tvb_reported_length(tvb);
+			}
+			offset = parse_padding(tvb, offset, (int)rowsin->cbreserved, pad_tree,
 								   "paddingRows");
 			parse_RowsBuffer(tvb, pinfo, offset, num_rows, bindingsin, rowsin, b_64bit_mode, tree, "Rows");
 		} else {
@@ -5511,13 +5634,13 @@ static int dissect_CPMSetBindings(tvbuff_t *tvb, packet_info *pinfo, proto_tree 
 
 		ct = get_create_converstation_data(pinfo);
 
-		request.acolumns = wmem_alloc0_array(wmem_file_scope(), struct CTableColumn, num);
+		request.acolumns = wmem_alloc0_array(PINFO_FD_VISITED(pinfo) ? pinfo->pool : wmem_file_scope(), struct CTableColumn, num);
 		for (n=0; n<num; n++) {
 			offset = parse_padding(tvb, offset, 4, pad_tree, wmem_strdup_printf(pinfo->pool, "padding_aColumns[%u]", n));
 			offset = parse_CTableColumn(tvb, pinfo, offset, tree, pad_tree, &request.acolumns[n], wmem_strdup_printf(pinfo->pool, "aColumns[%u]", n));
 		}
 		data = find_or_create_message_data(ct, pinfo,0xD0,in, private_data);
-		if (data) {
+		if (data && !PINFO_FD_VISITED(pinfo)) {
 			data->content.bindingsin = request;
 		}
 
@@ -7616,6 +7739,12 @@ proto_register_mswsp(void)
 
 	static ei_register_info ei[] = {
 		{ &ei_mswsp_invalid_variant_type, { "mswsp.invalid_variant_type", PI_PROTOCOL, PI_ERROR, "Invalid variant type", EXPFILL }},
+		{ &ei_mswsp_invalid_restriction_type, { "mswsp.invalid_restriction_type", PI_PROTOCOL, PI_ERROR, "Invalid restriction type", EXPFILL }},
+		{ &ei_mswsp_invalid_relop, { "mswsp.invalid_relop", PI_PROTOCOL, PI_WARN, "Invalid relational operator", EXPFILL }},
+		{ &ei_mswsp_invalid_sort_type, { "mswsp.invalid_sort_type", PI_PROTOCOL, PI_ERROR, "Invalid sort aggregate type", EXPFILL }},
+		{ &ei_mswsp_invalid_length, { "mswsp.invalid_length", PI_MALFORMED, PI_ERROR, "Length does not match the message contents", EXPFILL }},
+		{ &ei_mswsp_invalid_cbreserved, { "mswsp.invalid_cbreserved", PI_PROTOCOL, PI_WARN, "Invalid cbReserved", EXPFILL }},
+		{ &ei_mswsp_invalid_rows, { "mswsp.invalid_rows", PI_MALFORMED, PI_ERROR, "Invalid row count or row size", EXPFILL }},
 		{ &ei_missing_msg_context, { "mswsp.msg.cpmgetrows.missing_msg_context", PI_SEQUENCE, PI_WARN, "previous messages needed for context not captured", EXPFILL }},
 		{ &ei_mswsp_msg_cpmsetbinding_ccolumns, { "mswsp.msg.cpmsetbinding.ccolumns.invalid", PI_PROTOCOL, PI_WARN, "Invalid number of cColumns for packet", EXPFILL }}
 	};
