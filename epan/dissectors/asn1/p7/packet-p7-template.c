@@ -16,6 +16,8 @@
 #include <epan/oids.h>
 #include <epan/asn1.h>
 #include <epan/proto_data.h>
+#include <epan/exceptions.h>
+#include <epan/expert.h>
 #include <wsutil/array.h>
 
 #include "packet-ber.h"
@@ -30,10 +32,26 @@
 void proto_register_p7(void);
 void proto_reg_handoff_p7(void);
 
-static uint32_t seqno;
-
 /* Initialize the protocol and registered fields */
 static int proto_p7;
+
+/* Maximum nesting of Filter inside Filter */
+#define P7_MAX_FILTER_NESTING 32
+/* Dissection depth added by the generated code around dissect_p7_Filter */
+#define P7_FILTER_DEPTH_STEP 2
+
+static expert_field ei_p7_filter_too_deep;
+
+/* Dissect an attribute value with the dissector for the attribute type seen
+ * last in the enclosing sequence (the sequences that hold a type reset it on
+ * entry, so that a missing type does not leave a stale one behind). */
+static void
+p7_call_attribute_value(tvbuff_t *tvb, unsigned offset, asn1_ctx_t *actx, proto_tree *tree)
+{
+	if (actx->external.direct_reference) {
+		call_ber_oid_callback(actx->external.direct_reference, tvb, offset, actx->pinfo, tree, NULL);
+	}
+}
 
 #include "packet-p7-val.h"
 
@@ -45,7 +63,31 @@ static int ett_p7;
 
 #include "packet-p7-table.c"   /* operation and error codes */
 
+static unsigned p7_dissect_nested_filter(bool implicit_tag, asn1_ctx_t *actx, proto_tree *tree, tvbuff_t *tvb, unsigned offset, int hf_index, unsigned nesting);
+
 #include "packet-p7-fn.c"
+
+/* Dissect one nested filter level; the nesting counter and the dissection
+ * depth raised by the generated code are put back if an exception passes
+ * through, as a caller (TPKT) may continue with the next PDU. */
+static unsigned
+p7_dissect_nested_filter(bool implicit_tag _U_, asn1_ctx_t *actx, proto_tree *tree, tvbuff_t *tvb, unsigned offset, int hf_index, unsigned nesting)
+{
+  volatile unsigned new_offset = offset;
+
+  p_set_proto_depth(actx->pinfo, proto_p7, nesting + 1);
+  TRY {
+    new_offset = dissect_ber_choice(actx, tree, tvb, offset, Filter_choice, hf_index, ett_p7_Filter, NULL);
+  }
+  CATCH_ALL {
+    p_set_proto_depth(actx->pinfo, proto_p7, nesting);
+    actx->pinfo->dissection_depth -= P7_FILTER_DEPTH_STEP;
+    RETHROW;
+  }
+  ENDTRY;
+  p_set_proto_depth(actx->pinfo, proto_p7, nesting);
+  return new_offset;
+}
 
 #include "packet-p7-table11.c" /* operation argument/result dissectors */
 #include "packet-p7-table21.c" /* error dissector */
@@ -78,7 +120,14 @@ void proto_register_p7(void) {
   module_t *p7_module;
 
   /* Register protocol */
+  expert_module_t *expert_p7;
+  static ei_register_info ei[] = {
+    { &ei_p7_filter_too_deep, { "p7.filter_too_deep", PI_PROTOCOL, PI_WARN, "Filter nested too deeply, not dissected", EXPFILL }},
+  };
+
   proto_p7 = proto_register_protocol("X.413 Message Store Service", "P7", "p7");
+  expert_p7 = expert_register_protocol(proto_p7);
+  expert_register_field_array(expert_p7, ei, array_length(ei));
 
   /* Register fields and subtrees */
   proto_register_field_array(proto_p7, hf, array_length(hf));

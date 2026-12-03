@@ -31,6 +31,8 @@
 
 #include <wsutil/array.h>
 #include <wsutil/str_util.h>
+#include <wsutil/strtoi.h>
+#include <wsutil/inet_addr.h>
 #include <wsutil/ws_padding_to.h>
 
 #include "packet-nfs.h"
@@ -1159,14 +1161,8 @@ static unsigned
 nfs_name_snoop_matched_hash(const void *k)
 {
 	const nfs_name_snoop_key_t *key = (const nfs_name_snoop_key_t *)k;
-	int i;
-	unsigned hash;
 
-	hash = key->key;
-	for (i=0; i<key->fh_length; i++)
-		hash ^= key->fh[i];
-
-	return hash;
+	return (unsigned)(key->key ^ wmem_strong_hash(key->fh, key->fh_length));
 }
 
 
@@ -1451,11 +1447,13 @@ nfs_name_snoop_fh(packet_info *pinfo, proto_tree *tree, tvbuff_t *tvb, int fh_of
 			wmem_tree_key_t fhkey[3];
 
 			fhlen = nns->fh_length;
-			/* align it */
-			fhdata = (uint32_t *)g_memdup2(nns->fh, fhlen);
+			/* align it, and zero pad it to whole words so the
+			 * trailing bytes are part of the key */
+			fhdata = (uint32_t *)g_malloc0(4 * (((size_t)fhlen + 3) / 4) + 4);
+			memcpy(fhdata, nns->fh, fhlen);
 			fhkey[0].length = 1;
 			fhkey[0].key	= &fhlen;
-			fhkey[1].length = fhlen/4;
+			fhkey[1].length = (fhlen + 3)/4;
 			fhkey[1].key	= fhdata;
 			fhkey[2].length = 0;
 			wmem_tree_insert32_array(nfs_name_snoop_known, &fhkey[0], nns);
@@ -1482,11 +1480,12 @@ nfs_name_snoop_fh(packet_info *pinfo, proto_tree *tree, tvbuff_t *tvb, int fh_of
 		wmem_tree_key_t fhkey[3];
 
 		fhlen = fh_length;
-		/* align it */
-		fhdata = (uint32_t *)tvb_memdup(pinfo->pool, tvb, fh_offset, fh_length);
+		/* align it, and zero pad it to whole words */
+		fhdata = (uint32_t *)wmem_alloc0(pinfo->pool, 4 * (((size_t)fhlen + 3) / 4) + 4);
+		tvb_memcpy(tvb, fhdata, fh_offset, fh_length);
 		fhkey[0].length = 1;
 		fhkey[0].key	= &fhlen;
-		fhkey[1].length = fhlen/4;
+		fhkey[1].length = (fhlen + 3)/4;
 		fhkey[1].key	= fhdata;
 		fhkey[2].length = 0;
 
@@ -2435,7 +2434,8 @@ dissect_fhandle_data(tvbuff_t *tvb, unsigned offset, packet_info *pinfo, proto_t
 {
 	/* this is to set up fhandle display filters to find both packets
 	   of an RPC call */
-	if (nfs_fhandle_reqrep_matching && (!hidden) ) {
+	/* Valid handles are at most 128 bytes (NFSv4): do not build huge keys */
+	if (nfs_fhandle_reqrep_matching && (!hidden) && fhlen <= 128) {
 		nfs_fhandle_data_t *old_fhd = NULL;
 
 		if ( !pinfo->fd->visited ) {
@@ -5010,8 +5010,10 @@ dissect_nfs3_access_call(tvbuff_t *tvb, packet_info *pinfo, proto_tree *tree, vo
 
 	/* Get access mask to check and save it for comparison to the access reply. */
 	amask = tvb_get_ntohl(tvb, offset);
-	acc_request = (uint32_t *)wmem_memdup(wmem_file_scope(),  &amask, sizeof(uint32_t));
-	civ->private_data = acc_request;
+	if (!PINFO_FD_VISITED(pinfo)) {
+		acc_request = (uint32_t *)wmem_memdup(wmem_file_scope(),  &amask, sizeof(uint32_t));
+		civ->private_data = acc_request;
+	}
 
 	/* Append filehandle to Info column and main tree header */
 	col_append_fstr(pinfo->cinfo, COL_INFO, ", FH: 0x%08x", fhhash);
@@ -6474,6 +6476,12 @@ dissect_nfs4_bitmap(tvbuff_t *tvb, unsigned offset, packet_info *pinfo, proto_tr
 
 	/* Get the number of bitmap masks */
 	num_bitmaps = tvb_get_ntohl(tvb, offset);
+	if (num_bitmaps > MAX_BITMAPS) {
+		/* Check before computing any offset: 4*num_bitmaps can wrap */
+		bitmap_item = proto_tree_add_uint(tree, hf_nfs4_huge_bitmap_length, tvb, offset, 4, num_bitmaps);
+		expert_add_info(pinfo, bitmap_item, &ei_nfs_too_many_bitmaps);
+		THROW(ReportedBoundsError);
+	}
 	mask_offset = offset + 4;  /* Offset of first bitmap mask */
 	opaque_offset = mask_offset + 4*num_bitmaps;
 
@@ -6494,11 +6502,7 @@ dissect_nfs4_bitmap(tvbuff_t *tvb, unsigned offset, packet_info *pinfo, proto_tr
 							ett_nfs4_bitmap, NULL, name);
 	}
 
-	if (num_bitmaps > MAX_BITMAPS) {
-		proto_tree_add_uint(name_tree, hf_nfs4_huge_bitmap_length, tvb, offset, 4, num_bitmaps);
-		expert_add_info(pinfo, name_tree, &ei_nfs_too_many_bitmaps);
-		return end_offset;
-	} else if (bitmap_info->hf_mask_count) {
+	if (bitmap_info->hf_mask_count) {
 		/* Display the number of bitmap masks if the label is given */
 		proto_tree_add_uint(name_tree, *bitmap_info->hf_mask_count, tvb, offset, 4, num_bitmaps);
 	}
@@ -6566,6 +6570,9 @@ dissect_nfs4_bitmap(tvbuff_t *tvb, unsigned offset, packet_info *pinfo, proto_tr
 				bit_num = 32*i + j;
 				bit_set = ((bitmap >> j) & 1);
 				if (bit_set) {
+					attr_item = NULL;
+					attr_tree = NULL;
+					hf_item = 0;
 					if (bitmap_tree) {
 						if (bitmap_info->vse_names_ext) {
 							/* Append this attribute name to the 'attr mask' header line */
@@ -6588,21 +6595,25 @@ dissect_nfs4_bitmap(tvbuff_t *tvb, unsigned offset, packet_info *pinfo, proto_tr
 
 					attr_offset = offset;
 
-					if (skip_attr_values && attr_item) {
+					if (skip_attr_values) {
 						/* Skip dissecting anymore attribute values since
 						 * a previous attribute value was not dissected */
-						attr_tree = proto_item_add_subtree(attr_item, ett_nfs4_bitmap);
-						expert_add_info(pinfo, attr_tree, &ei_nfs_bitmap_skip_value);
-					} else if (type == NFS4_BITMAP_VALUES && attr_item) {
-						/* Display bit value */
-						attr_tree = proto_item_add_subtree(attr_item, ett_nfs4_bitmap);
+						if (attr_item) {
+							attr_tree = proto_item_add_subtree(attr_item, ett_nfs4_bitmap);
+							expert_add_info(pinfo, attr_tree, &ei_nfs_bitmap_skip_value);
+						}
+					} else if (type == NFS4_BITMAP_VALUES) {
+						/* Dissect the value, also without a tree (attr_tree is NULL then) */
+						if (attr_item)
+							attr_tree = proto_item_add_subtree(attr_item, ett_nfs4_bitmap);
 						if (bitmap_info->dissect_battr)
 							offset = bitmap_info->dissect_battr(tvb, offset, pinfo, civ, opcode, fh_idx,
 									attr_tree, attr_item, bit_num, bitmap_info->battr_data);
 						if (offset == attr_offset) {
 							/* No value was dissected, this attribute is most likely not
 							 * supported yet so stop dissecting the rest of the bitmap data */
-							expert_add_info(pinfo, attr_tree, &ei_nfs_bitmap_no_dissector);
+							if (attr_tree)
+								expert_add_info(pinfo, attr_tree, &ei_nfs_bitmap_no_dissector);
 							skip_attr_values = true;
 						}
 					}
@@ -7881,7 +7892,7 @@ dissect_nfs4_open_claim(tvbuff_t *tvb, unsigned offset, packet_info *pinfo,
 	switch (open_claim_type4)
 	{
 		case CLAIM_NULL:
-			if (nfs_file_name_snooping) {
+			if (nfs_file_name_snooping && !PINFO_FD_VISITED(pinfo)) {
 				name_offset = offset+4;
 				name_len = tvb_get_ntohl(tvb, offset);
 				nfs_name_snoop_add_name(((uint64_t)fh_idx << 32) | civ->xid, tvb,
@@ -7989,12 +8000,44 @@ dissect_nfs4_openflag(tvbuff_t *tvb, unsigned offset, packet_info *pinfo,
 }
 
 
+/*
+ * Parse an RFC 5665 universal IPv6 address, "<ipv6 address>.<p1>.<p2>",
+ * where the address has up to 8 groups and may use "::".
+ */
+static bool
+nfs4_parse_uaddr_ipv6(const char *str, ws_in6_addr *addr, uint16_t *port)
+{
+	const char *dot2, *dot1;
+	char *host;
+	uint16_t p1, p2;
+	bool ok;
+
+	dot2 = strrchr(str, '.');
+	if (dot2 == NULL || dot2 == str)
+		return false;
+	for (dot1 = dot2 - 1; dot1 > str && *dot1 != '.'; dot1--)
+		;
+	if (*dot1 != '.' || dot1 == str)
+		return false;
+	if (!ws_strtou16(dot1 + 1, &dot2, &p1) || *dot2 != '.' || p1 > 255)
+		return false;
+	dot2++;
+	if (!ws_strtou16(dot2, NULL, &p2) || p2 > 255)
+		return false;
+	host = g_strndup(str, dot1 - str);
+	ok = ws_inet_pton6(host, addr);
+	g_free(host);
+	if (ok)
+		*port = (uint16_t)((p1 << 8) | p2);
+	return ok;
+}
+
 static unsigned
 dissect_nfs4_clientaddr(tvbuff_t *tvb, packet_info* pinfo, unsigned offset, proto_tree *tree)
 {
 	const char *universal_ip_address = NULL;
 	const char *protocol		 = NULL;
-	unsigned	b1, b2, b3, b4, b5, b6, b7, b8, b9, b10;
+	unsigned	b1, b2, b3, b4, b5, b6;
 	uint16_t port;
 	int	addr_offset;
 	uint32_t ipv4;
@@ -8022,13 +8065,7 @@ dissect_nfs4_clientaddr(tvbuff_t *tvb, packet_info* pinfo, unsigned offset, prot
 			port = (b1<<8) | b2;
 			ti = proto_tree_add_ipv4_format(tree, hf_nfs4_universal_address_ipv4, tvb, addr_offset, offset-addr_offset, 0, "ip address NOT SPECIFIED, protocol=%s, port=%u", protocol, port);
 			proto_item_set_generated(ti);
-		} else if (universal_ip_address && sscanf(universal_ip_address,
-						"%2x:%2x:%2x:%2x:%2x:%2x:%2x:%2x.%u.%u",
-						&b1, &b2, &b3, &b4, &b5, &b6, &b7, &b8, &b9, &b10) == 10) {
-			port = (b9<<8) | b10;
-			memset(&ipv6, 0, sizeof(ipv6));
-			ipv6.bytes[0] = b1; ipv6.bytes[1] = b2; ipv6.bytes[2] = b3; ipv6.bytes[3] = b4;
-			ipv6.bytes[4] = b5; ipv6.bytes[5] = b6; ipv6.bytes[6] = b7; ipv6.bytes[7] = b8;
+		} else if (universal_ip_address && nfs4_parse_uaddr_ipv6(universal_ip_address, &ipv6, &port)) {
 			set_address(&addr, AT_IPv6, 16, &ipv6);
 			ti = proto_tree_add_ipv6_format(tree, hf_nfs4_universal_address_ipv6, tvb, addr_offset, offset-addr_offset, &ipv6, "IPv6 address %s, protocol=%s, port=%u",
 				address_to_str(pinfo->pool, &addr), protocol, port);
@@ -8132,13 +8169,13 @@ dissect_nfs4_gdd_fattrs(tvbuff_t *tvb, unsigned offset, packet_info *pinfo, prot
 {
 	proto_item *item;
 	proto_tree *subtree;
-	int len;
+	unsigned start_offset = offset;
 
-	len = tvb_get_ntohl(tvb, offset);
-
-	item = proto_tree_add_item(tree, hfindex, tvb, offset, len * 4, ENC_NA);
+	item = proto_tree_add_item(tree, hfindex, tvb, offset, 0, ENC_NA);
 	subtree = proto_item_add_subtree(item, ett_nfs4_notify_attrs);
-	return dissect_nfs4_fattrs(tvb, offset, pinfo, subtree, type, civ, opcode, fh_idx);
+	offset = dissect_nfs4_fattrs(tvb, offset, pinfo, subtree, type, civ, opcode, fh_idx);
+	proto_item_set_len(item, offset - start_offset);
+	return offset;
 }
 
 /* NFSv4 Operations  */
@@ -8347,6 +8384,8 @@ dissect_nfs4_dirlist(tvbuff_t *tvb, unsigned offset, packet_info *pinfo,
 
 			/* Attrmask(s) */
 			offset = dissect_nfs4_fattrs(tvb, offset, pinfo, entry_tree, FATTR4_DISSECT_VALUES, civ, opcode, fh_idx);
+			if (offset <= (unsigned)start_off)
+				THROW(ReportedBoundsError);
 			proto_item_set_len(eitem, offset - start_off);
 		} else {
 			break;
@@ -8996,12 +9035,15 @@ dissect_nfs4_app_data_block(tvbuff_t *tvb, unsigned offset, proto_tree *tree, ui
 	pattern_len = tvb_get_ntohl(tvb, offset);
 	offset += 4;
 
+	if (pattern_len > tvb_reported_length_remaining(tvb, offset))
+		THROW(ReportedBoundsError);
 	pattern_hash = crc32_ccitt_tvb_offset(tvb, offset, pattern_len);
 	fitem = proto_tree_add_uint(tree, hf_nfs4_pattern_hash, tvb, offset, pattern_len, pattern_hash);
 	proto_item_set_generated(fitem);
 	proto_item_set_len(fitem, pattern_len);
 
-	offset += pattern_len;
+	/* XDR opaque data is padded to a multiple of four bytes. */
+	offset += pattern_len + WS_PADDING_TO_4(pattern_len);
 
 	if (hash)
 		*hash = pattern_hash;
@@ -9452,9 +9494,12 @@ dissect_nfs4_devices_scsi_base_volume(tvbuff_t *tvb, unsigned offset, proto_tree
 
 	desig_len = tvb_get_ntohl(tvb, offset);
 	offset += 4;
+	if (desig_len > tvb_reported_length_remaining(tvb, offset))
+		THROW(ReportedBoundsError);
 	proto_tree_add_item(tree, hf_nfs4_devaddr_scsi_vpd_designator,
 		tvb, offset, desig_len, ENC_NA);
-	offset += desig_len;
+	/* XDR opaque data is padded to a multiple of four bytes. */
+	offset += desig_len + WS_PADDING_TO_4(desig_len);
 
 	proto_tree_add_item(tree, hf_nfs4_devaddr_scsi_private_key,
 		tvb, offset, 8, ENC_NA);
@@ -10285,8 +10330,10 @@ dissect_nfs4_request_op(tvbuff_t *tvb, unsigned offset, packet_info *pinfo, prot
 
 				/* Get access mask to check and save it for comparison in the reply. */
 				amask = tvb_get_ntohl(tvb, offset);
-				acc_request = (uint32_t *)wmem_memdup(wmem_file_scope(),  &amask, sizeof(uint32_t));
-				civ->private_data = acc_request;
+				if (!PINFO_FD_VISITED(pinfo)) {
+					acc_request = (uint32_t *)wmem_memdup(wmem_file_scope(),  &amask, sizeof(uint32_t));
+					civ->private_data = acc_request;
+				}
 
 				if (last_fh_hash != 0)
 					wmem_strbuf_append_printf (op_summary[ops_counter].optext, " FH: 0x%08x", last_fh_hash);
@@ -10344,7 +10391,7 @@ dissect_nfs4_request_op(tvbuff_t *tvb, unsigned offset, packet_info *pinfo, prot
 				offset = dissect_nfs_utf8string(tvb, pinfo, offset, newftree, hf_nfs4_component, &name);
 				offset = dissect_nfs4_fattrs(tvb, offset, pinfo, newftree, FATTR4_DISSECT_VALUES, civ, opcode, -1);
 
-				if (nfs_file_name_snooping) {
+				if (nfs_file_name_snooping && !PINFO_FD_VISITED(pinfo)) {
 					nfs_name_snoop_add_name(((uint64_t)ops_counter << 32) | civ->xid, tvb, -1, (int)strlen(name), last_fh_offset, last_fh_length, name);
 				}
 			}
@@ -10418,7 +10465,7 @@ dissect_nfs4_request_op(tvbuff_t *tvb, unsigned offset, packet_info *pinfo, prot
 		case NFS4_OP_LOOKUP:
 			/*name_offset = offset;*/
 			offset = dissect_nfs_utf8string(tvb, pinfo, offset, newftree, hf_nfs4_component, &name);
-			if (nfs_file_name_snooping) {
+			if (nfs_file_name_snooping && !PINFO_FD_VISITED(pinfo)) {
 				nfs_name_snoop_add_name(((uint64_t)ops_counter << 32) | civ->xid, tvb, -1, (int)strlen(name), last_fh_offset, last_fh_length, name);
 			}
 			wmem_strbuf_append_printf (op_summary[ops_counter].optext, " ");
@@ -10479,7 +10526,7 @@ dissect_nfs4_request_op(tvbuff_t *tvb, unsigned offset, packet_info *pinfo, prot
 			break;
 
 		case NFS4_OP_PUTROOTFH:
-			if (nfs_file_name_snooping)
+			if (nfs_file_name_snooping && !PINFO_FD_VISITED(pinfo))
 				nfs_name_snoop_add_name(((uint64_t)ops_counter << 32) | civ->xid, tvb, -1, 1, 0, 0, "/");
 			break;
 
@@ -10841,26 +10888,26 @@ dissect_nfs4_request_op(tvbuff_t *tvb, unsigned offset, packet_info *pinfo, prot
 		case NFS4_OP_LAYOUTERROR:
 			file_offset = tvb_get_ntoh64(tvb, offset);
 			offset = dissect_rpc_uint64(tvb, newftree, hf_nfs4_offset, offset);
-			length = tvb_get_ntohl(tvb, offset);
+			length64 = tvb_get_ntoh64(tvb, offset);
 			offset = dissect_rpc_uint64(tvb, newftree, hf_nfs4_length, offset);
 			offset = dissect_nfs4_stateid(tvb, offset, newftree, &sid_hash);
 			if (sid_hash != 0)
 				wmem_strbuf_append_printf (op_summary[ops_counter].optext,
-					" StateID: 0x%04x Offset: %" PRIu64 " Len: %u",
-					sid_hash, file_offset, length);
+					" StateID: 0x%04x Offset: %" PRIu64 " Len: %" PRIu64,
+					sid_hash, file_offset, length64);
 			offset = dissect_nfs4_device_errors(tvb, offset, newftree);
 			break;
 
 		case NFS4_OP_LAYOUTSTATS:
 			file_offset = tvb_get_ntoh64(tvb, offset);
 			offset = dissect_rpc_uint64(tvb, newftree, hf_nfs4_offset, offset);
-			length = tvb_get_ntohl(tvb, offset);
+			length64 = tvb_get_ntoh64(tvb, offset);
 			offset = dissect_rpc_uint64(tvb, newftree, hf_nfs4_length, offset);
 			offset = dissect_nfs4_stateid(tvb, offset, newftree, &sid_hash);
 			if (sid_hash != 0)
 				wmem_strbuf_append_printf (op_summary[ops_counter].optext,
-					" StateID: 0x%04x Offset: %" PRIu64 " Len: %u",
-					sid_hash, file_offset, length);
+					" StateID: 0x%04x Offset: %" PRIu64 " Len: %" PRIu64,
+					sid_hash, file_offset, length64);
 			offset = dissect_nfs4_layoutstats(tvb, offset, pinfo, newftree, civ, true);
 			break;
 
@@ -11921,6 +11968,7 @@ static int ett_nfs4_cb_notifydeviceid;
 static int ett_nfs4_cb_notify;
 static int ett_nfs4_cb_reflists;
 static int ett_nfs4_cb_refcalls;
+static int ett_nfs4_cb_offload;
 static int ett_nfs4_cb_illegal;
 
 static const value_string names_nfs_cb_operation[] = {
@@ -11956,6 +12004,7 @@ static int *nfs4_cb_operation_ett[] =
 	&ett_nfs4_cb_wantscancelled,
 	&ett_nfs4_cb_notifylock,
 	&ett_nfs4_cb_notifydeviceid,
+	&ett_nfs4_cb_offload,
 	&ett_nfs4_cb_illegal
 };
 
@@ -12096,6 +12145,7 @@ dissect_nfs4_cb_notify_args(tvbuff_t *tvb, unsigned offset, proto_tree *tree, pa
 	for (i = 0; i < changes; ++i) {
 		uint32_t len, mask = 0;
 		proto_tree *ntree;
+		unsigned start_offset = offset;
 
 		/*
 		 * Grab the first word of the bitmap. This will need to be modified if
@@ -12155,6 +12205,8 @@ dissect_nfs4_cb_notify_args(tvbuff_t *tvb, unsigned offset, proto_tree *tree, pa
 			offset = dissect_notify_rename4(tvb, offset, rtree, pinfo, civ);
 		}
 		/* FIXME: NOTIFY4_CHANGE_COOKIE_VERIFIER */
+		if (offset <= start_offset)
+			THROW(ReportedBoundsError);
 	}
 	return offset;
 }
@@ -12483,20 +12535,12 @@ nfsstat_init(struct register_srt* srt _U_, GArray* srt_array)
 	}
 }
 
-/* Hash table with NFS4 CB program numbers */
+/*
+ * Hash table with NFS4 CB program numbers. The RPC registrations are never
+ * removed, so this set lives for the whole session.
+ */
+#define NFS4_MAX_CB_PROGS 32
 static GHashTable *nfs4_cb_progs;
-
-static void
-nfs4_cb_init(void)
-{
-	nfs4_cb_progs = g_hash_table_new_full(g_direct_hash, g_direct_equal, NULL, NULL);
-}
-
-static void
-nfs4_cb_cleanup(void)
-{
-	g_hash_table_destroy(nfs4_cb_progs);
-}
 
 static void
 nfs4_cb_register_prog(tvbuff_t *tvb, int offset)
@@ -12504,6 +12548,14 @@ nfs4_cb_register_prog(tvbuff_t *tvb, int offset)
 	uint32_t prog = tvb_get_ntohl(tvb, offset);
 
 	if (g_hash_table_lookup(nfs4_cb_progs, GUINT_TO_POINTER(prog)) != NULL)
+		return;
+
+	/* Bound the permanent registrations made from packet data */
+	if (g_hash_table_size(nfs4_cb_progs) >= NFS4_MAX_CB_PROGS)
+		return;
+
+	/* Never replace an RPC program that is already registered */
+	if (rpc_prog_is_registered(prog))
 		return;
 
 	g_hash_table_insert(nfs4_cb_progs, GUINT_TO_POINTER(prog), GUINT_TO_POINTER(1));
@@ -15366,6 +15418,7 @@ proto_register_nfs(void)
 		&ett_nfs4_cb_notify,
 		&ett_nfs4_cb_reflists,
 		&ett_nfs4_cb_refcalls,
+		&ett_nfs4_cb_offload,
 		&ett_nfs4_cb_illegal,
 		&ett_nfs4_chan_attrs,
 		&ett_nfs4_create_session_flags,
@@ -15495,8 +15548,7 @@ proto_register_nfs(void)
 	nfs_fhandle_frame_table = wmem_tree_new_autoreset(wmem_epan_scope(), wmem_file_scope());
 	register_init_routine(nfs_name_snoop_init);
 	register_cleanup_routine(nfs_name_snoop_cleanup);
-	register_init_routine(nfs4_cb_init);
-	register_cleanup_routine(nfs4_cb_cleanup);
+	nfs4_cb_progs = g_hash_table_new(g_direct_hash, g_direct_equal);
 
 	nfs_fhandle_table = register_decode_as_next_proto(proto_nfs, "nfs_fhandle.type",
 								"NFS File Handle types", nfs_prompt);

@@ -982,15 +982,17 @@ Commit Check:
     reports:
       junit: commit_checks.xml
 
-# Run only the coverage tests of suite_dissection.py that the changes can
-# affect (see test/dissection_select.py); every other test still runs. In
-# a merged results pipeline, including merge trains, the changes are those
-# since the head of the target branch, so that what the target branch
-# gained after the MR branched off does not count; in other merge request
-# pipelines they are those since the MR's diff base. After a merge (a push
-# to the default branch) they are those since the previous tip of the
-# branch. It sets CHANGED_SINCE, which the test jobs pass to pytest. Other
-# pipelines, and any pipeline whose base is not available, run everything.
+# Run only the tests that the changes can affect: the classes of
+# suite_dissection.py in the dissection map (see test/dissection_select.py)
+# and the tests marked affected_by (see test/change_select.py); every other
+# test still runs. In a merged results pipeline, including merge trains,
+# the changes are those since the head of the target branch, so that what
+# the target branch gained after the MR branched off does not count; in
+# other merge request pipelines they are those since the MR's diff base.
+# After a merge (a push to the default branch) they are those since the
+# previous tip of the branch. It sets CHANGED_SINCE, which the test jobs
+# pass to pytest. Other pipelines, and any pipeline whose base is not
+# available, run everything.
 .changed-since:
   script:
     - |
@@ -1176,7 +1178,7 @@ Clang + Code Checks:
     - cd ..
     - pip3 install pyspellchecker ruff
     # Run Ruff on '.' and Python3 scripts without .py extension because this is a very quick check.
-    - ruff check . tools/idl2deb tools/idl2deb tools/pidl/wscript --extend-exclude tools/pkt-from-core.py --extend-exclude tools/WiresharkXML.py --extend-exclude tools/dissector_generators/yacc.py --extend-exclude tools/dissector_generators/generate-ncp2222.py --exit-zero
+    - ruff check . tools/idl2deb tools/msnchat tools/pidl/wscript --exit-zero --output-file ruff_check.json --output-format=gitlab
     - ./tools/check_spelling.py --no-wikipedia --comments --commits $NUM_COMMITS | tee spelling_check.txt
     - ./tools/check_typed_item_calls.py --consecutive --label --mask --check-bitmask-fields --commits $NUM_COMMITS | tee item_calls_check.txt
     - ./tools/check_tfs.py --check-value-strings --commits $NUM_COMMITS | tee tfs_check.txt
@@ -1187,6 +1189,7 @@ Clang + Code Checks:
       - clang_report.txt
       - clang_analyzer_check.txt
       - cppcheck
+      - ruff_check.json
       - spelling_check.txt
       - item_calls_check.txt
       - tfs_check.txt
@@ -1194,6 +1197,8 @@ Clang + Code Checks:
       - col_apis_check.txt
       - checkhf_conflict.txt
       - html/
+    reports:
+      codequality: ruff_check.json
 
 No options:
   extends: .build-ubuntu

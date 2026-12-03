@@ -1012,6 +1012,7 @@ set(DISSECTOR_SRC
 	${CMAKE_CURRENT_SOURCE_DIR}/packet-hsr.c
 	${CMAKE_CURRENT_SOURCE_DIR}/packet-hsrp.c
 	${CMAKE_CURRENT_SOURCE_DIR}/packet-http.c
+	${CMAKE_CURRENT_SOURCE_DIR}/packet-http-capsule.c
 	${CMAKE_CURRENT_SOURCE_DIR}/packet-http2.c
 	${CMAKE_CURRENT_SOURCE_DIR}/packet-http3.c
 	${CMAKE_CURRENT_SOURCE_DIR}/packet-http-urlencoded.c
@@ -1815,6 +1816,7 @@ set(DISSECTOR_SRC
 	${CMAKE_CURRENT_SOURCE_DIR}/packet-umts_fp.c
 	${CMAKE_CURRENT_SOURCE_DIR}/packet-umts_mac.c
 	${CMAKE_CURRENT_SOURCE_DIR}/packet-umts_rlc.c
+	${CMAKE_CURRENT_SOURCE_DIR}/packet-urbackup.c
 	${CMAKE_CURRENT_SOURCE_DIR}/packet-usb-audio.c
 	${CMAKE_CURRENT_SOURCE_DIR}/packet-usb-ccid.c
 	${CMAKE_CURRENT_SOURCE_DIR}/packet-usb-com.c

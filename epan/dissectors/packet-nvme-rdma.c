@@ -368,6 +368,10 @@ dissect_nvme_ib_cm(tvbuff_t *tvb, packet_info *pinfo, proto_tree *tree,
     conversation_infiniband_data *conv_data = NULL;
     struct infinibandinfo *info = (struct infinibandinfo *)data;
 
+    /* Exported PDU passes no infiniband info. */
+    if (!info)
+        return false;
+
     conv_data = find_ib_cm_conversation(pinfo);
     if (!conv_data)
         return false;
@@ -397,7 +401,7 @@ bind_cmd_to_qctx(packet_info *pinfo, struct nvme_q_ctx *q_ctx,
          * rest of the processing.
          */
         if (!ctx)
-            ctx = wmem_new0(wmem_file_scope(), struct nvme_rdma_cmd_ctx);
+            ctx = wmem_new0(pinfo->pool, struct nvme_rdma_cmd_ctx);
     }
     return ctx;
 }
@@ -582,7 +586,8 @@ dissect_nvme_to_host(tvbuff_t *nvme_tvb, packet_info *pinfo,
             proto_item *ti = proto_tree_add_item(nvme_tree,
                     hf_nvmeof_read_to_host_req, nvme_tvb, 0, 0, ENC_NA);
             proto_tree *rdma_tree = proto_item_add_subtree(ti, ett_data);
-            cmd->data_req_pkt_num = pinfo->num;
+            if (!PINFO_FD_VISITED(pinfo))
+                cmd->data_req_pkt_num = pinfo->num;
             nvme_publish_to_data_resp_link(rdma_tree, nvme_tvb,
                                     hf_nvmeof_data_resp, cmd);
             nvme_publish_to_cmd_link(rdma_tree, nvme_tvb,
@@ -684,6 +689,10 @@ dissect_nvme_ib(tvbuff_t *tvb, packet_info *pinfo, proto_tree *tree, void *data)
     proto_item *ti;
     struct nvme_rdma_q_ctx *q_ctx;
     unsigned len = tvb_reported_length(tvb);
+
+    /* Exported PDU passes no infiniband info. */
+    if (!info)
+        return false;
 
     conv = find_ib_conversation(pinfo, &conv_data);
     if (!conv)

@@ -2487,6 +2487,7 @@ static expert_field ei_opa_mad_no_attribute_dissector;
 static expert_field ei_opa_mad_attribute_modifier_error_nonzero;
 static expert_field ei_opa_rmpp_undecoded;
 static expert_field ei_opa_aggregate_error;
+static expert_field ei_opa_rmpp_bad_segment;
 
 /* Fragments */
 static int hf_opa_rmpp_fragments;
@@ -4752,6 +4753,8 @@ static int parse_Aggregate(proto_tree *parentTree, packet_info* pinfo, tvbuff_t 
     int numAttributes;
     unsigned local_offset = *offset;
     int saved_offset;
+    tvbuff_t *agg_tvb;
+    unsigned agg_offset;
     uint16_t LocalAttributeID;
     bool AggregatError;
     proto_item *Aggregate_header_item;
@@ -4793,11 +4796,12 @@ static int parse_Aggregate(proto_tree *parentTree, packet_info* pinfo, tvbuff_t 
         if (i == numAttributes - 1 && MAD->Method == METHOD_GET) {
             /* Do Nothing */
         } else {
+            /* Confine the parser to the aggregate's request length. */
             saved_offset = local_offset;
-            call_SUBM_Parser(Aggregate_header_tree, pinfo, tvb, &local_offset, MAD, LocalAttributeID);
-            if (local_offset != (saved_offset + requestLength)) {
-                local_offset = saved_offset + (int)requestLength;
-            }
+            agg_tvb = tvb_new_subset_length(tvb, saved_offset, requestLength);
+            agg_offset = 0;
+            call_SUBM_Parser(Aggregate_header_tree, pinfo, agg_tvb, &agg_offset, MAD, LocalAttributeID);
+            local_offset = saved_offset + requestLength;
         }
     }
     return local_offset;
@@ -4910,6 +4914,13 @@ static int parse_PortInfoRecord(proto_tree *parentTree, tvbuff_t *tvb, unsigned 
         *PortInfoRecord_LinkDownReason_Entry_tree;
     int i;
     local_offset = parse_PortInfo(parentTree, tvb, &local_offset, MAD);
+
+    /* parse_PortInfo() returns early, without advancing, when there is no
+     * PortInfo body (no tree, Get, GetTable): there are no LinkDownReason
+     * entries either. */
+    if (!parentTree || MAD->Method == METHOD_GET || MAD->Method == METHOD_GETTABLE) {
+        return local_offset;
+    }
 
     PortInfoRecord_LinkDownReason_tree = proto_tree_add_subtree(parentTree, tvb, local_offset, 8 * 16,
         ett_portinforecord_linkdownreason, NULL, "Port Info Record LinkDown Reason");
@@ -6020,7 +6031,7 @@ static void parse_SUBNADMN(proto_tree *parentTree, packet_info *pinfo, tvbuff_t 
     fragment_head *frag_head = NULL;
     tvbuff_t *old_tvb = NULL;
     int old_offset;
-    unsigned r, records, length;
+    unsigned r, records, length, reclen;
     proto_tree *SA_record_tree;
     const char *label;
     bool parent_was_opa_fe = proto_is_frame_protocol(pinfo->layers, "opa.fe");
@@ -6045,6 +6056,13 @@ static void parse_SUBNADMN(proto_tree *parentTree, packet_info *pinfo, tvbuff_t 
         && !((RMPP.resptime_flags & RMPP_FLAG_FIRST_MASK)
             && (RMPP.resptime_flags & RMPP_FLAG_LAST_MASK))) {
 
+        if (RMPP.SegmentNumber == 0 ||
+            ((RMPP.resptime_flags & RMPP_FLAG_LAST_MASK) && RMPP.PayloadLength < 20)) {
+            expert_add_info(pinfo, NULL, &ei_opa_rmpp_bad_segment);
+            *offset += tvb_captured_length_remaining(tvb, *offset);
+            return;
+        }
+
         frag_head = fragment_add_seq_check(&opa_mad_rmpp_reassembly_table,
             tvb, *offset, pinfo, (uint32_t)MAD.TransactionID, NULL, RMPP.SegmentNumber - 1,
             ((RMPP.resptime_flags & RMPP_FLAG_LAST_MASK) ?
@@ -6063,20 +6081,27 @@ static void parse_SUBNADMN(proto_tree *parentTree, packet_info *pinfo, tvbuff_t 
     }
 
     length = tvb_captured_length_remaining(tvb, *offset);
-    records = (SA_HEADER.AttributeOffset ? length / (SA_HEADER.AttributeOffset * 8) : 0);
+    reclen = SA_HEADER.AttributeOffset * 8;
+    records = (reclen ? length / reclen : 0);
     for (r = 0; r < records; r++) {
+        tvbuff_t *rec_tvb;
+        unsigned rec_offset = 0;
+
         old_offset = *offset;
         label = val_to_str_const(MAD.AttributeID, SUBA_Attributes, "Attribute (Unknown SA Attribute!)");
         SA_record_tree = proto_tree_add_subtree_format(parentTree, tvb, old_offset,
             (SA_HEADER.AttributeOffset * 8), ett_rmpp_sa_record, NULL, "%s Record %u: ", label, r);
 
-        if (!parse_SUBA_Attribute(SA_record_tree, pinfo, tvb, offset, &MAD, &RMPP, &SA_HEADER)) {
+        /* Confine the parser to this record so that overlapping records
+         * (small AttributeOffset) do not multiply the tree items. */
+        rec_tvb = tvb_new_subset_length(tvb, old_offset, reclen);
+        if (!parse_SUBA_Attribute(SA_record_tree, pinfo, rec_tvb, &rec_offset, &MAD, &RMPP, &SA_HEADER)) {
             expert_add_info_format(pinfo, NULL, &ei_opa_mad_no_attribute_dissector,
                 "Attribute Dissector Not Implemented (0x%x)", MAD.AttributeID);
             *offset += tvb_captured_length_remaining(tvb, *offset);
             return;
         }
-        *offset = old_offset + (SA_HEADER.AttributeOffset * 8);
+        *offset = old_offset + reclen;
     }
     return;
 }
@@ -8207,6 +8232,13 @@ static void parse_PERFADMN(proto_tree *parentTree, packet_info *pinfo, tvbuff_t 
         && (RMPP.resptime_flags & RMPP_FLAG_ACTIVE_MASK) && (RMPP.Type == RMPP_DATA)
         && !((RMPP.resptime_flags & RMPP_FLAG_FIRST_MASK)
             && (RMPP.resptime_flags & RMPP_FLAG_LAST_MASK))) {
+
+        if (RMPP.SegmentNumber == 0 ||
+            ((RMPP.resptime_flags & RMPP_FLAG_LAST_MASK) && RMPP.PayloadLength < 20)) {
+            expert_add_info(pinfo, NULL, &ei_opa_rmpp_bad_segment);
+            *offset += tvb_captured_length_remaining(tvb, *offset);
+            return;
+        }
 
         frag_head = fragment_add_seq_check(&opa_mad_rmpp_reassembly_table,
             tvb, *offset, pinfo, (uint32_t)MAD.TransactionID, NULL, RMPP.SegmentNumber - 1,
@@ -13645,6 +13677,10 @@ void proto_register_opa_mad(void)
         { &ei_opa_aggregate_error, {
                 "opa.aggregate.error.exp", PI_RESPONSE_CODE, PI_WARN,
                 "Aggregate Error", EXPFILL }
+        },
+        { &ei_opa_rmpp_bad_segment, {
+                "opa.rmpp.bad_segment", PI_MALFORMED, PI_ERROR,
+                "Invalid RMPP segment number or payload length", EXPFILL }
         }
     };
 

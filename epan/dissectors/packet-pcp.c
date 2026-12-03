@@ -252,6 +252,8 @@ static expert_field ei_pcp_ssl_upgrade;
 static expert_field ei_pcp_ssl_upgrade_failed;
 static expert_field ei_pcp_label_error;
 static expert_field ei_pcp_label_error_endianness;
+static expert_field ei_pcp_label_budget;
+static expert_field ei_pcp_value_budget;
 
 /* Magic numbers */
 #define PCP_SECURE_ACK_SUCCESSFUL 0
@@ -482,6 +484,11 @@ static const value_string packettypenames_label_req_type[]= {
     { 0,  NULL }
 };
 
+typedef struct pcp_pmid_name_t {
+    uint8_t *name;
+    uint32_t frame; /* frame that taught us the name */
+} pcp_pmid_name_t;
+
 typedef struct pcp_conv_info_t {
     wmem_array_t *pmid_name_candidates;
     wmem_map_t *pmid_to_name;
@@ -498,7 +505,7 @@ static bool label_value_length_looks_like_wrong_endianness(tvbuff_t *tvb, uint16
 static void add_candidate_name_for_pmid_resolution(packet_info *pinfo, tvbuff_t *tvb, int offset, int name_len);
 static void mark_this_frame_as_last_pmns_names_frame(packet_info *pinfo);
 static inline int has_unprocessed_pmns_names_frame(pcp_conv_info_t *pcp_conv_info);
-static void create_pmid_to_name_map_from_candidates(pcp_conv_info_t *pcp_conv_info, tvbuff_t *tvb, int offset, uint32_t num_ids);
+static void create_pmid_to_name_map_from_candidates(packet_info *pinfo, pcp_conv_info_t *pcp_conv_info, tvbuff_t *tvb, int offset, uint32_t num_ids);
 static void populate_pmids_to_names(packet_info *pinfo, tvbuff_t *tvb, int offset, uint32_t num_ids);
 static inline int client_to_server(packet_info *pinfo);
 static inline int server_to_client(packet_info *pinfo);
@@ -525,7 +532,7 @@ static int dissect_pcp_message_user_auth(tvbuff_t *tvb, packet_info *pinfo, prot
 static int dissect_pcp_partial_pmid(tvbuff_t *tvb, packet_info *pinfo, proto_tree *tree, int offset);
 static int dissect_pcp_partial_when(tvbuff_t *tvb, packet_info *pinfo, proto_tree *tree, int offset);
 static int dissect_pcp_partial_features(tvbuff_t *tvb, packet_info *pinfo, proto_tree *tree, int offset);
-static int dissect_pcp_partial_label(tvbuff_t *tvb, packet_info *pinfo, proto_tree *tree, int offset, uint32_t json_start_offset);
+static int dissect_pcp_partial_label(tvbuff_t *tvb, packet_info *pinfo, proto_tree *tree, int offset, uint32_t json_start_offset, uint32_t *budget, bool *over_budget);
 static int dissect_pcp_partial_labelset(tvbuff_t *tvb, proto_tree *tree, packet_info *pinfo, int offset);
 
 /* message length for dissect_tcp */
@@ -559,12 +566,17 @@ static inline int server_to_client(packet_info *pinfo) {
 
 static uint8_t* get_name_from_pmid(uint32_t pmid, packet_info *pinfo) {
     uint8_t *name;
+    pcp_pmid_name_t *pmid_name;
     wmem_map_t *pmid_to_name;
 
     pmid_to_name = get_pcp_conversation_info(pinfo)->pmid_to_name;
 
-    name = (uint8_t*)wmem_map_lookup(pmid_to_name, GINT_TO_POINTER(pmid));
-    if(!name) {
+    /* Only names learned in this frame or an earlier one count, so every
+       pass over a frame shows the same name. */
+    pmid_name = (pcp_pmid_name_t*)wmem_map_lookup(pmid_to_name, GINT_TO_POINTER(pmid));
+    if(pmid_name && pmid_name->frame <= pinfo->num) {
+        name = pmid_name->name;
+    } else {
         name = (uint8_t*)wmem_strdup(pinfo->pool, "Metric name unknown");
     }
 
@@ -620,7 +632,7 @@ static void add_candidate_name_for_pmid_resolution(packet_info *pinfo, tvbuff_t 
 
     pcp_conv_info = get_pcp_conversation_info(pinfo);
 
-    if(is_unvisited_pmns_names_frame(pinfo)) {
+    if(!PINFO_FD_VISITED(pinfo) && is_unvisited_pmns_names_frame(pinfo)) {
         name = tvb_get_string_enc(wmem_file_scope(), tvb, offset, name_len, ENC_ASCII);
         wmem_array_append_one(pcp_conv_info->pmid_name_candidates, name);
     }
@@ -631,18 +643,23 @@ static int is_unvisited_pmns_names_frame(packet_info *pinfo) {
 
     pcp_conv_info = get_pcp_conversation_info(pinfo);
 
-    return pinfo->num > pcp_conv_info->last_processed_pmns_names_frame && pinfo->num > pcp_conv_info->last_pmns_names_frame;
+    return pinfo->num > pcp_conv_info->last_processed_pmns_names_frame && pinfo->num >= pcp_conv_info->last_pmns_names_frame;
 }
 
 static void populate_pmids_to_names(packet_info *pinfo, tvbuff_t *tvb, int offset, uint32_t num_ids) {
     pcp_conv_info_t *pcp_conv_info;
     unsigned number_of_name_candidates;
 
+    /* The map is built on the first pass only */
+    if(PINFO_FD_VISITED(pinfo)) {
+        return;
+    }
+
     pcp_conv_info = get_pcp_conversation_info(pinfo);
     number_of_name_candidates = wmem_array_get_count(pcp_conv_info->pmid_name_candidates);
 
     if(number_of_name_candidates == num_ids && has_unprocessed_pmns_names_frame(pcp_conv_info)) {
-        create_pmid_to_name_map_from_candidates(pcp_conv_info, tvb, offset, num_ids);
+        create_pmid_to_name_map_from_candidates(pinfo, pcp_conv_info, tvb, offset, num_ids);
         /* Set this frame to the one that we processed */
         pcp_conv_info->last_processed_pmns_names_frame = pcp_conv_info->last_pmns_names_frame;
     }
@@ -650,7 +667,7 @@ static void populate_pmids_to_names(packet_info *pinfo, tvbuff_t *tvb, int offse
     pcp_conv_info->pmid_name_candidates = wmem_array_new(wmem_file_scope(), sizeof(uint8_t *));
 }
 
-static void create_pmid_to_name_map_from_candidates(pcp_conv_info_t *pcp_conv_info, tvbuff_t *tvb, int offset, uint32_t num_ids) {
+static void create_pmid_to_name_map_from_candidates(packet_info *pinfo, pcp_conv_info_t *pcp_conv_info, tvbuff_t *tvb, int offset, uint32_t num_ids) {
     uint32_t i;
 
     for(i=0; i<num_ids; i++) {
@@ -661,7 +678,10 @@ static void create_pmid_to_name_map_from_candidates(pcp_conv_info_t *pcp_conv_in
         pmid_name = *(uint8_t **)wmem_array_index(pcp_conv_info->pmid_name_candidates, i);
 
         if(wmem_map_lookup(pcp_conv_info->pmid_to_name, GINT_TO_POINTER(pmid)) == NULL) {
-            wmem_map_insert(pcp_conv_info->pmid_to_name, GINT_TO_POINTER(pmid), pmid_name);
+            pcp_pmid_name_t *entry = wmem_new(wmem_file_scope(), pcp_pmid_name_t);
+            entry->name = pmid_name;
+            entry->frame = pinfo->num;
+            wmem_map_insert(pcp_conv_info->pmid_to_name, GINT_TO_POINTER(pmid), entry);
         }
         offset += 4;
     }
@@ -716,7 +736,7 @@ static int dissect_pcp_message_error(tvbuff_t *tvb, packet_info *pinfo, proto_tr
     /* Clean out candidate names if we got an error from a PMNS_NAMES lookup. This will allow subsequent PMNS_NAMES
        lookups to work in the same conversation
      */
-    if(error_num == PM_ERR_NAME) {
+    if(error_num == PM_ERR_NAME && !PINFO_FD_VISITED(pinfo)) {
         pcp_conv_info = get_pcp_conversation_info(pinfo);
         pcp_conv_info->pmid_name_candidates = wmem_array_new(wmem_file_scope(), sizeof(uint8_t *));
     }
@@ -937,7 +957,11 @@ static int dissect_pcp_message_pmns_child(tvbuff_t *tvb, packet_info *pinfo, pro
 
     /* name */
     proto_tree_add_item(pcp_pmns_child_tree, hf_pcp_pmns_name, tvb, offset, name_len, ENC_ASCII);
-    offset += 4;
+    offset += name_len;
+    /* names are padded to the nearest 4 byte boundary */
+    if (name_len % 4 != 0) {
+        offset += 4 - name_len % 4;
+    }
     return offset;
 }
 
@@ -1123,6 +1147,7 @@ static int dissect_pcp_message_result(tvbuff_t *tvb, packet_info *pinfo, proto_t
     uint32_t    value_type;
     uint32_t    pmvalueblock_offset;
     uint32_t    pmvalueblock_value_length;
+    uint32_t    ptr_bytes = 0;
     uint32_t    i;
     uint32_t    j;
 
@@ -1196,6 +1221,13 @@ static int dissect_pcp_message_result(tvbuff_t *tvb, packet_info *pinfo, proto_t
 
                     /* length */
                     pmvalueblock_value_length = tvb_get_ntoh24(tvb, pmvalueblock_offset);
+                    /* Instances may point at the same pmValueBlock: do not let the
+                       referenced bytes add up to more than the PDU length. */
+                    ptr_bytes += pmvalueblock_value_length;
+                    if (ptr_bytes > tvb_reported_length(tvb)) {
+                        expert_add_info(pinfo, pcp_result_instance_tree, &ei_pcp_value_budget);
+                        return offset;
+                    }
                     /* can't add a tree item the ususal way as it is outside of the tree */
                     proto_tree_add_item(pcp_result_instance_tree, hf_pcp_instance_vallength,
                                         tvb, pmvalueblock_offset, 3, ENC_BIG_ENDIAN);
@@ -1312,7 +1344,7 @@ static int dissect_pcp_message_desc(tvbuff_t *tvb, packet_info *pinfo, proto_tre
     col_append_fstr(pinfo->cinfo, COL_INFO, "[%s]", val_to_str(pinfo->pool, PCP_PDU_DESC, packettypenames, "Unknown Type:0x%02x"));
 
     /* root desc tree */
-    pcp_desc_item = proto_tree_add_item(tree, hf_pcp_desc, tvb, offset, 4, ENC_NA);
+    pcp_desc_item = proto_tree_add_item(tree, hf_pcp_desc, tvb, offset, -1, ENC_NA);
     pcp_desc_tree = proto_item_add_subtree(pcp_desc_item, ett_pcp);
 
     /* pmID */
@@ -1358,6 +1390,7 @@ static int dissect_pcp_message_desc(tvbuff_t *tvb, packet_info *pinfo, proto_tre
     proto_tree_add_item(pcp_desc_units_tree, hf_pcp_pdu_padding, tvb, offset, 1, ENC_NA);
     offset  += 1;
     /*bits_offset += 8;*/
+    proto_item_set_end(pcp_desc_item, tvb, offset);
     return offset;
 
 }
@@ -1432,6 +1465,9 @@ static int dissect_pcp_message_text_req(tvbuff_t *tvb, packet_info *pinfo, proto
         offset = dissect_pcp_partial_pmid(tvb, pinfo, pcp_text_req_tree, offset);
     } else if (type & PM_TEXT_INDOM) {
         proto_tree_add_item(pcp_text_req_tree, hf_pcp_instance_indom, tvb, offset, 4, ENC_BIG_ENDIAN);
+        offset += 4;
+    } else {
+        /* neither bit set: the ident is still there, skip it */
         offset += 4;
     }
 
@@ -1748,13 +1784,23 @@ static int dissect_pcp_partial_labelset(tvbuff_t *tvb, proto_tree *tree, packet_
     proto_tree_add_item(pcp_label_sets_tree, hf_pcp_label_sets_json, tvb, offset, 4, ENC_BIG_ENDIAN);
     offset += 4;
 
-    /* Length of JSON string */
+    /* Length of JSON string. The labels may only reference this many bytes
+       in total (clamped to what the PDU holds), they may not share them
+       over and over. */
+    uint32_t jsonlen = tvb_get_ntohl(tvb, offset);
     proto_tree_add_item(pcp_label_sets_tree, hf_pcp_label_sets_jsonlen, tvb, offset, 4, ENC_BIG_ENDIAN);
     offset += 4;
 
+    uint32_t tvb_len = tvb_reported_length(tvb);
+    uint32_t budget = 0;
+    bool over_budget = false;
+    if (json_start_offset <= tvb_len) {
+        budget = MIN(jsonlen, tvb_len - json_start_offset);
+    }
+
     /* pmLabels */
-    for (int i = 0; i < nlabels_or_error; i++) {
-        offset = dissect_pcp_partial_label(tvb, pinfo, pcp_label_sets_tree, offset, json_start_offset);
+    for (int i = 0; i < nlabels_or_error && !over_budget; i++) {
+        offset = dissect_pcp_partial_label(tvb, pinfo, pcp_label_sets_tree, offset, json_start_offset, &budget, &over_budget);
     }
 
     /* Fix up end length */
@@ -1764,7 +1810,7 @@ static int dissect_pcp_partial_labelset(tvbuff_t *tvb, proto_tree *tree, packet_
 
 }
 
-static int dissect_pcp_partial_label(tvbuff_t *tvb, packet_info *pinfo, proto_tree *tree, int offset, uint32_t json_start_offset)
+static int dissect_pcp_partial_label(tvbuff_t *tvb, packet_info *pinfo, proto_tree *tree, int offset, uint32_t json_start_offset, uint32_t *budget, bool *over_budget)
 {
     proto_item *pcp_label_sets_label_item = proto_tree_add_item(tree, hf_pcp_label_sets_labels, tvb, offset, -1, ENC_NA);
     proto_tree *pcp_label_sets_label_tree = proto_item_add_subtree(pcp_label_sets_label_item, ett_pcp);
@@ -1809,6 +1855,14 @@ static int dissect_pcp_partial_label(tvbuff_t *tvb, packet_info *pinfo, proto_tr
     }
     offset += 2;
 
+    if (name_length + (uint32_t)value_length > *budget) {
+        expert_add_info(pinfo, pcp_label_sets_label_item, &ei_pcp_label_budget);
+        *over_budget = true;
+        proto_item_set_end(pcp_label_sets_label_item, tvb, offset);
+        return offset;
+    }
+    *budget -= name_length + value_length;
+
     /* Name */
     proto_tree_add_item(pcp_label_sets_label_tree, hf_pcp_label_sets_labels_name, tvb, json_start_offset + name_offset, name_length, ENC_ASCII);
 
@@ -1816,9 +1870,11 @@ static int dissect_pcp_partial_label(tvbuff_t *tvb, packet_info *pinfo, proto_tr
     proto_tree_add_item(pcp_label_sets_label_tree, hf_pcp_label_sets_labels_value, tvb, json_start_offset + value_offset, value_length, ENC_ASCII);
 
     /* Add to subtree  */
-    uint8_t *name = tvb_get_string_enc(pinfo->pool, tvb, json_start_offset + name_offset, name_length, ENC_ASCII | ENC_NA);
-    uint8_t *value = tvb_get_string_enc(pinfo->pool, tvb, json_start_offset + value_offset, value_length, ENC_ASCII | ENC_NA);
-    proto_item_append_text(pcp_label_sets_label_item, " (%s:%s)", name, value);
+    if (tree) {
+        uint8_t *name = tvb_get_string_enc(pinfo->pool, tvb, json_start_offset + name_offset, name_length, ENC_ASCII | ENC_NA);
+        uint8_t *value = tvb_get_string_enc(pinfo->pool, tvb, json_start_offset + value_offset, value_length, ENC_ASCII | ENC_NA);
+        proto_item_append_text(pcp_label_sets_label_item, " (%s:%s)", name, value);
+    }
 
     proto_item_set_end(pcp_label_sets_label_item, tvb, offset);
 
@@ -2943,6 +2999,8 @@ void proto_register_pcp(void)
         { &ei_pcp_ssl_upgrade, { "pcp.ssl_upgrade", PI_COMMENTS_GROUP, PI_COMMENT, "SSL upgrade via SECURE_ACK", EXPFILL }},
         { &ei_pcp_ssl_upgrade_failed, { "pcp.ssl_upgrade_failed", PI_RESPONSE_CODE, PI_WARN, "SSL upgrade via SECURE_ACK failed", EXPFILL }},
         { &ei_pcp_label_error, { "pcp.label.error", PI_RESPONSE_CODE, PI_NOTE, "Label returned an error", EXPFILL }},
+        { &ei_pcp_label_budget, { "pcp.label.budget", PI_MALFORMED, PI_ERROR, "Labels reference more data than the label set JSON contains", EXPFILL }},
+        { &ei_pcp_value_budget, { "pcp.value.budget", PI_MALFORMED, PI_ERROR, "Value blocks reference more data than the PDU contains", EXPFILL }},
         { &ei_pcp_label_error_endianness, { "pcp.label.error.endianness", PI_RESPONSE_CODE, PI_NOTE, "Value length has been decoded without knowing the endianness. It has been attempted to be detected but may be wrong", EXPFILL }},
     };
 

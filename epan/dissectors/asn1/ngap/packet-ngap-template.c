@@ -199,6 +199,13 @@ static int ett_ngap_MDT_polygon;
 
 static expert_field ei_ngap_number_pages_le15;
 static expert_field ei_ngap_too_deep;
+static expert_field ei_ngap_ie_too_deep;
+
+/* Nested NGAP-Messages and nested IEs (a choice can carry the same IE again
+ * through choice-Extensions) are limited per packet, well before the
+ * dissection depth limit. */
+#define NGAP_MAX_MESSAGE_NESTING 4
+#define NGAP_MAX_IE_NESTING 8
 static expert_field ei_ngap_disable_nrppa_encapsulation;
 
 enum{
@@ -573,6 +580,8 @@ struct ngap_private_data {
    * GTP-TEID that follows it */
   address transport_layer_address[2];
   unsigned transport_layer_address_count;
+  /* Nesting of IEs inside IEs (choice-Extensions, ProtocolIE-SingleContainer) */
+  unsigned ie_nesting;
 };
 
 enum {
@@ -629,6 +638,67 @@ ngap_get_private_data(packet_info *pinfo)
     p_add_proto_data(pinfo->pool, pinfo, proto_ngap, 0, ngap_data);
   }
   return ngap_data;
+}
+
+/* The depth counters are raised around nested items and are not unwound
+ * when an exception is thrown. Save them where an exception is caught, and
+ * restore them there, so that the next PDU of the frame (SCTP continues
+ * with the next chunk) does not inherit them. */
+typedef struct {
+  unsigned dissection_depth;
+  unsigned message_depth;
+  unsigned ie_nesting;
+} ngap_depth_state_t;
+
+static void
+ngap_depth_save(packet_info *pinfo, ngap_depth_state_t *state)
+{
+  state->dissection_depth = pinfo->dissection_depth;
+  state->message_depth = p_get_proto_depth(pinfo, proto_ngap);
+  state->ie_nesting = ngap_get_private_data(pinfo)->ie_nesting;
+}
+
+static void
+ngap_depth_restore(packet_info *pinfo, const ngap_depth_state_t *state)
+{
+  pinfo->dissection_depth = state->dissection_depth;
+  p_set_proto_depth(pinfo, proto_ngap, state->message_depth);
+  ngap_get_private_data(pinfo)->ie_nesting = state->ie_nesting;
+}
+
+/* Dissect an NGAP-Message inside an NGAP message. The nested message
+ * overwrites the message state of the outer one, restore it afterwards. */
+static void
+ngap_dissect_nested_message(tvbuff_t *tvb, packet_info *pinfo, proto_tree *tree, proto_item *item)
+{
+  struct ngap_private_data *volatile ngap_data = ngap_get_private_data(pinfo);
+  unsigned depth = p_get_proto_depth(pinfo, proto_ngap);
+  volatile uint32_t procedure_code, message_type, handover_type_value;
+  volatile uint8_t transparent_container_type;
+  ngap_depth_state_t state;
+
+  if (depth >= NGAP_MAX_MESSAGE_NESTING) {
+    expert_add_info(pinfo, item, &ei_ngap_too_deep);
+    return;
+  }
+  procedure_code = ngap_data->procedure_code;
+  message_type = ngap_data->message_type;
+  handover_type_value = ngap_data->handover_type_value;
+  transparent_container_type = ngap_data->transparent_container_type;
+  ngap_depth_save(pinfo, &state);
+  p_set_proto_depth(pinfo, proto_ngap, depth + 1);
+  increment_dissection_depth(pinfo);
+  TRY {
+    call_dissector(ngap_handle, tvb, pinfo, tree);
+  }
+  FINALLY {
+    ngap_depth_restore(pinfo, &state);
+    ngap_data->procedure_code = procedure_code;
+    ngap_data->message_type = message_type;
+    ngap_data->handover_type_value = handover_type_value;
+    ngap_data->transparent_container_type = transparent_container_type;
+  }
+  ENDTRY;
 }
 
 static void set_message_label(asn1_ctx_t *actx, int type)
@@ -831,7 +901,6 @@ ngap_50m_r19_fmt(char *s, uint32_t v)
 }
 
 #define NGAP_RANMODE_PROTO_KEY 1
-#define NGAP_MAX_MESSAGE_NESTING 4
 
 static GlobalRANNodeID_enum
 ngap_get_ranmode_id(address *addr, uint32_t port, packet_info *pinfo)
@@ -895,13 +964,23 @@ static int dissect_ProtocolIEFieldValue(tvbuff_t *tvb, packet_info *pinfo, proto
 {
   ngap_ctx_t ngap_ctx;
   struct ngap_private_data *ngap_data = ngap_get_private_data(pinfo);
+  int ret;
 
   ngap_ctx.message_type        = ngap_data->message_type;
   ngap_ctx.ProcedureCode       = ngap_data->procedure_code;
   ngap_ctx.ProtocolIE_ID       = ngap_data->protocol_ie_id;
   ngap_ctx.ProtocolExtensionID = ngap_data->protocol_extension_id;
 
-  return (dissector_try_uint_with_data(ngap_ies_dissector_table, ngap_data->protocol_ie_id, tvb, pinfo, tree, false, &ngap_ctx)) ? tvb_captured_length(tvb) : 0;
+  if (ngap_data->ie_nesting >= NGAP_MAX_IE_NESTING ||
+      wmem_list_count(pinfo->layers) + 16 >= prefs.gui_max_tree_depth ||
+      pinfo->dissection_depth + 32 >= prefs.gui_max_tree_depth) {
+    proto_tree_add_expert_remaining(tree, pinfo, &ei_ngap_ie_too_deep, tvb, 0);
+    return tvb_captured_length(tvb);
+  }
+  ngap_data->ie_nesting++;
+  ret = (dissector_try_uint_with_data(ngap_ies_dissector_table, ngap_data->protocol_ie_id, tvb, pinfo, tree, false, &ngap_ctx)) ? tvb_captured_length(tvb) : 0;
+  ngap_data->ie_nesting--;
+  return ret;
 }
 /* Currently not used
 static int dissect_ProtocolIEFieldPairFirstValue(tvbuff_t *tvb, packet_info *pinfo, proto_tree *tree)
@@ -999,6 +1078,7 @@ dissect_ngap(tvbuff_t *tvb, packet_info *pinfo, proto_tree *tree, void* data _U_
   conversation_t *conversation;
   struct ngap_private_data *ngap_data;
   struct ngap_tap_t *ngap_info;
+  ngap_depth_state_t depth_state;
 
   /* make entry in the Protocol column on summary display */
   col_set_str(pinfo->cinfo, COL_PROTOCOL, "NGAP");
@@ -1034,7 +1114,16 @@ dissect_ngap(tvbuff_t *tvb, packet_info *pinfo, proto_tree *tree, void* data _U_
     conversation_add_proto_data(conversation, proto_ngap, ngap_data->ngap_conv);
   }
 
-  dissect_NGAP_PDU_PDU(tvb, pinfo, ngap_tree, NULL);
+  /* The asn2wrs guards and the nesting counters do not unwind on an
+   * exception; the next PDU of the frame must not inherit them. */
+  ngap_depth_save(pinfo, &depth_state);
+  TRY {
+    dissect_NGAP_PDU_PDU(tvb, pinfo, ngap_tree, NULL);
+  }
+  FINALLY {
+    ngap_depth_restore(pinfo, &depth_state);
+  }
+  ENDTRY;
 
   tap_queue_packet(ngap_tap, pinfo, ngap_info);
   return tvb_captured_length(tvb);
@@ -1078,7 +1167,7 @@ find_n2_info_content(char *json_data, jsmntok_t *token, const char *n2_info_cont
  * and not once per part that refers to it. */
 typedef struct {
     tvbuff_t *json_tvb;
-    char *json_data;
+    char *json_copy;
     jsmntok_t *tokens;
 } ngap_json_cache_t;
 
@@ -1092,11 +1181,11 @@ ngap_get_json(packet_info *pinfo, tvbuff_t *json_tvb)
         return jc;
     jc = wmem_new0(pinfo->pool, ngap_json_cache_t);
     jc->json_tvb = json_tvb;
-    jc->json_data = (char*)tvb_get_string_enc(pinfo->pool, json_tvb, 0, tvb_reported_length(json_tvb), ENC_UTF_8|ENC_NA);
-    ret = json_parse(jc->json_data, NULL, 0);
+    jc->json_copy = (char*)tvb_get_string_enc(pinfo->pool, json_tvb, 0, tvb_reported_length(json_tvb), ENC_UTF_8|ENC_NA);
+    ret = json_parse(jc->json_copy, NULL, 0);
     if (ret > 0) {
         jc->tokens = wmem_alloc_array(pinfo->pool, jsmntok_t, ret);
-        if (json_parse(jc->json_data, jc->tokens, ret) <= 0)
+        if (json_parse(jc->json_copy, jc->tokens, ret) <= 0)
             jc->tokens = NULL;
     }
     p_remove_proto_data(pinfo->pool, pinfo, proto_ngap, 1);
@@ -1121,7 +1210,8 @@ dissect_ngap_media_type(tvbuff_t *tvb, packet_info *pinfo, proto_tree *tree, voi
   jc = ngap_get_json(pinfo, json_tvb);
   if (!jc->tokens)
     return 0;
-  json_data = jc->json_data;
+  /* json_get_string() unescapes in place: work on a pristine copy */
+  json_data = wmem_strdup(pinfo->pool, jc->json_copy);
   tokens = jc->tokens;
   cur_tok = json_get_object(json_data, tokens, "n2InfoContainer");
   if (!cur_tok) {
@@ -1614,6 +1704,7 @@ void proto_register_ngap(void) {
 
   static ei_register_info ei[] = {
     { &ei_ngap_too_deep, { "ngap.too_deep", PI_MALFORMED, PI_ERROR, "NGAP-Message nesting too deep", EXPFILL }},
+    { &ei_ngap_ie_too_deep, { "ngap.ie_too_deep", PI_MALFORMED, PI_ERROR, "IE nesting too deep", EXPFILL }},
     { &ei_ngap_number_pages_le15, { "ngap.number_pages_le15", PI_MALFORMED, PI_ERROR, "Number of pages should be <=15", EXPFILL }},
     { &ei_ngap_disable_nrppa_encapsulation,
       { "ngap.disable_nrppa_encapsulation", PI_PROTOCOL, PI_CHAT, "Encapsulation of NRPPa in NGAP is disabled", EXPFILL }

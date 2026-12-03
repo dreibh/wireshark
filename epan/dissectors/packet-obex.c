@@ -1082,6 +1082,9 @@ static value_string_ext bip_application_parameters_vals_ext = VALUE_STRING_EXT_I
 void proto_register_obex(void);
 void proto_reg_handoff_obex(void);
 
+/* Longest path kept per SetPath response; longer ones become unknown. */
+#define OBEX_MAX_PATH_LEN 1024
+
 static void
 save_path(packet_info *pinfo, const char *current_path, const char *name,
         bool go_up, obex_proto_data_t *obex_proto_data)
@@ -1133,7 +1136,9 @@ save_path(packet_info *pinfo, const char *current_path, const char *name,
             }
         }
 
-        if (name && *name == '\0')
+        if (name && *name != '\0' && strlen(current_path) + strlen(name) + 1 > OBEX_MAX_PATH_LEN)
+            path = path_unknown;
+        else if (name && *name == '\0')
             path = path_root;
         else if (name && current_path == path_root)
             path = wmem_strdup_printf(wmem_file_scope(), "/%s", name);
@@ -2151,6 +2156,8 @@ dissect_headers(proto_tree *tree, tvbuff_t *tvb, int offset, packet_info *pinfo,
                             offset += 1;
                             break;
                         case 0x02:
+                            if (sub_parameter_length == 0)
+                                break;
                             proto_tree_add_item(parameter_tree, hf_authentication_info_charset, tvb, offset, 1, ENC_BIG_ENDIAN);
                             offset += 1;
                             proto_tree_add_item(parameter_tree, hf_authentication_info, tvb, offset, sub_parameter_length - 1, ENC_ASCII);
@@ -2269,8 +2276,8 @@ dissect_headers(proto_tree *tree, tvbuff_t *tvb, int offset, packet_info *pinfo,
                 case 0x4a: /* Who */
                     handle_item = proto_tree_add_item(hdr_tree, hf_hdr_val_byte_seq, tvb, offset, value_length, ENC_NA);
 
-                    if (value_length == 16) for (i = 0; target_vals[i].strptr != NULL; i++) {
-                        if (tvb_memeql(tvb, offset, target_vals[i].value, target_vals[i].length) == 0) {
+                    for (i = 0; target_vals[i].strptr != NULL; i++) {
+                        if (value_length == target_vals[i].length && tvb_memeql(tvb, offset, target_vals[i].value, target_vals[i].length) == 0) {
                             proto_item_append_text(handle_item, ": %s", target_vals[i].strptr);
                             proto_item_append_text(hdr_tree, ": %s", target_vals[i].strptr);
 
@@ -2677,10 +2684,8 @@ dissect_obex(tvbuff_t *tvb, packet_info *pinfo, proto_tree *tree, void *data)
     sub_item = proto_tree_add_uint(main_tree, hf_profile, tvb, 0, 0, profile);
     proto_item_set_generated(sub_item);
 
-    if (path) {
-        sub_item = proto_tree_add_string(main_tree, hf_current_path, tvb, 0, 0, path);
-        proto_item_set_generated(sub_item);
-    }
+    sub_item = proto_tree_add_string(main_tree, hf_current_path, tvb, 0, 0, path);
+    proto_item_set_generated(sub_item);
 
     current_handle = dissector_get_uint_handle(obex_profile_table, profile);
     default_handle = dissector_get_default_uint_handle("obex.profile", profile);

@@ -1148,6 +1148,7 @@ static tvbparse_wanted_t *want_ignore;
 static nts_cookie_t *nts_cookie;
 static int nts_tvb_uid_offset;
 static int nts_tvb_uid_length;
+static unsigned nts_used_frames_listed; /* "used in frame" items added to this packet */
 static int nts_aad_start;
 
 /*
@@ -1299,7 +1300,6 @@ dissect_nts_cookie(tvbuff_t *tvb, packet_info *pinfo, proto_tree *ext_tree, int 
 {
 	proto_item *ct;
 	nts_cookie_t *new_cookie;
-	nts_used_frames_lookup_t lookup_data = {.tvb = tvb, .hfindex = hf_ntp_nts_cookie_used_frame};
 
 	if ((flags & NTP_MODE_MASK) == NTP_MODE_CLIENT) {
 		nts_cookie = nts_use_cookie(
@@ -1316,8 +1316,7 @@ dissect_nts_cookie(tvbuff_t *tvb, packet_info *pinfo, proto_tree *ext_tree, int 
 
 		if(new_cookie) {
 			/* List all packets which made use of that cookie */
-			lookup_data.tree = ext_tree;
-			wmem_list_foreach(new_cookie->frames_used, nts_append_used_frames_to_tree, &lookup_data);
+			nts_append_used_frames(new_cookie->frames_used, ext_tree, tvb, hf_ntp_nts_cookie_used_frame, &nts_used_frames_listed);
 		}
 	}
 }
@@ -1432,9 +1431,30 @@ dissect_nts_ext(tvbuff_t *tvb, packet_info *pinfo, proto_tree *ext_tree, proto_t
 	}
 }
 
+static int dissect_ntp_ext_body(tvbuff_t *tvb, packet_info *pinfo, proto_tree *ntp_tree, int offset, uint64_t flags);
+
 static int
 // NOLINTNEXTLINE(misc-no-recursion)
 dissect_ntp_ext(tvbuff_t *tvb, packet_info *pinfo, proto_tree *ntp_tree, int offset, uint64_t flags)
+{
+	volatile int ret = 0;
+
+	increment_dissection_depth(pinfo);
+	/* Restore the depth if an exception ends the extension */
+	TRY {
+		ret = dissect_ntp_ext_body(tvb, pinfo, ntp_tree, offset, flags);
+	}
+	FINALLY {
+		decrement_dissection_depth(pinfo);
+	}
+	ENDTRY;
+
+	return ret;
+}
+
+static int
+// NOLINTNEXTLINE(misc-no-recursion)
+dissect_ntp_ext_body(tvbuff_t *tvb, packet_info *pinfo, proto_tree *ntp_tree, int offset, uint64_t flags)
 {
 	proto_tree *ext_tree;
 	proto_item *tf, *ti, *ei;
@@ -1443,8 +1463,6 @@ dissect_ntp_ext(tvbuff_t *tvb, packet_info *pinfo, proto_tree *ntp_tree, int off
 	nstime_t correction;
 	int value_length, offset_m = offset;
 	const char *ext_historic;
-
-	increment_dissection_depth(pinfo);
 
 	extlen = tvb_get_ntohs(tvb, offset+2);
 	tf = proto_tree_add_item(ntp_tree, hf_ntp_ext, tvb, offset, extlen, ENC_NA);
@@ -1465,7 +1483,6 @@ dissect_ntp_ext(tvbuff_t *tvb, packet_info *pinfo, proto_tree *ntp_tree, int off
 	if (extlen < 8 || extlen % 4) {
 		/* Bad length, already reported: stop dissecting extensions
 		 * instead of moving the offset backwards. */
-		decrement_dissection_depth(pinfo);
 		return tvb_reported_length(tvb);
 	}
 
@@ -1500,8 +1517,6 @@ dissect_ntp_ext(tvbuff_t *tvb, packet_info *pinfo, proto_tree *ntp_tree, int off
 	}
 
 	offset += value_length;
-
-	decrement_dissection_depth(pinfo);
 
 	return offset;
 }
@@ -2009,8 +2024,9 @@ init_parser(void)
 		tvbparse_quoted(-1, NULL, NULL, tvbparse_shrink_token_cb, '\'', '\\'),
 		tvbparse_chars(-1, 1, 0, "abcdefghijklmnopqrstuvwxyz-_ABCDEFGHIJKLMNOPQRSTUVWXYZ.0123456789 ", NULL, NULL, NULL),
 		NULL);
-	tvbparse_wanted_t *want_comma = tvbparse_until(-1, NULL, NULL, NULL,
-		tvbparse_char(-1, ",", NULL, NULL, NULL), TP_UNTIL_SPEND);
+	/* a comma is matched directly: scanning ahead for one costs time
+	 * proportional to the rest of the message for every element */
+	tvbparse_wanted_t *want_comma = tvbparse_char(-1, ",", NULL, NULL, NULL);
 	/* the following specifies an identifier */
 	tvbparse_wanted_t *want_identifier = tvbparse_set_seq(-1, NULL, NULL, NULL,
 		want_identifier_str,
@@ -2924,7 +2940,7 @@ dissect_ntp_priv(tvbuff_t *tvb, packet_info *pinfo, proto_tree *ntp_tree, ntp_co
 
 		uint16_t numitems;
 		uint16_t itemsize;
-		uint16_t offset;
+		unsigned offset;
 		unsigned i;
 
 		proto_tree_add_item(ntp_tree, hf_ntppriv_errcode, tvb, 4, 1, ENC_BIG_ENDIAN);
@@ -2970,6 +2986,7 @@ dissect_ntp(tvbuff_t *tvb, packet_info *pinfo, proto_tree *tree, void* data _U_)
 
 	/* Reset NTS cookie, UID TVB and AAD reminders */
 	nts_cookie = NULL;
+	nts_used_frames_listed = 0;
 	nts_tvb_uid_offset = 0;
 	nts_tvb_uid_length = 0;
 	nts_aad_start = 0;

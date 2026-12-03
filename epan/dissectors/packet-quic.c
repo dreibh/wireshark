@@ -215,6 +215,8 @@ static expert_field ei_quic_coalesced_padding_data;
 static expert_field ei_quic_bad_length;
 static expert_field ei_quic_retransmission;
 static expert_field ei_quic_overlap;
+static expert_field ei_quic_cid_limit;
+static expert_field ei_quic_ooo_limit;
 static expert_field ei_quic_data_after_forcing_vn;
 
 static int ett_quic;
@@ -375,6 +377,9 @@ typedef struct _quic_crypto_state {
     wmem_map_t     *retrans_offsets;
 } quic_crypto_state;
 
+/* Maximum number of out of order segments kept per stream. */
+#define QUIC_MAX_OOO_SEGMENTS 1024
+
 /**
  * Per-STREAM state, identified by QUIC Stream ID.
  *
@@ -388,6 +393,7 @@ typedef struct _quic_stream_state {
     wmem_tree_t    *multisegment_pdus;
     wmem_list_t    *ooo_segments;
     wmem_map_t     *retrans_offsets;
+    wmem_map_t     *ooo_limit_frames; /**< STREAM frames over the out of order limit (quic_retrans_key -> unused). */
     void           *subdissector_private;
 } quic_stream_state;
 
@@ -439,6 +445,8 @@ struct quic_info_data {
     uint64_t        max_server_pkn[3];
     wmem_map_t      *max_client_mp_pkn; /**< Appdata packet number spaces for multipath, by sequence number. */
     wmem_map_t      *max_server_mp_pkn;
+    unsigned        client_cid_count; /**< Number of CIDs added to client_cids after the first one. */
+    unsigned        server_cid_count; /**< Number of CIDs added to server_cids after the first one. */
     quic_cid_item_t client_cids;    /**< SCID of client from first Initial Packet. */
     quic_cid_item_t server_cids;    /**< SCID of server from first Retry/Handshake. */
     quic_cid_t      client_dcid_initial;    /**< DCID from Initial Packet. */
@@ -448,7 +456,7 @@ struct quic_info_data {
     dissector_handle_t app_datagram_handle;  /**< Application protocol handle for datagrams (NULL if unknown). */
     wmem_map_t     *client_streams; /**< Map from Stream ID -> STREAM info (uint64_t -> quic_stream_state), sent by the client. */
     wmem_map_t     *server_streams; /**< Map from Stream ID -> STREAM info (uint64_t -> quic_stream_state), sent by the server. */
-    wmem_list_t    *streams_list;   /**< Ordered list of QUIC Stream ID in this connection (both directions). Used by "Follow QUIC Stream" functionality */
+    wmem_tree_t    *streams_tree;   /**< Tree keyed by QUIC Stream ID in this connection (both directions, the value is the connection). Used by "Follow QUIC Stream" functionality */
     wmem_map_t     *streams_map;    /**< Map pinfo->num --> First stream in that frame (unsigned -> quic_follow_stream). Used by "Follow QUIC Stream" functionality */
     wmem_map_t     *client_crypto;
     wmem_map_t     *server_crypto;
@@ -467,7 +475,8 @@ typedef struct _quic_crypto_info {
 struct quic_packet_info {
     struct quic_packet_info *next;
     uint64_t                packet_number;  /**< Reconstructed full packet number. */
-    quic_decrypt_result_t   decryption;
+    quic_decrypt_result_t   decryption;     /**< Result of the payload decryption. */
+    const char             *context_error;  /**< Why the decryption context or the header protection failed, or NULL. */
     uint8_t                 pkn_len;        /**< Length of PKN (1/2/3/4) or unknown (0). */
     uint8_t                 first_byte;     /**< Decrypted flag byte, valid only if pkn_len is non-zero. */
     uint8_t                 packet_type;
@@ -501,6 +510,15 @@ typedef struct quic_datagram {
 static wmem_map_t *quic_client_connections, *quic_server_connections;
 static wmem_map_t *quic_initial_connections;    /* Initial.DCID -> connection */
 static wmem_list_t *quic_connections;   /* All unique connections. */
+
+/** Entry of quic_reset_tokens. Validated against "cid" when used, because
+ * the CID can be cleared or get a new token. */
+typedef struct quic_reset_token_entry {
+    struct quic_info_data *conn;
+    const quic_cid_t *cid;
+    bool from_server;
+} quic_reset_token_entry_t;
+static wmem_map_t *quic_reset_tokens;   /* 16 byte Stateless Reset Token -> quic_reset_token_entry_t. */
 static uint32_t quic_cid_lengths;        /* Bitmap of CID lengths. */
 static unsigned quic_connections_count;
 
@@ -1253,6 +1271,10 @@ quic_connection_find_dcid(packet_info *pinfo, quic_cid_t *dcid, bool *from_serve
     return conn;
 }
 
+/* Maximum number of connections multiplexed on a 5-tuple that are checked
+ * for a match of a short header packet by walking the "prev" chain. */
+#define QUIC_MAX_CONN_CHAIN_WALK 16
+
 /**
  * Try to find a QUIC connection based on DCID. For short header packets, DCID
  * will be modified in order to find the actual length.
@@ -1305,13 +1327,18 @@ quic_connection_find(packet_info *pinfo, uint8_t long_packet_type,
         conn = quic_connection_find_dcid(pinfo, NULL, from_server);
         /* Since we don't know the DCID, check all connections multiplexed
          * on the same 5-tuple for a match. */
-        while (conn) {
-            if ((*from_server && quic_cids_has_match(&conn->client_cids, dcid)) ||
-                (!*from_server && quic_cids_has_match(&conn->server_cids, dcid))) {
+        // Connections with a non-zero length CID are found by the lookups
+        // below, so do not walk an unbounded chain.
+        quic_info_data_t *candidate = conn;
+        conn = NULL;
+        for (unsigned n = 0; candidate && n < QUIC_MAX_CONN_CHAIN_WALK; n++) {
+            if ((*from_server && quic_cids_has_match(&candidate->client_cids, dcid)) ||
+                (!*from_server && quic_cids_has_match(&candidate->server_cids, dcid))) {
                 // Connection matches packet.
+                conn = candidate;
                 break;
             }
-            conn = conn->prev;
+            candidate = candidate->prev;
         }
 
         // No match found so far, potentially connection migration. Length of
@@ -1412,22 +1439,39 @@ quic_connection_update_initial(quic_info_data_t *conn, const quic_cid_t *scid, c
     }
 }
 
+/* Maximum number of additional CIDs remembered per side of a connection.
+ * The CID lists are walked to match short header packets. */
+#define QUIC_MAX_CIDS_PER_SIDE 256
+
 /**
  * Use the new CID as additional identifier for the specified connection and
  * remember it for connection tracking.
+ * Returns false if the CID was not remembered because the connection has
+ * too many CIDs already.
  */
-static void
+static bool
 quic_connection_add_cid(quic_info_data_t *conn, quic_cid_t *new_cid, bool from_server)
 {
     DISSECTOR_ASSERT(new_cid->len > 0);
     quic_cid_item_t *items = from_server ? &conn->server_cids : &conn->client_cids;
+    unsigned *cid_count = from_server ? &conn->server_cid_count : &conn->client_cid_count;
+
+    // Cheap check first: is the exact CID already mapped to this connection?
+    if (wmem_map_lookup(from_server ? quic_server_connections : quic_client_connections, new_cid) == conn) {
+        return true;
+    }
 
     if (quic_cids_has_match(items, new_cid)) {
         // CID is already known for this connection.
         // XXX: If the same CID is reused with a new sequence number or path
         // id and multipath is being used, that's an issue. (Expert info?)
-        return;
+        return true;
     }
+
+    if (*cid_count >= QUIC_MAX_CIDS_PER_SIDE) {
+        return false;
+    }
+    (*cid_count)++;
 
     // Insert new CID right after the first known CID (the very first CID cannot
     // be overwritten since it might be used as key somewhere else).
@@ -1437,6 +1481,7 @@ quic_connection_add_cid(quic_info_data_t *conn, quic_cid_t *new_cid, bool from_s
     items->next = new_item;
 
     quic_cids_insert(&new_item->data, conn, from_server);
+    return true;
 }
 
 /** Create or update a connection. */
@@ -1684,20 +1729,15 @@ quic_retrans_equal(const void *k1, const void *k2)
 
 /** Perform sequence analysis for STREAM frames. */
 static quic_stream_state *
-quic_get_stream_state(packet_info *pinfo, quic_info_data_t *quic_info, bool from_server, uint64_t stream_id)
+quic_get_stream_state(packet_info *pinfo _U_, quic_info_data_t *quic_info, bool from_server, uint64_t stream_id)
 {
     wmem_map_t **streams_p = from_server ? &quic_info->server_streams : &quic_info->client_streams;
     wmem_map_t *streams = *streams_p;
     quic_stream_state *stream = NULL;
 
-    if (PINFO_FD_VISITED(pinfo)) {
-        DISSECTOR_ASSERT(streams);
-        stream = (quic_stream_state *)wmem_map_lookup(streams, &stream_id);
-        DISSECTOR_ASSERT(stream);
-        return stream;
-    }
-
-    // Initialize per-connection and per-stream state.
+    /* Initialize per-connection and per-stream state. This is also done on
+     * later passes, because an exception on the first pass may have stopped
+     * the dissection of the packet before the state was created. */
     if (!streams) {
         streams = wmem_map_new(wmem_file_scope(), wmem_int64_hash, g_int64_equal);
         *streams_p = streams;
@@ -1710,6 +1750,8 @@ quic_get_stream_state(packet_info *pinfo, quic_info_data_t *quic_info, bool from
         stream->multisegment_pdus = wmem_tree_new(wmem_file_scope());
         stream->ooo_segments = wmem_list_new(wmem_file_scope());
         stream->retrans_offsets = wmem_map_new(wmem_file_scope(),
+                quic_retrans_hash, quic_retrans_equal);
+        stream->ooo_limit_frames = wmem_map_new(wmem_file_scope(),
                 quic_retrans_hash, quic_retrans_equal);
         wmem_map_insert(streams, &stream->stream_id, stream);
     }
@@ -2089,8 +2131,21 @@ again:
 
         if (!PINFO_FD_VISITED(pinfo)) {
             if (stream->inorder_offset < seq) {
-                /* A gap. */
-                has_gap = true;
+                /* A gap. Only keep a limited number of out of order
+                 * segments per stream, the list is searched for each
+                 * segment. Further segments are handed to the
+                 * subdissector as they are, like when out of order
+                 * handling is disabled. */
+                if (wmem_list_count(stream->ooo_segments) < QUIC_MAX_OOO_SEGMENTS) {
+                    has_gap = true;
+                } else if (quic_stream_out_of_order) {
+                    /* Remember the frame to show the same on later passes. */
+                    quic_retrans_key *lkey = wmem_new(wmem_file_scope(), quic_retrans_key);
+                    *lkey = *tmp_key;
+                    wmem_map_insert(stream->ooo_limit_frames, lkey, lkey);
+                    expert_add_info_format(pinfo, tree, &ei_quic_ooo_limit,
+                            "Too many out of order segments, not reassembling more than %d per stream", QUIC_MAX_OOO_SEGMENTS);
+                }
             } else if (nxtseq <= stream->inorder_offset) {
                 /* No new data. Remember this. */
                 proto_tree_add_expert(tree, pinfo, &ei_quic_retransmission, tvb, offset, length);
@@ -2147,7 +2202,10 @@ again:
                 }
             }
 
-            if (quic_stream_out_of_order) {
+            if (quic_stream_out_of_order && wmem_map_lookup(stream->ooo_limit_frames, tmp_key)) {
+                expert_add_info_format(pinfo, tree, &ei_quic_ooo_limit,
+                        "Too many out of order segments, not reassembling more than %d per stream", QUIC_MAX_OOO_SEGMENTS);
+            } else if (quic_stream_out_of_order) {
                 /* If we have visited this frame before, look for the frame in the
                  * list of unused out of order segments. Since we know the gap will
                  * never be filled, we could pass it to the subdissector, but
@@ -2517,20 +2575,15 @@ static reassembly_table quic_crypto_reassembly_table;
 
 
 static quic_crypto_state *
-quic_get_crypto_state(packet_info *pinfo, quic_info_data_t *quic_info, bool from_server, const uint8_t encryption_level)
+quic_get_crypto_state(packet_info *pinfo _U_, quic_info_data_t *quic_info, bool from_server, const uint8_t encryption_level)
 {
     wmem_map_t **cryptos_p = from_server ? &quic_info->server_crypto : &quic_info->client_crypto;
     wmem_map_t *cryptos = *cryptos_p;
     quic_crypto_state *crypto = NULL;
 
-    if (PINFO_FD_VISITED(pinfo)) {
-        DISSECTOR_ASSERT(cryptos);
-        crypto = (quic_crypto_state *)wmem_map_lookup(cryptos, GUINT_TO_POINTER(encryption_level));
-        DISSECTOR_ASSERT(crypto);
-        return crypto;
-    }
-
-    // Initialize per-connection and per-stream state.
+    /* Initialize per-connection and per-crypto state. This is also done on
+     * later passes, because an exception on the first pass may have stopped
+     * the dissection of the packet before the state was created. */
     if (!cryptos) {
         cryptos = wmem_map_new(wmem_file_scope(), g_direct_hash, g_direct_equal);
         *cryptos_p = cryptos;
@@ -2738,7 +2791,8 @@ desegment_quic_crypto(tvbuff_t *tvb, int offset, int length, packet_info *pinfo,
              */
             if (msp) {
                 fh = fragment_get(&quic_crypto_reassembly_table, pinfo, reassembly_id, msp);
-                DISSECTOR_ASSERT(fh);
+            }
+            if (msp && fh) {
                 /* The offsets in the fragment list are relative to msp->seq */
                 uint32_t max = nxtseq - msp->seq;
                 for (fragment_item *frag = fh->next; frag; frag = frag->next) {
@@ -2797,6 +2851,9 @@ desegment_quic_crypto(tvbuff_t *tvb, int offset, int length, packet_info *pinfo,
         if (!PINFO_FD_VISITED(pinfo)) {
             msp = pdu_store_sequencenumber_of_next_pdu(pinfo, (uint32_t)crypto->max_contiguous_offset, nxtseq, crypto->multisegment_pdus);
             msp->flags |= MSP_FLAGS_MISSING_FIRST_SEGMENT;
+            /* The new MSP replaces any previous one, so its fragments are
+             * stored under its own first frame. */
+            reassembly_id = (msp->first_frame << 8) | crypto->encryption_level;
             fh = fragment_add(&quic_crypto_reassembly_table, tvb, offset,
                               pinfo, reassembly_id, msp,
                               seq - msp->seq, length,
@@ -2871,12 +2928,19 @@ dissect_quic_crypto_payload(tvbuff_t *tvb, int offset, int length, packet_info *
 void
 quic_stream_add_proto_data(packet_info *pinfo, quic_stream_info *stream_info, void *proto_data)
 {
+    if (stream_info->subdissector_slots) {
+        stream_info->subdissector_slots[stream_info->from_server ? 1 : 0] = proto_data;
+        return;
+    }
     quic_stream_state *stream = quic_get_stream_state(pinfo, stream_info->quic_info, stream_info->from_server, stream_info->stream_id);
     stream->subdissector_private = proto_data;
 }
 
 void *quic_stream_get_proto_data(packet_info *pinfo, quic_stream_info *stream_info)
 {
+    if (stream_info->subdissector_slots) {
+        return stream_info->subdissector_slots[stream_info->from_server ? 1 : 0];
+    }
     quic_stream_state *stream = quic_get_stream_state(pinfo, stream_info->quic_info, stream_info->from_server, stream_info->stream_id);
     return stream->subdissector_private;
 }
@@ -3031,6 +3095,12 @@ dissect_quic_frame_type(tvbuff_t *tvb, packet_info *pinfo, proto_tree *quic_tree
             proto_tree_add_item_ret_varint(ft_tree, hf_quic_crypto_length, tvb, offset, -1, ENC_VARINT_QUIC, &crypto_length, &lenvar);
             offset += lenvar;
             if (crypto_length > tvb_reported_length_remaining(tvb, offset)) {
+                expert_add_info(pinfo, ti_ft, &ei_quic_bad_length);
+                offset = tvb_reported_length(tvb);
+                break;
+            }
+            if (crypto_offset > UINT32_MAX - crypto_length) {
+                /* Reassembly uses 32-bit sequence numbers. */
                 expert_add_info(pinfo, ti_ft, &ei_quic_bad_length);
                 offset = tvb_reported_length(tvb);
                 break;
@@ -3263,7 +3333,10 @@ dissect_quic_frame_type(tvbuff_t *tvb, packet_info *pinfo, proto_tree *quic_tree
                 cid.len = nci_length;
                 cid.seq_num = seq_num;
                 cid.path_id = path_id;
-                quic_connection_add_cid(quic_info, &cid, from_server);
+                if (!quic_connection_add_cid(quic_info, &cid, from_server)) {
+                    expert_add_info_format(pinfo, ti_ft, &ei_quic_cid_limit,
+                            "Too many Connection IDs, not tracking more than %d per side", QUIC_MAX_CIDS_PER_SIDE);
+                }
             }
             offset += nci_length;
 
@@ -4190,7 +4263,7 @@ quic_process_payload(tvbuff_t *tvb, packet_info *pinfo, proto_tree *tree, proto_
      * pass and store the result for later use.
      */
     if (!PINFO_FD_VISITED(pinfo)) {
-        if (!quic_packet->decryption.error && quic_is_pp_cipher_initialized(pp_cipher)) {
+        if (!quic_packet->context_error && quic_is_pp_cipher_initialized(pp_cipher)) {
             quic_decrypt_message(pp_cipher, tvb, offset, first_byte, pkn_len, quic_packet->packet_number, &quic_packet->decryption, pinfo);
         }
     }
@@ -4363,7 +4436,9 @@ quic_add_grease_quic_bit(packet_info *pinfo)
     quic_info_data_t *conn;
 
     dgram_info = (quic_datagram *)p_get_proto_data(wmem_file_scope(), pinfo, proto_quic, proto_get_layer_num(pinfo, proto_quic));
-    if (dgram_info && dgram_info->conn) {
+    /* Only on the first pass: the coalesced packet checks must see the same
+     * state on every pass. */
+    if (!PINFO_FD_VISITED(pinfo) && dgram_info && dgram_info->conn) {
         conn = dgram_info->conn;
         if (dgram_info->from_server) {
             conn->server_grease_quic_bit = true;
@@ -4373,6 +4448,47 @@ quic_add_grease_quic_bit(packet_info *pinfo)
     }
 }
 
+static unsigned
+quic_reset_token_hash(const void *key)
+{
+    return wmem_strong_hash((const uint8_t *)key, 16);
+}
+
+static gboolean
+quic_reset_token_equal(const void *a, const void *b)
+{
+    return !memcmp(a, b, 16);
+}
+
+/** Set the Stateless Reset Token of a CID and index it for lookups. */
+static void
+quic_set_reset_token(quic_info_data_t *conn, quic_cid_t *cid, bool from_server, tvbuff_t *tvb, int offset)
+{
+    uint8_t token[16];
+    quic_reset_token_entry_t *entry;
+
+    tvb_memcpy(tvb, token, offset, 16);
+    entry = (quic_reset_token_entry_t *)wmem_map_lookup(quic_reset_tokens, token);
+    if (entry && entry->cid == cid && cid->reset_token_set) {
+        return;
+    }
+    if (cid->reset_token_set) {
+        /* Replace the old token. */
+        entry = (quic_reset_token_entry_t *)wmem_map_lookup(quic_reset_tokens, cid->reset_token);
+        if (entry && entry->cid == cid) {
+            wmem_map_remove(quic_reset_tokens, cid->reset_token);
+        }
+    }
+    memcpy(cid->reset_token, token, 16);
+    cid->reset_token_set = true;
+
+    entry = wmem_new(wmem_file_scope(), quic_reset_token_entry_t);
+    entry->conn = conn;
+    entry->cid = cid;
+    entry->from_server = from_server;
+    wmem_map_insert(quic_reset_tokens, wmem_memdup(wmem_file_scope(), token, 16), entry);
+}
+
 static quic_info_data_t *
 quic_find_stateless_reset_token(packet_info *pinfo, tvbuff_t *tvb, bool *from_server)
 {
@@ -4380,9 +4496,10 @@ quic_find_stateless_reset_token(packet_info *pinfo, tvbuff_t *tvb, bool *from_se
      * "The endpoint identifies a received datagram as a Stateless
      * Reset by comparing the last 16 bytes of the datagram with all
      * stateless reset tokens associated with the remote address on
-     * which the datagram was received." That means we check all QUIC
-     * connections on the 5-tuple (as when a nonzero Connection ID is
-     * used there can be more than one.)
+     * which the datagram was received."
+     * The tokens are indexed in quic_reset_tokens, so that this does not
+     * have to walk all QUIC connections multiplexed on the 5-tuple and all
+     * their CIDs for every packet that is not matched to a connection.
      */
 
     /* Make sure there is a last 16 bytes present to check. */
@@ -4390,27 +4507,21 @@ quic_find_stateless_reset_token(packet_info *pinfo, tvbuff_t *tvb, bool *from_se
     if (reported_len < 16 || (reported_len != (int)tvb_captured_length(tvb))) {
         return NULL;
     }
-    quic_info_data_t* conn = quic_connection_from_conv(pinfo);
-    const quic_cid_item_t *cids;
-
-    while (conn) {
-        bool conn_from_server = quic_connection_from_server_endpoint(pinfo, conn);
-        cids = conn_from_server ? &conn->server_cids : &conn->client_cids;
-        while (cids) {
-            const quic_cid_t *cid = &cids->data;
-            /* XXX: Ibid., "An endpoint MUST NOT check for any stateless
-             * reset token associated with connection IDs it has not
-             * used or for connection IDs that have been retired,"
-             * so we ideally should track when they are retired.
-             */
-            if (cid->reset_token_set &&
-                    !tvb_memeql(tvb, reported_len - 16, cid->reset_token, 16) ) {
-                *from_server = conn_from_server;
-                return conn;
-            }
-            cids = cids->next;
-        }
-        conn = conn->prev;
+    if (wmem_map_size(quic_reset_tokens) == 0) {
+        return NULL;
+    }
+    const uint8_t *token = tvb_get_ptr(tvb, reported_len - 16, 16);
+    const quic_reset_token_entry_t *entry = (const quic_reset_token_entry_t *)wmem_map_lookup(quic_reset_tokens, token);
+    /* XXX: Ibid., "An endpoint MUST NOT check for any stateless
+     * reset token associated with connection IDs it has not
+     * used or for connection IDs that have been retired,"
+     * so we ideally should track when they are retired.
+     */
+    if (entry && entry->cid->reset_token_set &&
+            !memcmp(entry->cid->reset_token, token, 16) &&
+            quic_connection_from_server_endpoint(pinfo, entry->conn) == entry->from_server) {
+        *from_server = entry->from_server;
+        return entry->conn;
     }
     return NULL;
 }
@@ -4435,8 +4546,7 @@ quic_add_stateless_reset_token(packet_info *pinfo, tvbuff_t *tvb, int offset, co
             while (cids) {
                 quic_cid_t *old_cid = &cids->data;
                 if (quic_connection_equal(old_cid, cid) ) {
-                    tvb_memcpy(tvb, old_cid->reset_token, offset, 16);
-                    old_cid->reset_token_set = true;
+                    quic_set_reset_token(conn, old_cid, dgram_info->from_server, tvb, offset);
                     return;
                 }
                 cids = cids->next;
@@ -4447,9 +4557,7 @@ quic_add_stateless_reset_token(packet_info *pinfo, tvbuff_t *tvb, int offset, co
              * have been a Retry.)
              */
             while (cids->next != NULL) cids = cids->next;
-            quic_cid_t *old_cid = &cids->data;
-            tvb_memcpy(tvb, old_cid->reset_token, offset, 16);
-            old_cid->reset_token_set = true;
+            quic_set_reset_token(conn, &cids->data, dgram_info->from_server, tvb, offset);
             return;
         }
     }
@@ -4664,15 +4772,24 @@ dissect_quic_long_header(tvbuff_t *tvb, packet_info *pinfo, proto_tree *quic_tre
             int hp_cipher_algo = long_packet_type != QUIC_LPT_INITIAL ? conn->cipher_algo : GCRY_CIPHER_AES128;
             // PKN is after type(1) + version(4) + DCIL+DCID + SCIL+SCID
             unsigned pn_offset = 1 + 4 + 1 + dcid.len + 1 + scid.len;
+            bool bad_token_length = false;
             if (long_packet_type == QUIC_LPT_INITIAL) {
                 pn_offset += tvb_get_varint(tvb, pn_offset, 8, &token_length, ENC_VARINT_QUIC);
-                pn_offset += (unsigned)token_length;
+                if (token_length > tvb_reported_length_remaining(tvb, pn_offset)) {
+                    bad_token_length = true;
+                } else {
+                    pn_offset += (unsigned)token_length;
+                }
             }
-            pn_offset += tvb_get_varint(tvb, pn_offset, 8, &payload_length, ENC_VARINT_QUIC);
+            if (!bad_token_length) {
+                pn_offset += tvb_get_varint(tvb, pn_offset, 8, &payload_length, ENC_VARINT_QUIC);
+            }
 
             // Assume failure unless proven otherwise.
             error = "Header deprotection failed";
-            if (long_packet_type != QUIC_LPT_0RTT) {
+            if (bad_token_length) {
+                error = "Token length is out of range";
+            } else if (long_packet_type != QUIC_LPT_0RTT) {
                 if (quic_decrypt_header(tvb, pn_offset, &ciphers->hp_cipher, hp_cipher_algo, &first_byte, &pkn32, false)) {
                     error = NULL;
                 }
@@ -4691,7 +4808,7 @@ dissect_quic_long_header(tvbuff_t *tvb, packet_info *pinfo, proto_tree *quic_tre
             }
         }
         if (error) {
-            quic_packet->decryption.error = wmem_strdup(wmem_file_scope(), error);
+            quic_packet->context_error = wmem_strdup(wmem_file_scope(), error);
         }
     } else if (conn && quic_packet->pkn_len) {
         first_byte = quic_packet->first_byte;
@@ -4719,6 +4836,10 @@ dissect_quic_long_header(tvbuff_t *tvb, packet_info *pinfo, proto_tree *quic_tre
         ti = proto_tree_add_item_ret_varint(quic_tree, hf_quic_token_length, tvb, offset, -1, ENC_VARINT_QUIC, &token_length, &len_token_length);
         offset += len_token_length;
 
+        if (token_length > tvb_reported_length_remaining(tvb, offset)) {
+            expert_add_info(pinfo, ti, &ei_quic_bad_length);
+            return offset;
+        }
         if (token_length) {
             proto_tree_add_item(quic_tree, hf_quic_token, tvb, offset, (uint32_t)token_length, ENC_NA);
             /* RFC 9287: "A client MAY also set the QUIC Bit to 0 in Initial,
@@ -4739,7 +4860,9 @@ dissect_quic_long_header(tvbuff_t *tvb, packet_info *pinfo, proto_tree *quic_tre
                  * this token came less than 7 days ago from a server that
                  * supports it, so we'll assume it might be to be safe.)
                  */
-                conn->server_grease_quic_bit = true;
+                if (!PINFO_FD_VISITED(pinfo)) {
+                    conn->server_grease_quic_bit = true;
+                }
             }
             offset += (unsigned)token_length;
         }
@@ -4748,9 +4871,9 @@ dissect_quic_long_header(tvbuff_t *tvb, packet_info *pinfo, proto_tree *quic_tre
     proto_tree_add_item_ret_varint(quic_tree, hf_quic_length, tvb, offset, -1, ENC_VARINT_QUIC, &payload_length, &len_payload_length);
     offset += len_payload_length;
 
-    if (quic_packet->decryption.error) {
+    if (quic_packet->context_error) {
         expert_add_info_format(pinfo, quic_tree, &ei_quic_decryption_failed,
-                               "Failed to create decryption context: %s", quic_packet->decryption.error);
+                               "Failed to create decryption context: %s", quic_packet->context_error);
         return offset;
     }
     if (!conn || quic_packet->pkn_len == 0) {
@@ -4843,7 +4966,7 @@ dissect_quic_short_header(tvbuff_t *tvb, packet_info *pinfo, proto_tree *quic_tr
             quic_packet->first_byte = first_byte;
         }
         if (error) {
-            quic_packet->decryption.error = wmem_strdup(wmem_file_scope(), error);
+            quic_packet->context_error = wmem_strdup(wmem_file_scope(), error);
         }
     } else if (conn && quic_packet->pkn_len) {
         first_byte = quic_packet->first_byte;
@@ -4882,9 +5005,9 @@ dissect_quic_short_header(tvbuff_t *tvb, packet_info *pinfo, proto_tree *quic_tr
         proto_item_append_text(pi, " DCID=%s", dcid_str);
     }
 
-    if (quic_packet->decryption.error) {
+    if (quic_packet->context_error) {
         expert_add_info_format(pinfo, quic_tree, &ei_quic_decryption_failed,
-                               "Failed to create decryption context: %s", quic_packet->decryption.error);
+                               "Failed to create decryption context: %s", quic_packet->context_error);
         return offset;
     }
     if (!conn || conn->skip_decryption || quic_packet->pkn_len == 0) {
@@ -4998,6 +5121,10 @@ quic_get_message_tvb(tvbuff_t *tvb, const unsigned offset, const quic_cid_t *dci
                 length += 1 + tvb_get_uint8(tvb, offset + length); // SCID
                 if (long_packet_type == QUIC_LPT_INITIAL) {
                     length += tvb_get_varint(tvb, offset + length, 8, &token_length, ENC_VARINT_QUIC);
+                    if (token_length > tvb_reported_length_remaining(tvb, offset + length)) {
+                        /* Not a valid length, return the remaining data. */
+                        return tvb_new_subset_remaining(tvb, offset);
+                    }
                     length += (unsigned)token_length;
                 }
                 length += tvb_get_varint(tvb, offset + length, 8, &payload_length, ENC_VARINT_QUIC);
@@ -5292,7 +5419,16 @@ dissect_quic(tvbuff_t *tvb, packet_info *pinfo, proto_tree *tree,
             quic_tree = proto_item_add_subtree(quic_ti, ett_quic);
         }
 
-        if (!check_dcid_on_coalesced_packet(tvb, dgram_info, offset, &first_packet_dcid)) {
+        /* On later passes the coalesced packets that were dissected on the
+         * first pass are known: the check depends on state that later packets
+         * have changed, so do not repeat it. */
+        bool packet_ok;
+        if (offset > 0 && PINFO_FD_VISITED(pinfo)) {
+            packet_ok = quic_packet && quic_packet->next;
+        } else {
+            packet_ok = check_dcid_on_coalesced_packet(tvb, dgram_info, offset, &first_packet_dcid);
+        }
+        if (!packet_ok) {
             /* Coalesced packet with unexpected CID; it probably is some kind
                of unencrypted padding data added after the valid QUIC payload */
             expert_add_info(pinfo, quic_tree, &ei_quic_coalesced_padding_data);
@@ -5455,6 +5591,7 @@ quic_init(void)
     quic_initial_connections = wmem_map_new(wmem_file_scope(), quic_connection_hash, quic_connection_equal);
     quic_client_connections = wmem_map_new(wmem_file_scope(), quic_connection_hash, quic_connection_equal);
     quic_server_connections = wmem_map_new(wmem_file_scope(), quic_connection_hash, quic_connection_equal);
+    quic_reset_tokens = wmem_map_new(wmem_file_scope(), quic_reset_token_hash, quic_reset_token_equal);
     quic_cid_lengths = 0;
 }
 
@@ -5466,19 +5603,19 @@ quic_cleanup(void)
     quic_initial_connections = NULL;
     quic_client_connections = NULL;
     quic_server_connections = NULL;
+    quic_reset_tokens = NULL;
 }
 
 /* Follow QUIC Stream functionality {{{ */
 static void
 quic_streams_add(packet_info *pinfo, quic_info_data_t *quic_info, unsigned stream_id)
 {
-    /* List: ordered list of Stream IDs in this connection */
-    if (!quic_info->streams_list) {
-        quic_info->streams_list = wmem_list_new(wmem_file_scope());
+    /* Tree: ordered Stream IDs in this connection */
+    if (!quic_info->streams_tree) {
+        quic_info->streams_tree = wmem_tree_new(wmem_file_scope());
     }
-    if (!wmem_list_find(quic_info->streams_list, GUINT_TO_POINTER(stream_id))) {
-        wmem_list_insert_sorted(quic_info->streams_list, GUINT_TO_POINTER(stream_id),
-                                wmem_compare_uint);
+    if (!wmem_tree_lookup32(quic_info->streams_tree, stream_id)) {
+        wmem_tree_insert32(quic_info->streams_tree, stream_id, quic_info);
     }
 
     /* Map: first Stream ID for each UDP payload */
@@ -5515,31 +5652,21 @@ bool
 quic_get_stream_id_le(unsigned streamid, unsigned sub_stream_id, unsigned *sub_stream_id_out)
 {
     quic_info_data_t *quic_info;
-    wmem_list_frame_t *curr_entry;
-    unsigned prev_stream_id;
+    uint32_t found_id;
 
     quic_info = get_conn_by_number(streamid);
     if (!quic_info) {
         return false;
     }
-    if (!quic_info->streams_list) {
+    if (!quic_info->streams_tree) {
         return false;
     }
 
-    prev_stream_id = UINT32_MAX;
-    curr_entry = wmem_list_head(quic_info->streams_list);
-    while (curr_entry) {
-        if (GPOINTER_TO_UINT(wmem_list_frame_data(curr_entry)) > sub_stream_id &&
-            prev_stream_id != UINT32_MAX) {
-            *sub_stream_id_out = (unsigned)prev_stream_id;
-            return true;
-        }
-        prev_stream_id = GPOINTER_TO_UINT(wmem_list_frame_data(curr_entry));
-        curr_entry = wmem_list_frame_next(curr_entry);
-    }
-
-    if (prev_stream_id != UINT32_MAX) {
-        *sub_stream_id_out = prev_stream_id;
+    /* The greatest Stream ID that is not above sub_stream_id, or the
+     * lowest one if there is none. */
+    if (wmem_tree_lookup32_le_full(quic_info->streams_tree, sub_stream_id, &found_id) ||
+        wmem_tree_lookup32_ge_full(quic_info->streams_tree, 0, &found_id)) {
+        *sub_stream_id_out = found_id;
         return true;
     }
 
@@ -5550,24 +5677,20 @@ bool
 quic_get_stream_id_ge(unsigned streamid, unsigned sub_stream_id, unsigned *sub_stream_id_out)
 {
     quic_info_data_t *quic_info;
-    wmem_list_frame_t *curr_entry;
+    uint32_t found_id;
 
     quic_info = get_conn_by_number(streamid);
     if (!quic_info) {
         return false;
     }
-    if (!quic_info->streams_list) {
+    if (!quic_info->streams_tree) {
         return false;
     }
 
-    curr_entry = wmem_list_head(quic_info->streams_list);
-    while (curr_entry) {
-        if (GPOINTER_TO_UINT(wmem_list_frame_data(curr_entry)) >= sub_stream_id) {
-            /* StreamIDs are 64 bits long in QUIC, but "Follow Stream" generic code uses unsigned variables */
-            *sub_stream_id_out = GPOINTER_TO_UINT(wmem_list_frame_data(curr_entry));
-            return true;
-        }
-        curr_entry = wmem_list_frame_next(curr_entry);
+    /* StreamIDs are 64 bits long in QUIC, but "Follow Stream" generic code uses unsigned variables */
+    if (wmem_tree_lookup32_ge_full(quic_info->streams_tree, sub_stream_id, &found_id)) {
+        *sub_stream_id_out = found_id;
+        return true;
     }
 
     return false;
@@ -6392,6 +6515,14 @@ proto_register_quic(void)
         { &ei_quic_bad_retry,
           { "quic.bad_retry", PI_PROTOCOL, PI_WARN,
             "Retry Integrity Tag verification failure", EXPFILL }
+        },
+        { &ei_quic_ooo_limit,
+          { "quic.ooo_limit", PI_REASSEMBLE, PI_WARN,
+            "Too many out of order segments", EXPFILL }
+        },
+        { &ei_quic_cid_limit,
+          { "quic.cid_limit", PI_PROTOCOL, PI_WARN,
+            "Too many Connection IDs", EXPFILL }
         },
         { &ei_quic_bad_length,
           { "quic.bad_length", PI_MALFORMED, PI_ERROR,
