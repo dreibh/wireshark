@@ -1424,6 +1424,9 @@ dissect_vmware_subopt(packet_info *pinfo _U_, const char *optname _U_, tvbuff_t 
   case VMWARE_UNKNOWN_SUBOPTION_RCVD_1:
   case VMWARE_UNKNOWN_SUBOPTION_RCVD_2:
     /* Data: suboption */
+    if (len < 1) {
+      break;
+    }
     proto_tree_add_item(tree, hf_telnet_vmware_unknown_subopt_code, tvb, offset, 1, ENC_NA);
     offset++;
     len--;
@@ -1535,6 +1538,9 @@ dissect_vmware_subopt(packet_info *pinfo _U_, const char *optname _U_, tvbuff_t 
 
   case VMWARE_DO_PROXY:
     /* Data: direction serviceUri */
+    if (len < 1) {
+      break;
+    }
     proto_tree_add_item(tree, hf_telnet_vmware_proxy_direction, tvb, offset, 1, ENC_ASCII);
     offset++;
     len--;
@@ -2252,6 +2258,9 @@ find_unescaped_iac(tvbuff_t *tvb, unsigned offset, unsigned len, unsigned *iac_o
   return false;
 }
 
+/* Longest run of TN3270/TN5250 data without an IAC we wait for. */
+#define TELNET_MAX_TN3270_RECORD 65536
+
 static int
 dissect_telnet(tvbuff_t *tvb, packet_info *pinfo, proto_tree *tree, void* data _U_)
 {
@@ -2301,11 +2310,23 @@ dissect_telnet(tvbuff_t *tvb, packet_info *pinfo, proto_tree *tree, void* data _
        */
       offset = telnet_command(pinfo, telnet_tree, tvb, iac_offset, &num_info_items);
     } else {
-      /* get more data if tn3270 */
-      if (is_tn3270 || is_tn5250) {
+      /*
+       * get more data if tn3270, but not without bound: every extra
+       * segment makes TCP rebuild the whole stream and rescan it.  Past
+       * TELNET_MAX_TN3270_RECORD bytes without an IAC, hand what has
+       * accumulated to TN3270/TN5250 as it is.
+       */
+      if ((is_tn3270 || is_tn5250) && len < TELNET_MAX_TN3270_RECORD) {
         pinfo->desegment_offset = offset;
         pinfo->desegment_len = DESEGMENT_ONE_MORE_SEGMENT;
         return tvb_captured_length(tvb);
+      }
+      if (is_tn3270 || is_tn5250) {
+        add_telnet_data_bytes_str(pinfo, &num_info_items, len);
+        next_tvb = tvb_new_subset_length(tvb, offset, len);
+        call_dissector(is_tn3270 ? tn3270_handle : tn5250_handle,
+                       next_tvb, pinfo, telnet_tree);
+        break;
       }
       /*
        * We found no IAC byte, so what remains in the buffer

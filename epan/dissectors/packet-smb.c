@@ -903,6 +903,8 @@ static expert_field ei_smb_info_level_unknown;
 static expert_field ei_smb_info_level_not_understood;
 static expert_field ei_smb_ea_list_length_too_short;
 static expert_field ei_smb_dfs_referral_string_past_end;
+static expert_field ei_smb_andx_chain_too_long;
+static expert_field ei_smb_dfs_referral_too_many_strings;
 
 static int smb_tap;
 static int smb_eo_tap;
@@ -1052,6 +1054,7 @@ static const value_string smb2_fid_types[] = {
 typedef struct _active_file {
 	uint16_t  tid, uid;
 	uint32_t  fid;              /* 16-bit fid (smb) or 32-bit compressed fid (smb2) */
+	unsigned  row;              /* Row of the file in the export object list */
 	uint64_t  file_length;      /* The last free reported offset. We treat it as the file length */
 	uint64_t  data_gathered;    /* The actual total of data gathered */
 	uint8_t   flag_contains;    /* What kind of data it contains     */
@@ -1059,8 +1062,16 @@ typedef struct _active_file {
 	bool      is_out_of_memory; /* true if we cannot allocate memory for this file */
 } active_file ;
 
-/* This is the GSList that will contain all the files that we are tracking */
-static GSList    *GSL_active_files;
+/* The files that we are tracking, keyed on {tid, fid}; the active_file
+   is both key and value */
+static GHashTable *active_files;
+/* Number of files tracked so far, which is the next row */
+static unsigned    active_files_count;
+/* Bytes of file content allocated, and bytes of it actually gathered, over
+   all files; the allocations may exceed the data gathered only by
+   SMB_EO_MAX_GAP in total */
+static uint64_t    eo_total_allocated;
+static uint64_t    eo_total_gathered;
 
 /* We define a free chunk in a file as an start offset and end offset
 	Consider a free chunk as a "hole" in a file that we are capturing */
@@ -1082,6 +1093,33 @@ typedef struct _free_chunk {
 /* Largest gap of never-seen data that we are willing to allocate in memory */
 #define SMB_EO_MAX_GAP (64U*1024*1024)
 
+static unsigned
+active_file_hash(const void *k)
+{
+	const active_file *f = (const active_file *)k;
+	uint64_t v = ((uint64_t)f->tid << 32) | f->fid;
+
+	return (unsigned)wmem_strong_hash((const uint8_t *)&v, sizeof(v));
+}
+
+static gboolean
+active_file_equal(const void *k1, const void *k2)
+{
+	const active_file *f1 = (const active_file *)k1;
+	const active_file *f2 = (const active_file *)k2;
+
+	return f1->tid == f2->tid && f1->fid == f2->fid;
+}
+
+static void
+active_file_free(void *p)
+{
+	active_file *f = (active_file *)p;
+
+	g_slist_free_full(f->free_chunk_list, g_free);
+	g_free(f);
+}
+
 static void
 insert_chunk(active_file   *file, export_object_entry_t *entry, const smb_eo_t *eo_info)
 {
@@ -1093,6 +1131,7 @@ insert_chunk(active_file   *file, export_object_entry_t *entry, const smb_eo_t *
 	/* Size of file in memory */
 	uint64_t    chunk_end_offset, calculated_size;
 	void *      dest_memory_addr;
+	uint64_t    gathered_before = file->data_gathered;
 
 	if (ckd_add(&calculated_size, chunk_offset, chunk_length)) {
 		calculated_size = UINT64_MAX;
@@ -1188,6 +1227,8 @@ insert_chunk(active_file   *file, export_object_entry_t *entry, const smb_eo_t *
 		}
 	}
 
+	eo_total_gathered += file->data_gathered - gathered_before;
+
 	/* Now, let's insert the data chunk into memory
 	   ...first, we shall be able to allocate the memory */
 	if (file->is_out_of_memory) {
@@ -1196,7 +1237,8 @@ insert_chunk(active_file   *file, export_object_entry_t *entry, const smb_eo_t *
 	} else if (!entry->payload_data) {
 		/* This is a New file */
 		if (calculated_size > UINT32_MAX ||
-		    calculated_size > file->data_gathered + SMB_EO_MAX_GAP) {
+		    calculated_size > file->data_gathered + SMB_EO_MAX_GAP ||
+		    eo_total_allocated + calculated_size > eo_total_gathered + SMB_EO_MAX_GAP) {
 			/*
 			 * The argument to g_try_malloc() is
 			 * a size_t, however the maximum size of a file
@@ -1210,6 +1252,9 @@ insert_chunk(active_file   *file, export_object_entry_t *entry, const smb_eo_t *
 			   seen are not exported as uninitialized memory */
 			entry->payload_data = (uint8_t *)g_try_malloc0((size_t)calculated_size);
 			entry->payload_len  = (size_t)calculated_size;
+			if (entry->payload_data) {
+				eo_total_allocated += calculated_size;
+			}
 		}
 		if (!entry->payload_data) {
 			/* Memory error */
@@ -1221,7 +1266,8 @@ insert_chunk(active_file   *file, export_object_entry_t *entry, const smb_eo_t *
 			!file->is_out_of_memory) {
 			/* We need more memory */
 			if (calculated_size > UINT32_MAX ||
-			    calculated_size > file->data_gathered + SMB_EO_MAX_GAP) {
+			    calculated_size > file->data_gathered + SMB_EO_MAX_GAP ||
+			    eo_total_allocated + (calculated_size - entry->payload_len) > eo_total_gathered + SMB_EO_MAX_GAP) {
 				/*
 				 * As for g_try_malloc(), so for
 				 * g_try_realloc().
@@ -1238,9 +1284,11 @@ insert_chunk(active_file   *file, export_object_entry_t *entry, const smb_eo_t *
 				/* We don't have memory for this file.
 				   Free the current file content from memory */
 				g_free(entry->payload_data);
+				eo_total_allocated -= entry->payload_len;
 				entry->payload_data = NULL;
 				entry->payload_len = 0;
 			} else {
+				eo_total_allocated += calculated_size - entry->payload_len;
 				entry->payload_data = (uint8_t *)dest_memory_addr;
 				/* Zero the new part, as for a new file */
 				memset(entry->payload_data + entry->payload_len, 0,
@@ -1256,31 +1304,6 @@ insert_chunk(active_file   *file, export_object_entry_t *entry, const smb_eo_t *
 	}
 }
 
-/* We use this function to obtain the index in the GSL of a given file */
-static int
-find_incoming_file(GSList *GSL_active_files_p, active_file *incoming_file)
-{
-	int          i = 0, row = -1;
-	GSList      *l;
-	active_file *in_list_file;
-
-	/* The best-working criteria of two identical files is that the file
-		that is the same of the file that we are analyzing is the last one
-		in the list that has the same tid and the same fid */
-	/* note that we have excluded in_list_file->uid == incoming_file->uid
-		from the comparison, because a file can be opened by different
-		SMB users and it is still the same file */
-	for (l = GSL_active_files_p; l != NULL; l = l->next, i++) {
-		in_list_file = (active_file *)l->data;
-		if (in_list_file->tid == incoming_file->tid &&
-			in_list_file->fid == incoming_file->fid) {
-			row = i;
-		}
-	}
-
-	return row;
-}
-
 static tap_packet_status
 smb_eo_packet(void *tapdata, packet_info *pinfo, epan_dissect_t *edt _U_, const void *data, tap_flags_t flags _U_)
 {
@@ -1290,7 +1313,6 @@ smb_eo_packet(void *tapdata, packet_info *pinfo, epan_dissect_t *edt _U_, const 
 	export_object_entry_t  *entry;
 	export_object_entry_t  *current_entry;
 	active_file             incoming_file;
-	int                     active_row;
 	active_file            *new_file;
 	active_file            *current_file;
 	uint8_t                 contains;
@@ -1342,9 +1364,10 @@ smb_eo_packet(void *tapdata, packet_info *pinfo, epan_dissect_t *edt _U_, const 
 	incoming_file.tid = eo_info->tid;
 	incoming_file.uid = eo_info->uid;
 	incoming_file.fid = eo_info->fid;
-	active_row = find_incoming_file(GSL_active_files, &incoming_file);
+	current_file = active_files ?
+		(active_file *)g_hash_table_lookup(active_files, &incoming_file) : NULL;
 
-	if (active_row == -1) { /* This is a new-tracked file */
+	if (current_file == NULL) { /* This is a new-tracked file */
 		/* Construct the entry in the list of active files */
 		entry = g_new(export_object_entry_t, 1);
 		entry->payload_data = NULL;
@@ -1353,6 +1376,7 @@ smb_eo_packet(void *tapdata, packet_info *pinfo, epan_dissect_t *edt _U_, const 
 		new_file->tid = incoming_file.tid;
 		new_file->uid = incoming_file.uid;
 		new_file->fid = incoming_file.fid;
+		new_file->row = active_files_count++;
 		new_file->file_length = eo_info->end_of_file;
 		new_file->flag_contains = contains;
 		new_file->free_chunk_list = NULL;
@@ -1392,13 +1416,15 @@ smb_eo_packet(void *tapdata, packet_info *pinfo, epan_dissect_t *edt _U_, const 
 		}
 
 		object_list->add_entry(object_list->gui_data, entry);
-		GSL_active_files = g_slist_append(GSL_active_files, new_file);
+		if (active_files == NULL) {
+			active_files = g_hash_table_new_full(active_file_hash, active_file_equal, NULL, active_file_free);
+		}
+		g_hash_table_add(active_files, new_file);
 	}
 	else if (is_supported_filetype) {
-		current_file = (active_file *)g_slist_nth_data(GSL_active_files, active_row);
 		/* Recalculate the current file flags */
 		current_file->flag_contains = current_file->flag_contains|contains;
-		current_entry = object_list->get_entry(object_list->gui_data, active_row);
+		current_entry = object_list->get_entry(object_list->gui_data, current_file->row);
 
 		insert_chunk(current_file, current_entry, eo_info);
 
@@ -1434,18 +1460,15 @@ smb_eo_packet(void *tapdata, packet_info *pinfo, epan_dissect_t *edt _U_, const 
 static void
 smb_eo_cleanup(void)
 {
-	GSList      *l;
-	active_file *in_list_file;
-
 	/* Free any previous data structures used in previous invocation to the
 		export_object_smb function */
-	for (l = GSL_active_files; l != NULL; l = l->next) {
-		in_list_file = (active_file *)l->data;
-		g_slist_free_full(in_list_file->free_chunk_list, g_free);
-		g_free(in_list_file);
+	if (active_files) {
+		g_hash_table_destroy(active_files);
+		active_files = NULL;
 	}
-	g_slist_free(GSL_active_files);
-	GSL_active_files = NULL;
+	active_files_count = 0;
+	eo_total_allocated = 0;
+	eo_total_gathered = 0;
 }
 
 /*
@@ -1796,7 +1819,9 @@ static unsigned
 smb_saved_info_hash_matched(const void *k)
 {
 	const smb_saved_info_key_t *key = (const smb_saved_info_key_t *)k;
-	return key->frame + key->pid_mid;
+	/* pid_mid comes from the packet; hashing the frame alone keeps
+	   chosen values from making every key collide */
+	return key->frame;
 }
 
 static GSList *conv_tables;
@@ -1947,6 +1972,7 @@ smb_get_unicode_or_ascii_string(wmem_allocator_t *scope, tvbuff_t *tvb, int *off
 }
 
 typedef struct _smb_uid_t {
+	uint32_t uid;		/* UID the account is logged in as, set when stored in uid_tree */
 	char *domain;
 	char *account;
 	int   logged_in;
@@ -2892,6 +2918,32 @@ struct negprot_dialects {
 	char *name[MAX_DIALECTS+1];
 };
 
+/*
+ * Whether the conversation is using raw NTLMSSP (no security blob in the
+ * session setup response) depends on the frames seen before this one, so
+ * remember the value that was in effect on the first pass and use it on
+ * later passes instead of the state left by the whole conversation.
+ */
+#define SMB_RAW_NTLMSSP_KEY 1
+static bool
+smb_is_raw_ntlmssp(packet_info *pinfo, const smb_info_t *si)
+{
+	bool *raw;
+
+	if (!si || !si->ct)
+		return false;
+
+	raw = (bool *)p_get_proto_data(wmem_file_scope(), pinfo, proto_smb, SMB_RAW_NTLMSSP_KEY);
+	if (!pinfo->fd->visited) {
+		if (!raw) {
+			raw = wmem_new(wmem_file_scope(), bool);
+			p_add_proto_data(wmem_file_scope(), pinfo, proto_smb, SMB_RAW_NTLMSSP_KEY, raw);
+		}
+		*raw = si->ct->raw_ntlmssp;
+	}
+	return raw ? *raw : si->ct->raw_ntlmssp;
+}
+
 static int
 dissect_negprot_request(tvbuff_t *tvb, packet_info *pinfo, proto_tree *tree, int offset, proto_tree *smb_tree _U_, smb_info_t *si)
 {
@@ -3359,7 +3411,7 @@ dissect_negprot_response(tvbuff_t *tvb, packet_info *pinfo, proto_tree *tree, in
 					gssapi_handle, gssapi_tvb, pinfo,
 					gssapi_tree);
 
-				if (si->ct)
+				if (si->ct && !pinfo->fd->visited)
 				  si->ct->raw_ntlmssp = 0;
 
 				COUNT_BYTES(bc);
@@ -3372,7 +3424,7 @@ dissect_negprot_response(tvbuff_t *tvb, packet_info *pinfo, proto_tree *tree, in
 			   * right things ...
 			   */
 
-			if (si->ct)
+			if (si->ct && !pinfo->fd->visited)
 				si->ct->raw_ntlmssp = 1;
 
 			}
@@ -3614,7 +3666,7 @@ dissect_tree_connect_request(tvbuff_t *tvb, packet_info *pinfo, proto_tree *tree
 }
 
 static int
-dissect_smb_uid(tvbuff_t *tvb, proto_tree *parent_tree, int offset, smb_info_t *si)
+dissect_smb_uid(tvbuff_t *tvb, packet_info *pinfo, proto_tree *parent_tree, int offset, smb_info_t *si)
 {
 	proto_item *item, *subitem;
 	proto_tree *tree;
@@ -3623,7 +3675,19 @@ dissect_smb_uid(tvbuff_t *tvb, proto_tree *parent_tree, int offset, smb_info_t *
 	item = proto_tree_add_uint(parent_tree, hf_smb_uid, tvb, offset, 2, si->uid);
 	tree = proto_item_add_subtree(item, ett_smb_uid);
 
-	smb_uid = (smb_uid_t *)wmem_tree_lookup32(si->ct->uid_tree, si->uid);
+	{
+		uint32_t uid32 = (uint32_t)si->uid;
+		uint32_t frame32 = pinfo->num;
+		wmem_tree_key_t key[] = {
+			{ 1, &uid32 },
+			{ 1, &frame32 },
+			{ 0, NULL }
+		};
+		smb_uid = (smb_uid_t *)wmem_tree_lookup32_array_le(si->ct->uid_tree, key);
+		/* The "le" lookup can return the entry of a lower UID. */
+		if (smb_uid && smb_uid->uid != uid32)
+			smb_uid = NULL;
+	}
 	if (smb_uid) {
 		if (smb_uid->domain && smb_uid->account)
 			proto_item_append_text(item, "  (");
@@ -4352,7 +4416,7 @@ dissect_smb_fid(tvbuff_t *tvb, packet_info *pinfo, proto_tree *tree, int offset,
 		proto_item_set_generated(it);
 	if (is_displayed)
 		col_append_fstr(pinfo->cinfo, COL_INFO, ", FID: 0x%04x", fid);
-	if (sip)
+	if (sip && !pinfo->fd->visited)
 		sip->fid = fid;  /* For the response */
 
 	if ((!pinfo->fd->visited) && is_created) {
@@ -4416,7 +4480,7 @@ dissect_smb_fid(tvbuff_t *tvb, packet_info *pinfo, proto_tree *tree, int offset,
 	if (fid_info->type)
 		is_dir = (fid_info->type == SMB_FID_TYPE_DIR) ? true : false;
 
-	if (fid_info->opened_in && pinfo->fd->visited) {
+	if (fid_info->opened_in) {
 		if (fid_info->fsi && fid_info->fsi->filename) {
 			it = proto_tree_add_string(tr, hf_smb_file_name, tvb, 0, 0, fid_info->fsi->filename);
 			proto_item_set_generated(it);
@@ -4467,7 +4531,7 @@ dissect_open_file_response(tvbuff_t *tvb, packet_info *pinfo, proto_tree *tree, 
 
 	fid_info = dissect_smb_fid(tvb, pinfo, tree, offset, 2, fid, true, false, false, true, si);
 
-	if (fid_info) {
+	if (fid_info && !pinfo->fd->visited) {
 		/* This command is used to create and open a new file or open
 		and truncate an existing file to zero length */
 		fid_info->end_of_file = 0;
@@ -4656,7 +4720,7 @@ dissect_create_file_response(tvbuff_t *tvb, packet_info *pinfo, proto_tree *tree
 		proto_item_append_text(smb_tree, ", FID: 0x%04x", fid);
 
 	fid_info = dissect_smb_fid(tvb, pinfo, tree, offset, 2, fid, true, false, false, true, si);
-	if (fid_info) {
+	if (fid_info && !pinfo->fd->visited) {
 		/* This command is used to create and open a new file or open
 		and truncate an existing file to zero length */
 		fid_info->end_of_file = 0;
@@ -7330,7 +7394,7 @@ dissect_open_andx_response(tvbuff_t *tvb, packet_info *pinfo, proto_tree *tree, 
 
 	/* File Size */
 	/* We store the file_size in the fid_info */
-	if (fid_info) {
+	if (fid_info && !pinfo->fd->visited) {
 		fid_info->end_of_file = (uint64_t) tvb_get_letohl(tvb, offset);
 	}
 	proto_tree_add_item(tree, hf_smb_file_size, tvb, offset, 4, ENC_LITTLE_ENDIAN);
@@ -7346,22 +7410,22 @@ dissect_open_andx_response(tvbuff_t *tvb, packet_info *pinfo, proto_tree *tree, 
 	   Try to remember the type of this fid so that we can dissect
 	   any future security descriptor (access mask) properly
 	*/
-	if (fid_info) {
+	if (fid_info && !pinfo->fd->visited) {
 		fid_info->type = SMB_FID_TYPE_UNKNOWN;
 	}
 	if (ftype == 0) {
 		if (isdir == 0) {
-			if (fid_info) {
+			if (fid_info && !pinfo->fd->visited) {
 				fid_info->type = SMB_FID_TYPE_FILE;
 			}
 		} else {
-			if (fid_info) {
+			if (fid_info && !pinfo->fd->visited) {
 				fid_info->type = SMB_FID_TYPE_DIR;
 			}
 		}
 	}
 	if ((ftype == 2) || (ftype == 1)) {
-		if (fid_info) {
+		if (fid_info && !pinfo->fd->visited) {
 			fid_info->type = SMB_FID_TYPE_PIPE;
 		}
 	}
@@ -8183,7 +8247,7 @@ dissect_session_setup_andx_request(tvbuff_t *tvb, packet_info *pinfo, proto_tree
 			blob_tvb = tvb_new_subset_length_caplen(tvb, offset, sbloblen_short,
 						  sbloblen);
 
-			if (si && si->ct && si->ct->raw_ntlmssp &&
+			if (smb_is_raw_ntlmssp(pinfo, si) &&
 			    (tvb_strneql(tvb, offset, "NTLMSSP", 7) == 0)) {
 			  call_dissector(ntlmssp_handle, blob_tvb, pinfo,
 					 blob_tree);
@@ -8404,8 +8468,17 @@ dissect_session_setup_andx_response(tvbuff_t *tvb, packet_info *pinfo, proto_tre
 		smb_uid_t *smb_uid;
 
 		smb_uid = (smb_uid_t *)si->sip->extra_info;
+		uint32_t uid32 = (uint32_t)si->uid;
+		uint32_t frame32 = pinfo->num;
+		wmem_tree_key_t key[] = {
+			{ 1, &uid32 },
+			{ 1, &frame32 },
+			{ 0, NULL }
+		};
+
 		smb_uid->logged_in = pinfo->num;
-		wmem_tree_insert32(si->ct->uid_tree, si->uid, smb_uid);
+		smb_uid->uid = uid32;
+		wmem_tree_insert32_array(si->ct->uid_tree, key, smb_uid);
 	}
 
 	/* next smb command */
@@ -8462,7 +8535,7 @@ dissect_session_setup_andx_response(tvbuff_t *tvb, packet_info *pinfo, proto_tre
 
 			blob_tvb = tvb_new_subset_length(tvb, offset, sbloblen);
 
-			if (si && si->ct && si->ct->raw_ntlmssp &&
+			if (smb_is_raw_ntlmssp(pinfo, si) &&
 			    (tvb_strneql(tvb, offset, "NTLMSSP", 7) == 0)) {
 			  call_dissector(ntlmssp_handle, blob_tvb, pinfo,
 					 blob_tree);
@@ -9974,7 +10047,7 @@ dissect_nt_transaction_request(tvbuff_t *tvb, packet_info *pinfo, proto_tree *tr
 	} else {
 		/* secondary request */
 
-		proto_tree_add_item(tree, hf_smb_param_disp32, tvb, offset, 4, ENC_LITTLE_ENDIAN);
+		proto_tree_add_item_ret_uint(tree, hf_smb_param_disp32, tvb, offset, 4, ENC_LITTLE_ENDIAN, &pd);
 		offset += 4;
 	}
 
@@ -10381,17 +10454,17 @@ dissect_nt_trans_param_response(tvbuff_t *tvb, packet_info *pinfo,
 		 */
 		if (ftype == 0) {
 			if (isdir == 0) {
-				if (fid_info) {
+				if (fid_info && !pinfo->fd->visited) {
 					fid_info->type = SMB_FID_TYPE_FILE;
 				}
 			} else {
-				if (fid_info) {
+				if (fid_info && !pinfo->fd->visited) {
 					fid_info->type = SMB_FID_TYPE_DIR;
 				}
 			}
 		}
 		if (ftype == 2) {
-			if (fid_info) {
+			if (fid_info && !pinfo->fd->visited) {
 				fid_info->type = SMB_FID_TYPE_PIPE;
 			}
 		}
@@ -11410,7 +11483,7 @@ dissect_nt_create_andx_response(tvbuff_t *tvb, packet_info *pinfo, proto_tree *t
 
 	/* end of file */
 	/* We store the end of file */
-	if (fid_info) {
+	if (fid_info && !pinfo->fd->visited) {
 		fid_info->end_of_file = tvb_get_letoh64(tvb, offset);
 	}
 	proto_tree_add_item(tree, hf_smb_end_of_file, tvb, offset, 8, ENC_LITTLE_ENDIAN);
@@ -11475,17 +11548,17 @@ dissect_nt_create_andx_response(tvbuff_t *tvb, packet_info *pinfo, proto_tree *t
 	 */
 	if (ftype == 0) {
 		if (isdir == 0) {
-			if (fid_info) {
+			if (fid_info && !pinfo->fd->visited) {
 				fid_info->type = SMB_FID_TYPE_FILE;
 			}
 		} else {
-			if (fid_info) {
+			if (fid_info && !pinfo->fd->visited) {
 				fid_info->type = SMB_FID_TYPE_DIR;
 			}
 		}
 	}
 	if (ftype == 2) {
-		if (fid_info) {
+		if (fid_info && !pinfo->fd->visited) {
 			fid_info->type = SMB_FID_TYPE_PIPE;
 		}
 	}
@@ -12631,6 +12704,14 @@ dissect_dfs_inconsistency_data(tvbuff_t *tvb, packet_info *pinfo,
 	return offset;
 }
 
+/*
+ * Number of referral strings that may still be fetched in the DFS
+ * referral response being dissected; set to the byte count of the
+ * response, so that referrals sharing the same list of expanded names
+ * cannot make the work grow with referrals times names.
+ */
+static unsigned dfs_referral_string_budget;
+
 static int
 dissect_dfs_referral_strings(tvbuff_t *tvb, packet_info* pinfo, proto_tree *tree, int hfindex,
 			     int nstring, int stroffset, int oldoffset, int offset,
@@ -12650,6 +12731,12 @@ dissect_dfs_referral_strings(tvbuff_t *tvb, packet_info* pinfo, proto_tree *tree
 	}
 	bc -= (stroffset - offset);
 	for (istring = 0; istring < nstring && (int16_t)bc > 0; istring++) {
+		if (dfs_referral_string_budget == 0) {
+			proto_tree_add_expert(tree, pinfo, &ei_smb_dfs_referral_too_many_strings,
+				tvb, stroffset, 0);
+			break;
+		}
+		dfs_referral_string_budget--;
 		str = smb_get_unicode_or_ascii_string(pinfo->pool, tvb, &stroffset, unicode, &str_len, false, false, &bc);
 		CHECK_STRING_TRANS_SUBR(str);
 		proto_tree_add_string(tree, hfindex, tvb, stroffset, str_len, str);
@@ -12889,6 +12976,8 @@ dissect_smb_get_dfs_referral_data(tvbuff_t *tvb, packet_info *pinfo,
 		proto_item *ref_item;
 		proto_tree *ref_tree;
 		int old_offset = offset;
+
+		dfs_referral_string_budget = *bcp;
 
 		ref_tree = proto_tree_add_subtree(tree,
 				tvb, offset, *bcp, ett_smb_dfs_referrals, &ref_item, "Referrals");
@@ -15386,10 +15475,15 @@ dissect_transaction_request(tvbuff_t *tvb, packet_info *pinfo, proto_tree *tree,
 		switch(si->cmd) {
 
 		case SMB_COM_TRANSACTION2:
+			{
 			/* TRANSACTION2 parameters*/
-			offset = dissect_transaction2_request_parameters(tvb,
+			int param_start = offset;
+			(void) dissect_transaction2_request_parameters(tvb,
 			    pinfo, tree, offset, subcmd, pc, si);
+			/* The dissector may not have used all of them */
+			offset = param_start + (int)pc;
 			bc -= pc;
+			}
 			break;
 
 		case SMB_COM_TRANSACTION:
@@ -15414,10 +15508,15 @@ dissect_transaction_request(tvbuff_t *tvb, packet_info *pinfo, proto_tree *tree,
 		switch(si->cmd) {
 
 		case SMB_COM_TRANSACTION2:
+			{
 			/* TRANSACTION2 data*/
-			offset = dissect_transaction2_request_data(tvb, pinfo,
+			int data_start = offset;
+			(void) dissect_transaction2_request_data(tvb, pinfo,
 			    tree, offset, subcmd, dc, si);
+			/* The dissector may not have used all of it */
+			offset = data_start + (int)dc;
 			bc -= dc;
+			}
 			break;
 
 		case SMB_COM_TRANSACTION:
@@ -15513,10 +15612,12 @@ dissect_transaction_request(tvbuff_t *tvb, packet_info *pinfo, proto_tree *tree,
 				   so we know that future Read/Writes to this
 				   TID is (probably) DCERPC.
 				*/
-				if (g_hash_table_lookup(si->ct->tid_service, GUINT_TO_POINTER(si->tid))) {
-					g_hash_table_remove(si->ct->tid_service, GUINT_TO_POINTER(si->tid));
+				if (!pinfo->fd->visited) {
+					if (g_hash_table_lookup(si->ct->tid_service, GUINT_TO_POINTER(si->tid))) {
+						g_hash_table_remove(si->ct->tid_service, GUINT_TO_POINTER(si->tid));
+					}
+					g_hash_table_insert(si->ct->tid_service, GUINT_TO_POINTER(si->tid), (void *)TID_IPC);
 				}
-				g_hash_table_insert(si->ct->tid_service, GUINT_TO_POINTER(si->tid), (void *)TID_IPC);
 			} else if (strncmp("\\MAILSLOT\\", an, 10) == 0) {
 				if (tri != NULL)
 					tri->subcmd = TRANSACTION_MAILSLOT;
@@ -18548,6 +18649,32 @@ static const smb_function smb_dissector[256] = {
 	/* 0xff */  {dissect_unknown, dissect_unknown},
 };
 
+/* Upper bound on the number of commands chained with AndX in one SMB */
+#define SMB_MAX_ANDX_CHAIN 64
+
+/*
+ * Call a command dissector with the dissection depth raised, and restore
+ * the depth even if the dissector throws an exception (NBSS goes on with
+ * the next PDU of the frame after catching it).
+ */
+static int
+dissect_smb_command_depth(int (*dissector)(tvbuff_t *tvb, packet_info *pinfo, proto_tree *tree, int offset, proto_tree *smb_tree, smb_info_t *si),
+	tvbuff_t *tvb, packet_info *pinfo, proto_tree *cmd_tree, int offset, proto_tree *smb_tree, smb_info_t *si)
+{
+	volatile int new_offset = offset;
+
+	increment_dissection_depth(pinfo);
+	TRY {
+		new_offset = (*dissector)(tvb, pinfo, cmd_tree, offset, smb_tree, si);
+	}
+	FINALLY {
+		decrement_dissection_depth(pinfo);
+	}
+	ENDTRY;
+
+	return new_offset;
+}
+
 static int
 dissect_smb_command(tvbuff_t *tvb, packet_info *pinfo, int offset, proto_tree *smb_tree, uint8_t cmd, smb_info_t *si)
 {
@@ -18559,6 +18686,12 @@ dissect_smb_command(tvbuff_t *tvb, packet_info *pinfo, int offset, proto_tree *s
 		proto_item *cmd_item;
 		proto_tree *cmd_tree;
 		int (*dissector)(tvbuff_t *tvb, packet_info *pinfo, proto_tree *tree, int offset, proto_tree *smb_tree, smb_info_t *si);
+
+		if (++si->andx_count > SMB_MAX_ANDX_CHAIN) {
+			/* Stop following the AndX chain */
+			proto_tree_add_expert(smb_tree, pinfo, &ei_smb_andx_chain_too_long, tvb, offset, 0);
+			return offset;
+		}
 
 		proto_item_append_text(smb_tree, ", %s %s (0x%02x)",
 			val_to_str_ext_const(si->cmd, &smb_cmd_vals_ext, "Unknown"),
@@ -18589,9 +18722,7 @@ dissect_smb_command(tvbuff_t *tvb, packet_info *pinfo, int offset, proto_tree *s
 			smb_dissector[cmd].request : smb_dissector[cmd].response;
 
 		/* AndX commands recurse back into this function */
-		increment_dissection_depth(pinfo);
-		offset = (*dissector)(tvb, pinfo, cmd_tree, offset, smb_tree, si);
-		decrement_dissection_depth(pinfo);
+		offset = dissect_smb_command_depth(dissector, tvb, pinfo, cmd_tree, offset, smb_tree, si);
 
 		if (!tvb_offset_exists(tvb, offset-1)) {
 			THROW(ReportedBoundsError);
@@ -19607,7 +19738,7 @@ dissect_smb(tvbuff_t *tvb, packet_info *pinfo, proto_tree *parent_tree, void* da
 	offset += 2;
 
 	/* UID */
-	offset = dissect_smb_uid(tvb, htree, offset, si);
+	offset = dissect_smb_uid(tvb, pinfo, htree, offset, si);
 
 	/* MID */
 	proto_tree_add_uint(htree, hf_smb_mid, tvb, offset, 2, si->mid);
@@ -22627,6 +22758,8 @@ proto_register_smb(void)
 		{ &ei_smb_info_level_not_understood, { "smb.info_level_not_understood", PI_PROTOCOL, PI_WARN, "Information level not understood", EXPFILL }},
 		{ &ei_smb_ea_list_length_too_short, { "smb.ea_length_too_short", PI_PROTOCOL, PI_ERROR, "EA list length too short - must be >= 4", EXPFILL }},
 		{ &ei_smb_dfs_referral_string_past_end, { "smb.dfs_referral_string_past_end", PI_MALFORMED, PI_ERROR, "DFS referral string extends past the end of the transaction data", EXPFILL }},
+		{ &ei_smb_andx_chain_too_long, { "smb.andx_chain_too_long", PI_PROTOCOL, PI_WARN, "Too many chained AndX commands, the rest of the chain is not dissected", EXPFILL }},
+		{ &ei_smb_dfs_referral_too_many_strings, { "smb.dfs_referral_too_many_strings", PI_PROTOCOL, PI_WARN, "Too many DFS referral strings, the rest is not dissected", EXPFILL }},
 	};
 
 	module_t *smb_module;

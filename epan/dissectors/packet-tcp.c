@@ -1065,6 +1065,13 @@ tcp_dup_key_equal(const void *a, const void *b)
  * Collisions are not handled
  */
 static wmem_tree_t *mptcp_tokens;
+/* tcp_analysis -> the mptcp_analysis it was last attached to, for an O(1)
+ * "already in the subflow list" test */
+static wmem_map_t *mptcp_subflow_owner;
+
+/* Upper bound on the subflows listed per packet (tree item and the
+ * duplicate-DSN scan across subflows). */
+#define MPTCP_MAX_LISTED_SUBFLOWS 32
 
 static int * const tcp_option_mptcp_capable_v0_flags[] = {
   &hf_tcp_option_mptcp_checksum_flag,
@@ -1557,14 +1564,16 @@ check_follow_fragments(follow_info_t *follow_info, bool is_server, uint32_t ackn
     uint32_t lowest_seq = 0;
     char *dummy_str;
 
-    fragment_entry = g_list_first(follow_info->fragments[is_server]);
+    /* The list is kept newest first (prepending is O(1)); walk it from the
+     * tail so that fragments are still considered in arrival order. */
+    fragment_entry = g_list_last(follow_info->fragments[is_server]);
     if (fragment_entry == NULL)
         return false;
 
     fragment = (follow_record_t*)fragment_entry->data;
     lowest_seq = fragment->seq;
 
-    for (; fragment_entry != NULL; fragment_entry = g_list_next(fragment_entry))
+    for (; fragment_entry != NULL; fragment_entry = g_list_previous(fragment_entry))
     {
         fragment = (follow_record_t*)fragment_entry->data;
 
@@ -1750,7 +1759,7 @@ follow_tcp_tap_listener(void *tapdata, packet_info *pinfo,
         while(check_follow_fragments(follow_info, is_server, 0, pinfo->fd->num, false));
     } else {
         /* Out of order packet (more preceding segments are expected). */
-        follow_info->fragments[is_server] = g_list_append(follow_info->fragments[is_server], follow_record);
+        follow_info->fragments[is_server] = g_list_prepend(follow_info->fragments[is_server], follow_record);
     }
     return TAP_PACKET_DONT_REDRAW;
 }
@@ -2205,8 +2214,15 @@ mptcp_init_subflow(tcp_flow_t *flow)
 static void
 mptcp_attach_subflow(struct mptcp_analysis* mptcpd, struct tcp_analysis* tcpd) {
 
-    if(!wmem_list_find(mptcpd->subflows, tcpd)) {
-        wmem_list_prepend(mptcpd->subflows, tcpd);
+    struct mptcp_analysis *owner = (struct mptcp_analysis *)wmem_map_lookup(mptcp_subflow_owner, tcpd);
+
+    if (owner != mptcpd) {
+        /* Only a tcpd that was attached to another meta can already be
+         * in this list (merged connections); otherwise it is new. */
+        if (owner == NULL || !wmem_list_find(mptcpd->subflows, tcpd)) {
+            wmem_list_prepend(mptcpd->subflows, tcpd);
+        }
+        wmem_map_insert(mptcp_subflow_owner, tcpd, mptcpd);
     }
 
     /* in case we merge 2 mptcp connections */
@@ -4319,12 +4335,22 @@ mptcp_analysis_add_subflows(packet_info *pinfo,  tvbuff_t *tvb,
 {
     wmem_list_frame_t *it;
     proto_item *item;
+    unsigned listed = 0;
+    wmem_strbuf_t *val;
 
-    wmem_strbuf_t *val = wmem_strbuf_new(pinfo->pool, "");
+    if (!parent_tree) {
+        return;
+    }
+
+    val = wmem_strbuf_new(pinfo->pool, "");
 
     /* for the analysis, we set each subflow tcp stream id */
     for(it = wmem_list_head(mptcpd->subflows); it != NULL; it = wmem_list_frame_next(it)) {
         struct tcp_analysis *sf = (struct tcp_analysis *)wmem_list_frame_data(it);
+        if (listed++ >= MPTCP_MAX_LISTED_SUBFLOWS) {
+            wmem_strbuf_append(val, "...");
+            break;
+        }
         wmem_strbuf_append_printf(val, "%u ", sf->stream);
     }
 
@@ -4492,6 +4518,7 @@ mptcp_analysis_dsn_lookup(packet_info *pinfo , tvbuff_t *tvb,
         if(mptcp_intersubflows_retransmission
             && !PINFO_FD_VISITED(pinfo)
             && tcph->th_seglen > 0
+            && tcph->th_mptcp->mh_rawdsn64 + (tcph->th_seglen - 1) >= tcph->th_mptcp->mh_rawdsn64
           ) {
                 mptcp_dsn2packet_mapping_t *packet = 0;
                 packet = wmem_new0(wmem_file_scope(), mptcp_dsn2packet_mapping_t);
@@ -4510,12 +4537,14 @@ mptcp_analysis_dsn_lookup(packet_info *pinfo , tvbuff_t *tvb,
         if enabled, look for overlapping mappings on other subflows */
         if(mptcp_intersubflows_retransmission
             && tcph->th_have_seglen
-            && tcph->th_seglen) {
+            && tcph->th_seglen
+            && tcph->th_mptcp->mh_rawdsn64 + (tcph->th_seglen - 1) >= tcph->th_mptcp->mh_rawdsn64) {
 
             wmem_list_frame_t *subflow_it = NULL;
+            unsigned scanned = 0;
 
             /* results should be some kind of list in case 2 DSS are needed to cover this packet */
-            for(subflow_it = wmem_list_head(mptcpd->subflows); subflow_it != NULL; subflow_it = wmem_list_frame_next(subflow_it)) {
+            for(subflow_it = wmem_list_head(mptcpd->subflows); subflow_it != NULL && scanned++ < MPTCP_MAX_LISTED_SUBFLOWS; subflow_it = wmem_list_frame_next(subflow_it)) {
                 struct tcp_analysis *sf_tcpd = (struct tcp_analysis *)wmem_list_frame_data(subflow_it);
                 struct mptcp_subflow *sf = mptcp_select_subflow_from_meta(sf_tcpd, tcpd->fwd->mptcp_subflow->meta);
 
@@ -5043,8 +5072,12 @@ find_maxnextseq(packet_info *pinfo, struct tcp_multisegment_pdu *msp, uint32_t m
     DISSECTOR_ASSERT(msp);
 
     fd_head = fragment_get(&tcp_reassembly_table, pinfo, msp->first_frame, msp);
-    /* msp implies existence of fragments, this should never be NULL. */
-    DISSECTOR_ASSERT(fd_head);
+    /* An msp normally implies fragments, but a segment that could not be
+     * desegmented (e.g. truncated by the snaplen) leaves an msp without any;
+     * there is nothing to extend the sequence with then. */
+    if (!fd_head) {
+        return maxnextseq;
+    }
 
     /* Find length of contiguous fragments.
      * Start with the first gap, but the new fragment is allowed to
@@ -6199,6 +6232,8 @@ tcp_dissect_pdus(tvbuff_t *tvb, packet_info *pinfo, proto_tree *tree,
     tvbuff_t *next_tvb;
     proto_item *item=NULL;
     const char *saved_proto;
+    unsigned saved_depth;
+    uint16_t saved_can_desegment;
     uint8_t curr_layer_num;
     wmem_list_frame_t *frame;
 
@@ -6376,6 +6411,8 @@ tcp_dissect_pdus(tvbuff_t *tvb, packet_info *pinfo, proto_tree *tree,
          * data.
          */
         saved_proto = pinfo->current_proto;
+        saved_depth = pinfo->dissection_depth;
+        saved_can_desegment = pinfo->can_desegment;
         restore_endpoint(pinfo, &orig_endpoint);
         TRY {
             (*dissect_pdu)(next_tvb, pinfo, tree, dissector_data);
@@ -6389,6 +6426,13 @@ tcp_dissect_pdus(tvbuff_t *tvb, packet_info *pinfo, proto_tree *tree,
              * shows the protocol for which dissection failed.
              */
             pinfo->current_proto = saved_proto;
+            /*
+             * A PDU dissector that throws can leave the dissection
+             * depth raised and can_desegment lowered; don't let the
+             * next PDU of this segment inherit that.
+             */
+            pinfo->dissection_depth = saved_depth;
+            pinfo->can_desegment = saved_can_desegment;
         }
         ENDTRY;
 
@@ -7009,7 +7053,7 @@ dissect_tcpopt_sack(tvbuff_t *tvb, packet_info *pinfo, proto_tree *tree, void* d
      * (1) A D-SACK block is only used to report a duplicate contiguous sequence of data received by
      *     the receiver in the most recent packet.
      */
-    if (tcph != NULL && (
+    if (tcph != NULL && tcph->num_sack_ranges > 0 && offset - sackoffset >= 8 && (
         LE_SEQ(tcph->sack_right_edge[0], tcph->th_ack) ||
          (tcph->num_sack_ranges > 1 &&
           LT_SEQ(tcph->sack_left_edge[1], tcph->sack_right_edge[0]) &&
@@ -7296,6 +7340,11 @@ void analyze_mapping(struct tcp_analysis *tcpd, packet_info *pinfo, uint16_t len
     }
 
     if (PINFO_FD_VISITED(pinfo)) {
+        return;
+    }
+
+    /* The interval must not wrap around */
+    if (ssn + len - 1 < ssn) {
         return;
     }
 
@@ -7629,7 +7678,7 @@ dissect_tcpopt_mptcp(tvbuff_t *tvb, packet_info *pinfo, proto_tree *tree, void* 
 
                 /* print head & tail dsn */
                 if(mptcp_convert_dsn(mph->mh_dss_rawdsn, tcpd->fwd->mptcp_subflow->meta,
-                    (mph->mh_dss_flags & MPTCP_DSS_FLAG_DATA_ACK_8BYTES) ? DSN_CONV_NONE : DSN_CONV_32_TO_64, mptcp_relative_seq, &dsn)) {
+                    (mph->mh_dss_flags & MPTCP_DSS_FLAG_DSN_8BYTES) ? DSN_CONV_NONE : DSN_CONV_32_TO_64, mptcp_relative_seq, &dsn)) {
                     item = proto_tree_add_uint64(mptcp_tree, hf_mptcp_dss_dsn, tvb, 0, 0, dsn);
                     if (mptcp_relative_seq) {
                             proto_item_append_text(item, " (Relative)");
@@ -7641,7 +7690,7 @@ dissect_tcpopt_mptcp(tvbuff_t *tvb, packet_info *pinfo, proto_tree *tree, void* 
                     /* ignore and continue */
                 }
 
-                analyze_mapping(tcpd, pinfo, mph->mh_dss_length, mph->mh_dss_rawdsn, mph->mh_dss_flags & MPTCP_DSS_FLAG_DATA_ACK_8BYTES, mph->mh_dss_ssn);
+                analyze_mapping(tcpd, pinfo, mph->mh_dss_length, mph->mh_dss_rawdsn, mph->mh_dss_flags & MPTCP_DSS_FLAG_DSN_8BYTES, mph->mh_dss_ssn);
 
                 if (optlen >= offset-start_offset+4)
                 {
@@ -7987,7 +8036,11 @@ dissect_tcpopt_scps(tvbuff_t *tvb, packet_info *pinfo, proto_tree *tree, void* d
         proto_tree_add_item(field_tree, hf_tcp_scpsoption_connection_id, tvb,
                             offset + 3, 1, ENC_BIG_ENDIAN);
         connid = tvb_get_uint8(tvb, offset + 3);
-        flow->scps_capable = true;
+        /* Flow state is only updated on the first pass: the SYN/ACK
+         * check that revokes it also runs only then. */
+        if (!PINFO_FD_VISITED(pinfo)) {
+            flow->scps_capable = true;
+        }
 
         if (connid)
             tcp_info_append_uint(pinfo, "Connection ID", connid);
@@ -8004,7 +8057,17 @@ dissect_tcpopt_scps(tvbuff_t *tvb, packet_info *pinfo, proto_tree *tree, void* d
         uint8_t binding_space;
         unsigned extended_cap_length;
 
-        if (!flow->scps_capable) {
+        /* The result of the first pass is kept, as the flow state changes
+         * with later frames. 1 = legal, 2 = illegal. */
+        void *scps_state = p_get_proto_data(wmem_file_scope(), pinfo, proto_tcp_option_scps, 0);
+        if (!scps_state) {
+            scps_state = GUINT_TO_POINTER(flow->scps_capable ? 1U : 2U);
+            if (!PINFO_FD_VISITED(pinfo)) {
+                p_add_proto_data(wmem_file_scope(), pinfo, proto_tcp_option_scps, 0, scps_state);
+            }
+        }
+
+        if (GPOINTER_TO_UINT(scps_state) == 2) {
             /* There was no SCPS capabilities option preceding this */
             proto_item_set_text(item,
                                 "Illegal SCPS Extended Capabilities (%u bytes)",
@@ -9337,7 +9400,7 @@ tcp_tcpfp_compute(wmem_allocator_t *scope, tvbuff_t *tvb, int offset,
 
     *raw = wmem_strbuf_get_str(strbuf);
     return wmem_strdup_printf(scope, "%u_%u_%u_%08x",
-                              tcph->th_flags, ttl_bucket, tcph->th_win,
+                              tcph->th_flags, ttl_bucket, tvb_get_ntohs(tvb, offset + 14),
                               tcp_tcpfp_murmur3_32((const uint8_t *)*raw,
                                                    wmem_strbuf_get_len(strbuf), 0));
 }
@@ -10000,8 +10063,9 @@ dissect_tcp(tvbuff_t *tvb, packet_info *pinfo, proto_tree *tree, void* data _U_)
              * without a tree, so that it shows up in the expert info
              * dialog and in the status bar. */
             if (tcph->th_hlen == TCPH_MIN_LEN) {
-                const char *scanner = (tcph->th_win == 1024) ? " (probably masscan)" :
-                                      (tcph->th_win == 65535) ? " (probably zmap)" : "";
+                uint16_t raw_win = tvb_get_ntohs(tvb, offset + 14);
+                const char *scanner = (raw_win == 1024) ? " (probably masscan)" :
+                                      (raw_win == 65535) ? " (probably zmap)" : "";
 
                 expert_add_info_format(pinfo, ntf_fp_item, &ei_tcp_tcpfp_scanner,
                                        "(Probable) Massive scanner detected%s: SYN without TCP options", scanner);
@@ -10708,6 +10772,7 @@ tcp_init(void)
     /* MPTCP init */
     mptcp_stream_count = 0;
     mptcp_tokens = wmem_tree_new(wmem_file_scope());
+    mptcp_subflow_owner = wmem_map_new(wmem_file_scope(), g_direct_hash, g_direct_equal);
 
     /* Capture-level packet-count detection */
     if (tcp_detect_duplicate_packets) {

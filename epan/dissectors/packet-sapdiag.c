@@ -13,6 +13,8 @@
 #include <epan/packet.h>
 #include <epan/prefs.h>
 #include <epan/expert.h>
+#include <epan/exceptions.h>
+#include <epan/proto_data.h>
 #include <wsutil/wmem/wmem.h>
 #include <wsutil/saplzclzh.h>
 
@@ -862,6 +864,9 @@ static const value_string sapdiag_item_control_properties_id_vals[] = {
 #define SAPDIAG_UI_EVENT_VALID_FLAG_FUNCTIONKEY_DATA	0x08
 
 static int proto_sapdiag;
+
+/* Key of the per-frame budget of decompressed bytes (see below) */
+#define SAPDIAG_DECOMPRESS_BUDGET_KEY 0x4443
 
 static int hf_sapdiag_dp;
 static int hf_sapdiag_header;
@@ -1864,10 +1869,18 @@ dissect_sapdiag_rfc_call(tvbuff_t *tvb, packet_info *pinfo, proto_tree *tree, ui
 		rfc_handle = find_dissector("saprfcinternal");
 		if (rfc_handle){
 			/* Set the column to not writable so the RFC dissector doesn't override the Diag info */
+			bool col_was_writable = col_get_writable(pinfo->cinfo, -1);
 			col_set_writable(pinfo->cinfo, -1, false);
-			/* Create a new tvb buffer and call the dissector */
+			/* Create a new tvb buffer and call the dissector, restoring the
+			 * columns' state even if it throws */
 			next_tvb = tvb_new_subset_length(tvb, offset, item_length);
-			call_dissector(rfc_handle, next_tvb, pinfo, tree);
+			TRY {
+				call_dissector(rfc_handle, next_tvb, pinfo, tree);
+			}
+			FINALLY {
+				col_set_writable(pinfo->cinfo, -1, col_was_writable);
+			}
+			ENDTRY;
 		}
 	}
 
@@ -3365,7 +3378,7 @@ dissect_sapdiag_compressed_payload(tvbuff_t *tvb, packet_info *pinfo, proto_tree
 	int compressed_length;
 	tvbuff_t *next_tvb = NULL;
 	const uint8_t *compressed_buffer = NULL;
-	uint8_t *decompressed_buffer = NULL;
+	uint8_t *decompressed_buffer = NULL, *scratch_buffer = NULL;
 	uint32_t reported_length = 0;
 	uint32_t uncompress_length = 0;
 	uint32_t payload_offset = 0;
@@ -3400,18 +3413,36 @@ dissect_sapdiag_compressed_payload(tvbuff_t *tvb, packet_info *pinfo, proto_tree
 	offset++;
 
 	if (global_sapdiag_decompress) {
+		uint32_t *budget = (uint32_t *)p_get_proto_data(pinfo->pool, pinfo, proto_sapdiag, SAPDIAG_DECOMPRESS_BUDGET_KEY);
+		if (budget == NULL) {
+			budget = wmem_new0(pinfo->pool, uint32_t);
+			p_add_proto_data(pinfo->pool, pinfo, proto_sapdiag, SAPDIAG_DECOMPRESS_BUDGET_KEY, budget);
+		}
+
 		if (reported_length == 0 || reported_length > global_sapdiag_max_uncompressed_size) {
 			expert_add_info_format(pinfo, rl, &ei_sapdiag_invalid_decompress_length,
 					"Reported uncompressed payload length %u is invalid or exceeds the configured maximum of %u bytes",
 					reported_length, global_sapdiag_max_uncompressed_size);
+		} else if (reported_length > global_sapdiag_max_uncompressed_size - *budget) {
+			expert_add_info_format(pinfo, rl, &ei_sapdiag_invalid_decompress_length,
+					"Not decompressing: the items of this frame would exceed the configured maximum of %u bytes in total",
+					global_sapdiag_max_uncompressed_size);
 		} else {
+			*budget += reported_length;
 			compressed_length = tvb_captured_length_remaining(tvb, payload_offset);
 			compressed_buffer = tvb_get_ptr(tvb, payload_offset, compressed_length);
-			decompressed_buffer = (uint8_t *)wmem_alloc0(pinfo->pool, reported_length);
+			/* Scratch buffer outside the packet pool: freeing there is a no-op, so
+			 * a failing item would keep reported_length bytes until the frame ends. */
+			scratch_buffer = (uint8_t *)g_malloc0(reported_length);
 			uncompress_length = reported_length;
 
-			rt = sap_lzclzh_decompress(pinfo->pool, compressed_buffer,
-					compressed_length, decompressed_buffer, &uncompress_length);
+			rt = sap_lzclzh_decompress(NULL, compressed_buffer,
+					compressed_length, scratch_buffer, &uncompress_length);
+
+			if (rt == CS_END_OF_STREAM && uncompress_length <= reported_length) {
+				decompressed_buffer = (uint8_t *)wmem_memdup(pinfo->pool, scratch_buffer, uncompress_length);
+			}
+			g_free(scratch_buffer);
 
 			decompress_return_code = proto_tree_add_int_format_value(compression_header_tree,
 					hf_sapdiag_decompress_return_code, tvb, payload_offset, 0, rt,
@@ -3433,6 +3464,9 @@ dissect_sapdiag_compressed_payload(tvbuff_t *tvb, packet_info *pinfo, proto_tree
 						uncompress_length, uncompress_length);
 				add_new_data_source(pinfo, next_tvb, "Uncompressed Data");
 
+				if (uncompress_length == 0) {
+					return;
+				}
 				payload = proto_tree_add_item(tree, hf_sapdiag_payload, next_tvb, 0, -1, ENC_NA);
 				payload_tree = proto_item_add_subtree(payload, ett_sapdiag);
 				dissect_sapdiag_payload(next_tvb, pinfo, payload_tree, tree, 0);
@@ -3442,7 +3476,9 @@ dissect_sapdiag_compressed_payload(tvbuff_t *tvb, packet_info *pinfo, proto_tree
 	}
 
 	/* Preserve the original compressed payload if decompression is disabled or fails. */
-	proto_tree_add_item(tree, hf_sapdiag_payload, tvb, offset, -1, ENC_NA);
+	if (tvb_reported_length_remaining(tvb, offset) > 0) {
+		proto_tree_add_item(tree, hf_sapdiag_payload, tvb, offset, -1, ENC_NA);
+	}
 }
 
 

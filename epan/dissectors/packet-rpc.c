@@ -16,6 +16,7 @@
 #include <wireshark.h>
 
 #include <epan/packet.h>
+#include <epan/proto_data.h>
 #include <epan/expert.h>
 #include <epan/exceptions.h>
 #include <wsutil/pint.h>
@@ -624,6 +625,7 @@ rpc_prog_name(void* uuid, wmem_allocator_t* scope _U_)
  */
 typedef struct _rpc_conv_info_t {
 	wmem_tree_t *xids;
+	wmem_tree_t *indir_xids;	/* indirect (CALLIT) calls, created on demand */
 } rpc_conv_info_t;
 
 
@@ -1773,6 +1775,61 @@ new_conversation_for_reply(packet_info *pinfo)
 }
 
 /*
+ * Indirect calls (CALLIT) can be nested: the arguments of one are again a
+ * CALLIT call, and all share the XID of the enclosing call. They are kept
+ * per nesting level.
+ */
+static void *
+rpc_indir_lookup(rpc_conv_info_t *rpc_conv_info, packet_info *pinfo, uint32_t xid)
+{
+	uint32_t level = p_get_proto_depth(pinfo, proto_rpc);
+	wmem_tree_key_t key[3];
+
+	if (rpc_conv_info->indir_xids == NULL)
+		return NULL;
+	key[0].length = 1; key[0].key = &xid;
+	key[1].length = 1; key[1].key = &level;
+	key[2].length = 0; key[2].key = NULL;
+	return wmem_tree_lookup32_array(rpc_conv_info->indir_xids, key);
+}
+
+static void
+rpc_indir_insert(rpc_conv_info_t *rpc_conv_info, packet_info *pinfo, uint32_t xid, void *value)
+{
+	uint32_t level = p_get_proto_depth(pinfo, proto_rpc);
+	wmem_tree_key_t key[3];
+
+	if (rpc_conv_info->indir_xids == NULL)
+		rpc_conv_info->indir_xids = wmem_tree_new(wmem_file_scope());
+	key[0].length = 1; key[0].key = &xid;
+	key[1].length = 1; key[1].key = &level;
+	key[2].length = 0; key[2].key = NULL;
+	wmem_tree_insert32_array(rpc_conv_info->indir_xids, key, value);
+}
+
+/* Call the dissector of an indirect procedure one nesting level deeper */
+static unsigned
+rpc_indir_dissect(tvbuff_t *tvb, packet_info *pinfo, proto_tree *tree,
+		  unsigned offset, dissector_handle_t dissect_function,
+		  rpc_call_info_value *rpc_call)
+{
+	volatile unsigned ret = offset;
+	unsigned level = p_get_proto_depth(pinfo, proto_rpc);
+
+	p_set_proto_depth(pinfo, proto_rpc, level + 1);
+	TRY {
+		ret = call_dissect_function(tvb, pinfo, tree, offset,
+				dissect_function, NULL, rpc_call);
+	}
+	FINALLY {
+		p_set_proto_depth(pinfo, proto_rpc, level);
+	}
+	ENDTRY;
+
+	return ret;
+}
+
+/*
  * Dissect the arguments to an indirect call; used by the portmapper/RPCBIND
  * dissector for the CALLIT procedure.
  *
@@ -1783,7 +1840,8 @@ new_conversation_for_reply(packet_info *pinfo)
  */
 unsigned
 dissect_rpc_indir_call(tvbuff_t *tvb, packet_info *pinfo, proto_tree *tree,
-		       unsigned offset, int args_id, uint32_t prog, uint32_t vers, uint32_t proc)
+		       unsigned offset, int args_id, uint32_t prog, uint32_t vers, uint32_t proc,
+		       const rpc_call_info_value *outer_call)
 {
 	conversation_t* conversation;
 	rpc_proc_info_key key;
@@ -1791,6 +1849,11 @@ dissect_rpc_indir_call(tvbuff_t *tvb, packet_info *pinfo, proto_tree *tree,
 	dissector_handle_t dissect_function = NULL;
 	rpc_conv_info_t *rpc_conv_info=NULL;
 	uint32_t xid;
+
+	if (outer_call == NULL) {
+		/* No enclosing call, so no XID to match the reply with. */
+		return dissect_rpc_data(tvb, pinfo, tree, args_id, offset);
+	}
 
 	key.prog = prog;
 	key.vers = vers;
@@ -1810,7 +1873,7 @@ dissect_rpc_indir_call(tvbuff_t *tvb, packet_info *pinfo, proto_tree *tree,
 			/* No.  Attach that information to the conversation, and add
 			 * it to the list of information structures.
 			 */
-			rpc_conv_info = wmem_new(wmem_file_scope(), rpc_conv_info_t);
+			rpc_conv_info = wmem_new0(wmem_file_scope(), rpc_conv_info_t);
 			rpc_conv_info->xids=wmem_tree_new(wmem_file_scope());
 
 			conversation_add_proto_data(conversation, proto_rpc, rpc_conv_info);
@@ -1821,13 +1884,11 @@ dissect_rpc_indir_call(tvbuff_t *tvb, packet_info *pinfo, proto_tree *tree,
 		conversation_set_dissector(conversation,
 		    (pinfo->ptype == PT_TCP) ? rpc_tcp_handle : rpc_handle);
 
-		/* Dissectors for RPC procedure calls and replies shouldn't
-		   create new tvbuffs, and we don't create one ourselves,
-		   so we should have been handed the tvbuff for this RPC call;
-		   as such, the XID is at offset 0 in this tvbuff. */
-		/* look up the request */
-		xid = tvb_get_ntohl(tvb, offset);
-		rpc_call = (rpc_call_info_value *)wmem_tree_lookup32(rpc_conv_info->xids, xid);
+		/* The XID is the one of the enclosing (portmap or rpcbind)
+		   call. The indirect call is kept apart from the enclosing
+		   call, which is stored under the same XID. */
+		xid = outer_call->xid;
+		rpc_call = (rpc_call_info_value *)rpc_indir_lookup(rpc_conv_info, pinfo, xid);
 		bool store = !PINFO_FD_VISITED(pinfo);
 		if (rpc_call != NULL &&
 		    (rpc_call->prog != prog || rpc_call->vers != vers || rpc_call->proc != proc)) {
@@ -1863,7 +1924,7 @@ dissect_rpc_indir_call(tvbuff_t *tvb, packet_info *pinfo, proto_tree *tree,
 			rpc_call->gss_svc = 0;
 			/* store it */
 			if (store)
-				wmem_tree_insert32(rpc_conv_info->xids, xid, (void *)rpc_call);
+				rpc_indir_insert(rpc_conv_info, pinfo, xid, (void *)rpc_call);
 		}
 	}
 	else {
@@ -1880,8 +1941,8 @@ dissect_rpc_indir_call(tvbuff_t *tvb, packet_info *pinfo, proto_tree *tree,
 	offset += 4;
 
 	/* Dissect the arguments */
-	offset = call_dissect_function(tvb, pinfo, tree, offset,
-			dissect_function, NULL, rpc_call);
+	offset = rpc_indir_dissect(tvb, pinfo, tree, offset,
+			dissect_function, rpc_call);
 	return offset;
 }
 
@@ -1891,7 +1952,8 @@ dissect_rpc_indir_call(tvbuff_t *tvb, packet_info *pinfo, proto_tree *tree,
  */
 unsigned
 dissect_rpc_indir_reply(tvbuff_t *tvb, packet_info *pinfo, proto_tree *tree,
-			unsigned offset, int result_id, int prog_id, int vers_id, int proc_id)
+			unsigned offset, int result_id, int prog_id, int vers_id, int proc_id,
+			const rpc_call_info_value *outer_call)
 {
 	conversation_t* conversation;
 	rpc_call_info_value *rpc_call;
@@ -1908,7 +1970,7 @@ dissect_rpc_indir_reply(tvbuff_t *tvb, packet_info *pinfo, proto_tree *tree,
 	 * from, and must come from the port to which the call was sent.
 	 */
 	conversation = find_conversation_for_reply(pinfo);
-	if (conversation == NULL) {
+	if (outer_call == NULL || conversation == NULL) {
 		/* We haven't seen an RPC call for that conversation,
 		   so we can't check for a reply to that call.
 		   Just show the reply stuff as opaque data. */
@@ -1924,14 +1986,14 @@ dissect_rpc_indir_reply(tvbuff_t *tvb, packet_info *pinfo, proto_tree *tree,
 		/* No.  Attach that information to the conversation, and add
 		 * it to the list of information structures.
 		 */
-		rpc_conv_info = wmem_new(wmem_file_scope(), rpc_conv_info_t);
+		rpc_conv_info = wmem_new0(wmem_file_scope(), rpc_conv_info_t);
 		rpc_conv_info->xids=wmem_tree_new(wmem_file_scope());
 		conversation_add_proto_data(conversation, proto_rpc, rpc_conv_info);
 	}
 
 	/* The XIDs of the call and reply must match. */
-	xid = tvb_get_ntohl(tvb, 0);
-	rpc_call = (rpc_call_info_value *)wmem_tree_lookup32(rpc_conv_info->xids, xid);
+	xid = outer_call->xid;
+	rpc_call = (rpc_call_info_value *)rpc_indir_lookup(rpc_conv_info, pinfo, xid);
 	if (rpc_call == NULL) {
 		/* The XID doesn't match a call from that
 		   conversation, so it's probably not an RPC reply.
@@ -1985,8 +2047,8 @@ dissect_rpc_indir_reply(tvbuff_t *tvb, packet_info *pinfo, proto_tree *tree,
 	offset += 4;
 
 	/* Dissect the return value */
-	offset = call_dissect_function(tvb, pinfo, tree, offset,
-			dissect_function, NULL, rpc_call);
+	offset = rpc_indir_dissect(tvb, pinfo, tree, offset,
+			dissect_function, rpc_call);
 	return offset;
 }
 
@@ -2098,6 +2160,9 @@ looks_like_rpc_call(tvbuff_t *tvb, packet_info *pinfo, unsigned offset)
 	return rpc_prog;
 }
 
+/* Key of the dummy call kept with a frame (see looks_like_rpc_reply()) */
+#define RPC_PROTO_DATA_DUMMY_CALL	0
+
 static rpc_call_info_value *
 looks_like_rpc_reply(tvbuff_t *tvb, packet_info *pinfo, unsigned offset)
 {
@@ -2105,6 +2170,14 @@ looks_like_rpc_reply(tvbuff_t *tvb, packet_info *pinfo, unsigned offset)
 	conversation_t *conversation;
 	rpc_conv_info_t *rpc_conv_info;
 	rpc_call_info_value *rpc_call;
+
+	/* A reply for which a dummy call was defined on the first pass keeps
+	   it, a call with the same XID seen later must not change it. */
+	rpc_call = (rpc_call_info_value *)p_get_proto_data(wmem_file_scope(), pinfo, proto_rpc, RPC_PROTO_DATA_DUMMY_CALL);
+	if (rpc_call != NULL) {
+		rpc_call->request = false;
+		return rpc_call;
+	}
 
 	/* A reply must match a call that we've seen, and the reply
 	   must be sent to the same address that the call came from,
@@ -2188,7 +2261,7 @@ looks_like_rpc_reply(tvbuff_t *tvb, packet_info *pinfo, unsigned offset)
 			 * No.  Create a new RPC information structure,
 			 * and attach it to the conversation.
 			 */
-			rpc_conv_info = wmem_new(wmem_file_scope(), rpc_conv_info_t);
+			rpc_conv_info = wmem_new0(wmem_file_scope(), rpc_conv_info_t);
 			rpc_conv_info->xids=wmem_tree_new(wmem_file_scope());
 
 			conversation_add_proto_data(conversation, proto_rpc, rpc_conv_info);
@@ -2205,6 +2278,7 @@ looks_like_rpc_reply(tvbuff_t *tvb, packet_info *pinfo, unsigned offset)
 
 		/* store it */
 		wmem_tree_insert32(rpc_conv_info->xids, xid, (void *)rpc_call);
+		p_add_proto_data(wmem_file_scope(), pinfo, proto_rpc, RPC_PROTO_DATA_DUMMY_CALL, rpc_call);
 	}
 
 	/* pass rpc_info to subdissectors */
@@ -2477,7 +2551,7 @@ dissect_rpc_message(tvbuff_t *tvb, packet_info *pinfo, proto_tree *tree,
 			/* No.  Attach that information to the conversation, and add
 			 * it to the list of information structures.
 			 */
-			rpc_conv_info = wmem_new(wmem_file_scope(), rpc_conv_info_t);
+			rpc_conv_info = wmem_new0(wmem_file_scope(), rpc_conv_info_t);
 			rpc_conv_info->xids=wmem_tree_new(wmem_file_scope());
 			conversation_add_proto_data(conversation, proto_rpc, rpc_conv_info);
 		}
@@ -3991,6 +4065,36 @@ static void rpc_prog_stat_init(stat_tap_table_ui* new_stat)
 	stat_tap_add_table(new_stat, table);
 }
 
+/*
+ * Lookup of the row of a (program, version) pair, so that a packet does not
+ * scan all the rows. An entry is checked against the table before it is
+ * used (a table can be freed and another allocated at the same address).
+ */
+typedef struct {
+	const stat_tap_table *table;
+	uint32_t prog;
+	uint32_t vers;
+} rpc_prog_row_key;
+
+static wmem_map_t *rpc_prog_rows;
+
+static unsigned
+rpc_prog_row_hash(const void *k)
+{
+	const rpc_prog_row_key *key = (const rpc_prog_row_key *)k;
+
+	return (unsigned)((uintptr_t)key->table >> 4) ^ (key->prog * 0x9e3779b1U) ^ (key->vers * 0x85ebca6bU);
+}
+
+static gboolean
+rpc_prog_row_equal(const void *a, const void *b)
+{
+	const rpc_prog_row_key *ka = (const rpc_prog_row_key *)a;
+	const rpc_prog_row_key *kb = (const rpc_prog_row_key *)b;
+
+	return ka->table == kb->table && ka->prog == kb->prog && ka->vers == kb->vers;
+}
+
 static tap_packet_status
 rpc_prog_stat_packet(void *tapdata, packet_info *pinfo, epan_dissect_t *edt _U_, const void *rciv_ptr, tap_flags_t flags _U_)
 {
@@ -4007,19 +4111,23 @@ rpc_prog_stat_packet(void *tapdata, packet_info *pinfo, epan_dissect_t *edt _U_,
 
 	table = g_array_index(stat_data->stat_tap_data->tables, stat_tap_table*, 0);
 
-	for (element = 0; element < table->num_elements; element++)
-	{
-		stat_tap_table_item_type *program_data, *version_data;
-		program_data = stat_tap_get_field_data(table, element, PROGRAM_NUM_COLUMN);
-		version_data = stat_tap_get_field_data(table, element, VERSION_COLUMN);
+	rpc_prog_row_key lookup_key = { table, ri->prog, ri->vers };
 
-		if ((ri->prog == program_data->value.uint_value) && (ri->vers == version_data->value.uint_value)) {
-			found = true;
-			break;
+	element = GPOINTER_TO_UINT(wmem_map_lookup(rpc_prog_rows, &lookup_key));
+	if (element > 0) {
+		stat_tap_table_item_type *program_data, *version_data;
+
+		element--;
+		if (element < table->num_elements) {
+			program_data = stat_tap_get_field_data(table, element, PROGRAM_NUM_COLUMN);
+			version_data = stat_tap_get_field_data(table, element, VERSION_COLUMN);
+			found = (ri->prog == program_data->value.uint_value) && (ri->vers == version_data->value.uint_value);
 		}
 	}
 
 	if (!found) {
+		rpc_prog_row_key *row_key;
+
 		/* Add a new row */
 		stat_tap_table_item_type items[array_length(rpc_prog_stat_fields)];
 		memset(items, 0, sizeof(items));
@@ -4035,7 +4143,12 @@ rpc_prog_stat_packet(void *tapdata, packet_info *pinfo, epan_dissect_t *edt _U_,
 		items[MAX_SRT_COLUMN].type = TABLE_ITEM_FLOAT;
 		items[AVG_SRT_COLUMN].type = TABLE_ITEM_FLOAT;
 
+		element = table->num_elements;
 		stat_tap_init_table_row(table, element, num_fields, items);
+
+		row_key = wmem_new(wmem_epan_scope(), rpc_prog_row_key);
+		*row_key = lookup_key;
+		wmem_map_insert(rpc_prog_rows, row_key, GUINT_TO_POINTER(element + 1));
 	}
 
 	/* we are only interested in reply packets */
@@ -4395,6 +4508,7 @@ proto_register_rpc(void)
 		0
 	};
 
+	rpc_prog_rows = wmem_map_new(wmem_epan_scope(), rpc_prog_row_hash, rpc_prog_row_equal);
 	proto_rpc = proto_register_protocol("Remote Procedure Call", "RPC", "rpc");
 	proto_rpc_unknown = proto_register_protocol("Unknown RPC protocol", "Unknown RPC", "rpc-unknown");
 

@@ -16,24 +16,47 @@
 # SPDX-License-Identifier: GPL-2.0-or-later
 
 import argparse
+import glob
 import os
+import re
 import subprocess
 import sys
 
 parser = argparse.ArgumentParser()
 group = parser.add_mutually_exclusive_group(required=True)
-group.add_argument('--mapping')
+group.add_argument('--plugins',
+                   help='file with glob patterns for the Qt plugins to install, for cross-compiling')
 group.add_argument('--executable')
 parser.add_argument('--sysroot')
+parser.add_argument('--plugin-dir', default='lib/qt6/plugins',
+                    help='Qt plugin directory relative to the sysroot (default: %(default)s)')
+parser.add_argument('--exclude-plugins', default='',
+                    help='comma-separated list of plugins not to deploy, as for windeployqt')
 parser.add_argument('outfile')
 args = parser.parse_args()
+exclude_plugins = [p.strip().lower() for p in args.exclude_plugins.split(',') if p.strip()]
 
-if args.mapping:
+if args.plugins:
+    # windeployqt6 doesn't work well when cross-compiling, so list the plugins
+    # ourselves. The Qt DLLs, and the DLLs that the plugins need, are added by
+    # mingw-dlls-to-nsis.py.
     if not args.sysroot:
-        sys.exit('Option --sysroot is required with option --mapping')
+        sys.exit('Option --sysroot is required with option --plugins')
     qt_version = None
-    with open(args.mapping, 'r', encoding='utf-8') as f:
-        out = f.read()
+    plugin_dir = os.path.join(args.sysroot, args.plugin_dir)
+    mapping = []
+    with open(args.plugins, 'r', encoding='utf-8') as f:
+        for pattern in f:
+            pattern = pattern.split('#', 1)[0].strip()
+            if not pattern:
+                continue
+            for path in sorted(glob.glob(os.path.join(plugin_dir, pattern))):
+                name = os.path.splitext(os.path.basename(path))[0].lower()
+                if name in exclude_plugins:
+                    continue
+                relative = os.path.relpath(path, plugin_dir).replace(os.sep, '/')
+                mapping.append(f'"{path}" "{relative}"')
+    out = '\n'.join(mapping)
 else:
     # Qt version
     qmake_command = [
@@ -52,8 +75,10 @@ else:
         "--no-compiler-runtime",
         "--no-translations",
         "--list", "mapping",
-        args.executable
     ]
+    if exclude_plugins:
+        windeploy_command += ["--exclude-plugins", ",".join(exclude_plugins)]
+    windeploy_command.append(args.executable)
     out = subprocess.run(windeploy_command, check=True, capture_output=True, encoding="utf-8").stdout
 
 with open(args.outfile, 'w') as f:
@@ -82,28 +107,23 @@ with open(args.outfile, 'w') as f:
             # Added in 6.11.1 to fix
             # https://qt-project.atlassian.net/browse/QTBUG-142131
             continue
-        try:
-            path, relative = line.split(" ")
-        except ValueError:
+        # "source path" "relative target path". The source can contain spaces,
+        # e.g. "C:\Program Files (x86)\Windows Kits\10\Redist\D3D\x64\dxil.dll".
+        m = re.fullmatch(r'("[^"]+"|\S+)\s+("[^"]+"|\S+)', line)
+        if not m:
             print(f'Ignoring unexpected line "{line}"', file=sys.stderr)
             continue
-        rel_path = os.path.split(relative)
-        if len(rel_path) > 1:
-            base_dir = rel_path[0].strip('"')
-            if base_dir != current_dir:
-                set_out_path = rf'SetOutPath "$INSTDIR\{base_dir}"'
-                print(set_out_path, file=f)
-                current_dir = base_dir
+        path, relative = m.groups()
+        base_dir = os.path.dirname(relative.strip('"').replace('\\', '/'))
+        if base_dir != current_dir:
+            if base_dir:
+                set_out_path = 'SetOutPath "$INSTDIR\\' + base_dir.replace('/', '\\') + '"'
+            else:
+                set_out_path = 'SetOutPath "$INSTDIR"'
+            print(set_out_path, file=f)
+            current_dir = base_dir
 
         path = path.strip('"')
-        if args.sysroot:
-            path = os.path.join(args.sysroot, path)
-            if args.mapping and not os.path.isfile(path):
-                # This hack is because Qt 6.7 renamed QWindowsVistaStylePlugin
-                # to QModernWindowsStylePlugin. (This explicit mapping because
-                # windeployqt6 doesn't work well with cross-compiling is
-                # brittle.)
-                continue
         file_path = f'File "{path}"'
         print(file_path, file=f)
 

@@ -1154,11 +1154,21 @@ bluetooth_add_address(packet_info *pinfo, address *addr, uint32_t stream_number,
     p_conv_data->rtp_dyn_payload = NULL;
     p_conv_data->srtp_info = NULL;
 }
+/* Maximum number of setup infos (call IDs) kept per RTP stream */
+#define RTP_MAX_SETUP_INFO 32
+/* proto data key (after RTP_CONVERSATION_PROTO_DATA, RTP_DECODE_AS_PROTO_DATA) */
+#define RTP_SETUP_INFO_COUNT_PROTO_DATA 2
+
 static void
 rtp_add_setup_info_if_no_duplicate(sdp_setup_info_t *setup_info, wmem_array_t *sdp_conv_info_list)
 {
     sdp_setup_info_t *stored_setup_info;
     unsigned i;
+
+    /* The list is shown with every RTP and SDP packet of the stream, so
+     * it is limited to RTP_MAX_SETUP_INFO entries. */
+    if (wmem_array_get_count(sdp_conv_info_list) >= RTP_MAX_SETUP_INFO)
+        return;
 
     for (i = 0; i < wmem_array_get_count(sdp_conv_info_list); i++) {
         stored_setup_info = (sdp_setup_info_t *)wmem_array_index(sdp_conv_info_list, i);
@@ -1601,7 +1611,7 @@ process_rtp_payload(tvbuff_t *newtvb, packet_info *pinfo, proto_tree *tree,
  * datagram, and make out that a new one starts on C.
  */
 static void
-dissect_rtp_data(tvbuff_t *tvb, packet_info *pinfo, proto_tree *tree,
+dissect_rtp_data_inner(tvbuff_t *tvb, packet_info *pinfo, proto_tree *tree,
          proto_tree *rtp_tree, int offset, unsigned int data_reported_len,
          unsigned int payload_type, struct _rtp_info *rtp_info)
 {
@@ -1803,8 +1813,26 @@ dissect_rtp_data(tvbuff_t *tvb, packet_info *pinfo, proto_tree *tree,
     pinfo->desegment_len = 0;
 }
 
+/* Restore the desegmentation ability also when the payload dissector throws
+ * (RTP over TCP, RFC 4571, dissects the next PDU in the same frame). */
+static void
+dissect_rtp_data(tvbuff_t *tvb, packet_info *pinfo, proto_tree *tree,
+         proto_tree *rtp_tree, int offset, unsigned int data_reported_len,
+         unsigned int payload_type, struct _rtp_info *rtp_info)
+{
+    const uint16_t entry_can_desegment = pinfo->can_desegment;
+
+    TRY {
+        dissect_rtp_data_inner(tvb, pinfo, tree, rtp_tree, offset, data_reported_len, payload_type, rtp_info);
+    }
+    FINALLY {
+        pinfo->can_desegment = entry_can_desegment;
+    }
+    ENDTRY;
+}
+
 static int
-dissect_rtp_rfc2198(tvbuff_t *tvb, packet_info *pinfo, proto_tree *tree, void* data)
+dissect_rtp_rfc2198_inner(tvbuff_t *tvb, packet_info *pinfo, proto_tree *tree, void* data)
 {
     volatile int offset = 0;
     int cnt;
@@ -1966,6 +1994,25 @@ dissect_rtp_rfc2198(tvbuff_t *tvb, packet_info *pinfo, proto_tree *tree, void* d
     }
     p_set_proto_depth(pinfo, proto_rtp_rfc2198, 0);
     return tvb_captured_length(tvb);
+}
+
+/* Reset the nesting state when a header or block throws, so that the next
+ * RFC 2198 PDU in the same frame (RTP over TCP) is not flagged as nested. */
+static int
+dissect_rtp_rfc2198(tvbuff_t *tvb, packet_info *pinfo, proto_tree *tree, void* data)
+{
+    const unsigned entry_depth = p_get_proto_depth(pinfo, proto_rtp_rfc2198);
+    volatile int ret = 0;
+
+    TRY {
+        ret = dissect_rtp_rfc2198_inner(tvb, pinfo, tree, data);
+    }
+    CATCH_ALL {
+        p_set_proto_depth(pinfo, proto_rtp_rfc2198, entry_depth);
+        RETHROW;
+    }
+    ENDTRY;
+    return ret;
 }
 
 static int
@@ -2976,6 +3023,11 @@ get_rtp_packet_info(packet_info *pinfo, struct _rtp_info *rtp_info)
         p_packet_data->bta2dp_info = p_conv_data->bta2dp_info;
         p_packet_data->btvdp_info = p_conv_data->btvdp_info;
         p_add_proto_data(wmem_file_scope(), pinfo, proto_rtp, RTP_CONVERSATION_PROTO_DATA, p_packet_data);
+        /* The list is shared by the conversations of the stream and grows;
+         * keep the number of entries that belong to this packet. */
+        p_add_proto_data(wmem_file_scope(), pinfo, proto_rtp, RTP_SETUP_INFO_COUNT_PROTO_DATA,
+            GUINT_TO_POINTER(p_conv_data->rtp_sdp_setup_info_list ?
+                MIN(wmem_array_get_count(p_conv_data->rtp_sdp_setup_info_list), RTP_MAX_SETUP_INFO) : 0));
 
         rtp_number_space* number_space = wmem_map_lookup(p_conv_data->ssrc_number_space, GUINT_TO_POINTER(rtp_info->info_sync_src));
         if (number_space == NULL) {
@@ -3041,8 +3093,11 @@ show_setup_info(tvbuff_t *tvb, packet_info *pinfo, proto_tree *tree)
 
             if (p_packet_data->rtp_sdp_setup_info_list){
                 unsigned i;
+                unsigned count = GPOINTER_TO_UINT(p_get_proto_data(wmem_file_scope(), pinfo, proto_rtp, RTP_SETUP_INFO_COUNT_PROTO_DATA));
+                if (count > wmem_array_get_count(p_packet_data->rtp_sdp_setup_info_list))
+                    count = (unsigned)wmem_array_get_count(p_packet_data->rtp_sdp_setup_info_list);
                 sdp_setup_info_t *stored_setup_info;
-                for (i = 0; i < wmem_array_get_count(p_packet_data->rtp_sdp_setup_info_list); i++) {
+                for (i = 0; i < count; i++) {
                     stored_setup_info = (sdp_setup_info_t *)wmem_array_index(p_packet_data->rtp_sdp_setup_info_list, i);
                     if (stored_setup_info->hf_id) {
                         if (stored_setup_info->hf_type == SDP_TRACE_ID_HF_TYPE_STR) {

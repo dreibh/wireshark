@@ -50,6 +50,7 @@
 #include "config.h"
 
 #include <epan/packet.h>
+#include <epan/exceptions.h>
 #include <epan/reassemble.h>
 #include <epan/asn1.h>
 #include <epan/tap.h>
@@ -186,6 +187,7 @@ static expert_field ei_tls_unexpected_message;
 
 /* Generated from convert_proto_tree_add_text.pl */
 static expert_field ei_tls_ignored_unknown_record;
+static expert_field ei_tls_hs_too_many_fragments;
 
 /* not all of the hf_fields below make sense for TLS but we have to provide
    them anyways to comply with the api (which was aimed for ip fragment
@@ -258,6 +260,7 @@ static uat_t              *ssldecrypt_uat;
 #endif
 static dissector_table_t   ssl_associations;
 static dissector_handle_t  tls_handle;
+static int                 tls_proto_tcp = -1;
 static dissector_handle_t  tls13_handshake_handle;
 static StringInfo          ssl_compressed_data;
 static StringInfo          ssl_decrypted_data;
@@ -282,6 +285,28 @@ static reassembly_table ssl_reassembly_table;
 /* Table to hold fragmented TLS handshake records. */
 static reassembly_table tls_hs_reassembly_table;
 static uint32_t hs_reassembly_id_count;
+
+/* Maximum number of record fragments that are reassembled into one handshake
+ * message. Beyond this, reassembly of that message is stopped. */
+#define TLS_MAX_HS_FRAGMENTS 4096
+
+/* Progress of one handshake message reassembly, kept so that adding a
+ * fragment does not have to walk the earlier ones. Keyed by reassembly id. */
+typedef struct _tls_hs_reasm_state {
+    unsigned frags_len;     /* bytes of the message seen so far */
+    unsigned nfrags;        /* fragments seen so far */
+    unsigned hdr_len;       /* valid bytes in hdr (at most 4) */
+    uint8_t  hdr[4];        /* first bytes of the handshake message */
+} tls_hs_reasm_state_t;
+static wmem_map_t *tls_hs_reasm_states;
+
+/* Last fragment appended to the hs_fragments list of tls_hs_tail_pi, and the
+ * last fragment found by the lookup on later passes, to avoid walking the
+ * list from its head for every record in a frame. */
+static SslPacketInfo *tls_hs_tail_pi;
+static TlsHsFragment *tls_hs_tail;
+static SslPacketInfo *tls_hs_lookup_pi;
+static TlsHsFragment *tls_hs_lookup_frag;
 
 /* Fragment TLS handshake reassembly functions. The records are
  * organized by session and direction; this allows reassembly across
@@ -361,6 +386,11 @@ ssl_init(void)
 
     /* Reset the identifier for a group of handshake fragments. */
     hs_reassembly_id_count = 0;
+    tls_hs_reasm_states = NULL;
+    tls_hs_tail_pi = NULL;
+    tls_hs_tail = NULL;
+    tls_hs_lookup_pi = NULL;
+    tls_hs_lookup_frag = NULL;
 
     tls_stream_count = 0;
 }
@@ -368,6 +398,11 @@ ssl_init(void)
 static void
 ssl_cleanup(void)
 {
+    tls_hs_reasm_states = NULL;
+    tls_hs_tail_pi = NULL;
+    tls_hs_tail = NULL;
+    tls_hs_lookup_pi = NULL;
+    tls_hs_lookup_frag = NULL;
 #ifdef HAVE_LIBGNUTLS
     if (key_list_stack != NULL) {
         wmem_destroy_stack(key_list_stack);
@@ -832,11 +867,24 @@ print_tls_fragment_tree(fragment_head *ipfd_head, proto_tree *tree, proto_tree *
  * Main dissector
  *
  *********************************************************************/
+/* What the first pass found for the reassembly at the end of the stream (FIN),
+ * stored per frame and TLS layer under TLS_FIN_INFO_KEY + layer. */
+#define TLS_FIN_INFO_KEY 0x10000u
+typedef struct _tls_fin_info {
+    struct tcp_multisegment_pdu *msp;
+    unsigned frag_offset;
+} tls_fin_info_t;
+
+/* Records of a frame where reassembly stopped at TLS_MAX_HS_FRAGMENTS, so
+ * later passes show the same expert info. One map per frame, keyed by the
+ * record id. */
+#define TLS_HS_CAP_KEY 0x20000u
+
 /*
  * Code to actually dissect the packets
  */
 static int
-dissect_ssl(tvbuff_t *tvb, packet_info *pinfo, proto_tree *tree, void *data)
+dissect_ssl_records(tvbuff_t *tvb, packet_info *pinfo, proto_tree *tree, struct tcpinfo *tcpinfo)
 {
 
     conversation_t    *conversation;
@@ -847,7 +895,6 @@ dissect_ssl(tvbuff_t *tvb, packet_info *pinfo, proto_tree *tree, void *data)
     SslDecryptSession *ssl_session, *ssl_session_save;
     SslSession        *session;
     int                is_from_server;
-    struct tcpinfo    *tcpinfo;
     struct tlsinfo     tlsinfo;
 
     /*
@@ -867,7 +914,6 @@ dissect_ssl(tvbuff_t *tvb, packet_info *pinfo, proto_tree *tree, void *data)
     ssl_session = NULL;
 
     memset(&tlsinfo, 0, sizeof(tlsinfo));
-    tcpinfo = (struct tcpinfo*)data;
 
     if (tvb_captured_length(tvb) > 4) {
         const uint8_t *tmp = tvb_get_ptr(tvb, 0, 4);
@@ -924,8 +970,7 @@ dissect_ssl(tvbuff_t *tvb, packet_info *pinfo, proto_tree *tree, void *data)
     ssl_debug_printf("  conversation = %p, ssl_session = %p\n", (void *)conversation, (void *)ssl_session);
 
     /* Increment the proto depth, so any nested TLS gets the new depth.
-     * Make sure to decrement this when leaving the function.
-     * (XXX - Do we need a TRY...FINALLY or CLEANUP_CB_PUSH?) */
+     * dissect_ssl() restores it when leaving, also after an exception. */
     p_set_proto_depth(pinfo, proto_tls, curr_layer_num_ssl + 1);
 
     /* Initialize the protocol column; we'll override it later when we
@@ -1141,13 +1186,29 @@ dissect_ssl(tvbuff_t *tvb, packet_info *pinfo, proto_tree *tree, void *data)
                 pinfo->desegment_len = DESEGMENT_UNTIL_FIN;
             } else {
                 ssl_debug_printf("  desegmenting at end of stream (FIN)\n");
-                struct tcp_multisegment_pdu *msp;
-                msp = (struct tcp_multisegment_pdu *)wmem_tree_lookup32_le(decoder->flow->multisegment_pdus, decoder->flow->byte_seq);
+                struct tcp_multisegment_pdu *msp = NULL;
+                unsigned fin_frag_offset = 0;
+                /* The flow state is the one left by the last frame dissected,
+                 * so keep what the first pass found for later passes. */
+                tls_fin_info_t *fin_info = (tls_fin_info_t *)p_get_proto_data(wmem_file_scope(), pinfo, proto_tls, TLS_FIN_INFO_KEY + curr_layer_num_ssl);
+                if (fin_info) {
+                    msp = fin_info->msp;
+                    fin_frag_offset = fin_info->frag_offset;
+                } else if (!PINFO_FD_VISITED(pinfo)) {
+                    msp = (struct tcp_multisegment_pdu *)wmem_tree_lookup32_le(decoder->flow->multisegment_pdus, decoder->flow->byte_seq);
+                    if (msp) {
+                        fin_frag_offset = decoder->flow->byte_seq - msp->seq;
+                        fin_info = wmem_new(wmem_file_scope(), tls_fin_info_t);
+                        fin_info->msp = msp;
+                        fin_info->frag_offset = fin_frag_offset;
+                        p_add_proto_data(wmem_file_scope(), pinfo, proto_tls, TLS_FIN_INFO_KEY + curr_layer_num_ssl, fin_info);
+                    }
+                }
                 if (msp) {
                     fragment_head *ipfd_head;
                     ipfd_head = fragment_add(&ssl_reassembly_table, tvb, offset,
                                              pinfo, tls_msp_fragment_id(msp), msp,
-                                             decoder->flow->byte_seq - msp->seq,
+                                             fin_frag_offset,
                                              0, false);
                     if (ipfd_head && ipfd_head->reassembled_in == pinfo->num) {
                         tvbuff_t *next_tvb;
@@ -1204,6 +1265,52 @@ dissect_ssl(tvbuff_t *tvb, packet_info *pinfo, proto_tree *tree, void *data)
     return ret;
 }
 
+
+/* Only TCP passes a struct tcpinfo as data; other callers (SCTP, HTTP upgrade,
+ * ...) pass something else or NULL. The layer below TLS tells who called us. */
+static struct tcpinfo *
+tls_get_tcpinfo(packet_info *pinfo, void *data)
+{
+    wmem_list_frame_t *layer;
+
+    if (!data || tls_proto_tcp < 0) {
+        return NULL;
+    }
+    layer = wmem_list_tail(pinfo->layers);
+    if (layer && GPOINTER_TO_INT(wmem_list_frame_data(layer)) == proto_tls) {
+        layer = wmem_list_frame_prev(layer);
+    }
+    if (layer && GPOINTER_TO_INT(wmem_list_frame_data(layer)) == tls_proto_tcp) {
+        return (struct tcpinfo *)data;
+    }
+    return NULL;
+}
+
+/* Restore the proto depth also when a record throws an exception, so
+ * that the next PDU in this frame starts at the right TLS layer. */
+static int
+dissect_ssl_restore_depth(tvbuff_t *tvb, packet_info *pinfo, proto_tree *tree,
+                          struct tcpinfo *tcpinfo, uint8_t curr_layer_num_ssl)
+{
+    volatile int ret = 0;
+
+    TRY {
+        ret = dissect_ssl_records(tvb, pinfo, tree, tcpinfo);
+    }
+    FINALLY {
+        p_set_proto_depth(pinfo, proto_tls, curr_layer_num_ssl);
+    }
+    ENDTRY;
+
+    return ret;
+}
+
+static int
+dissect_ssl(tvbuff_t *tvb, packet_info *pinfo, proto_tree *tree, void *data)
+{
+    return dissect_ssl_restore_depth(tvb, pinfo, tree, tls_get_tcpinfo(pinfo, data),
+                                     p_get_proto_depth(pinfo, proto_tls));
+}
 
 /*
  * Dissect ECHConfigList structure, for use by the DNS dissector.
@@ -2838,9 +2945,15 @@ save_tls_handshake_fragment(packet_info *pinfo, uint8_t curr_layer_num_tls,
     frag_info->offset = frag_offset;
     frag_info->type = msg_type;
 
-    TlsHsFragment **p = &pi->hs_fragments;
-    while (*p) p = &(*p)->next;
-    *p = frag_info;
+    if (pi == tls_hs_tail_pi && tls_hs_tail) {
+        tls_hs_tail->next = frag_info;
+    } else {
+        TlsHsFragment **p = &pi->hs_fragments;
+        while (*p) p = &(*p)->next;
+        *p = frag_info;
+    }
+    tls_hs_tail_pi = pi;
+    tls_hs_tail = frag_info;
 
     // Add (subset of) record data.
     fragment_add_check(&tls_hs_reassembly_table, tvb, offset,
@@ -2946,62 +3059,111 @@ dissect_tls_handshake(tvbuff_t *tvb, packet_info *pinfo,
     if (!PINFO_FD_VISITED(pinfo)) {
         // 1. (First pass:) If a previous handshake message needed reassembly.
         if (*hs_reassembly_id_p) {
-            // Continuation, so a previous fragment *must* exist.
+            // Continuation, so a previous fragment normally exists.
             fh = fragment_get(&tls_hs_reassembly_table, pinfo, *hs_reassembly_id_p, session);
-            DISSECTOR_ASSERT(fh);
-            // We expect that reassembly has not completed yet.
-            DISSECTOR_ASSERT(fh->tvb_data == NULL);
-
-            // Combine all previous segments plus data from the current record
-            // in order to find the length.
-            tvbuff_t *len_tvb = tvb_new_composite();
-            unsigned frags_len = 0;
-            for (fragment_item *fd = fh->next; fd; fd = fd->next) {
-                if (frags_len < 4) {
-                    tvb_composite_append(len_tvb, fd->tvb_data);
-                }
-                frags_len += tvb_reported_length(fd->tvb_data);
-            }
-            if (frags_len < 4) {
-                tvbuff_t *remaining_tvb = tvb_new_subset_remaining(tvb, offset);
-                tvb_composite_append(len_tvb, remaining_tvb);
-            }
-            tvb_composite_finalize(len_tvb);
-
-            // Extract the actual handshake message length (0 means unknown) and
-            // check whether only a subset of the current record is needed.
-            subset_len = offset_end - offset;
-            if (tvb_reported_length(len_tvb) >= 4) {
-                msg_len = 4 + tvb_get_ntoh24(len_tvb, 1);
-                if (subset_len > msg_len - frags_len) {
-                    subset_len = msg_len - frags_len;
-                }
-            }
-
-            if (tvb_captured_length(tvb) < offset + subset_len) {
-                // Not all data has been captured. As we are missing data, the
-                // reassembly cannot be completed nor do we know the boundary
-                // where the next handshake message starts. Stop reassembly.
+            tls_hs_reasm_state_t *rs = tls_hs_reasm_states ?
+                (tls_hs_reasm_state_t *)wmem_map_lookup(tls_hs_reasm_states, GUINT_TO_POINTER(*hs_reassembly_id_p)) : NULL;
+            // We expect that reassembly has not completed yet and that the
+            // first fragment holds data; otherwise stop reassembly.
+            if (!fh || fh->tvb_data != NULL || fh->next == NULL || !rs) {
                 *hs_reassembly_id_p = 0;
-            } else {
-                // Check if the handshake message is complete.
-                uint8_t msg_type = tvb_get_uint8(len_tvb, 0);
-                bool is_last = frags_len + subset_len == msg_len;
-                frag_info = save_tls_handshake_fragment(pinfo, curr_layer_num_tls, record_id, *hs_reassembly_id_p,
-                        tvb, offset, subset_len, frags_len, msg_type, is_last, session);
-                if (is_last) {
-                    // Reassembly finished, next message should not continue this message.
+                rs = NULL;
+            }
+
+            if (rs) {
+                // Find the handshake message length from the bytes seen so far
+                // plus the start of the current record (not past its end).
+                unsigned frags_len = rs->frags_len;
+                uint8_t hdr[4];
+                unsigned hdr_len = rs->hdr_len;
+                memcpy(hdr, rs->hdr, sizeof(hdr));
+                if (hdr_len < 4) {
+                    unsigned avail = offset_end - offset;
+                    if (avail > tvb_captured_length_remaining(tvb, offset)) {
+                        avail = tvb_captured_length_remaining(tvb, offset);
+                    }
+                    if (avail > 4 - hdr_len) {
+                        avail = 4 - hdr_len;
+                    }
+                    if (avail) {
+                        tvb_memcpy(tvb, hdr + hdr_len, offset, avail);
+                        hdr_len += avail;
+                    }
+                }
+
+                // Extract the actual handshake message length (0 means unknown) and
+                // check whether only a subset of the current record is needed.
+                subset_len = offset_end - offset;
+                if (hdr_len >= 4) {
+                    msg_len = 4 + (((unsigned)hdr[1] << 16) | ((unsigned)hdr[2] << 8) | hdr[3]);
+                    if (msg_len <= frags_len) {
+                        // Cannot happen for a message still being reassembled.
+                        *hs_reassembly_id_p = 0;
+                        rs = NULL;
+                    } else if (subset_len > msg_len - frags_len) {
+                        subset_len = msg_len - frags_len;
+                    }
+                }
+
+                if (rs && rs->nfrags >= TLS_MAX_HS_FRAGMENTS) {
+                    wmem_map_t *capped = (wmem_map_t *)p_get_proto_data(wmem_file_scope(), pinfo, proto_tls, TLS_HS_CAP_KEY);
+                    if (!capped) {
+                        capped = wmem_map_new(wmem_file_scope(), g_direct_hash, g_direct_equal);
+                        p_add_proto_data(wmem_file_scope(), pinfo, proto_tls, TLS_HS_CAP_KEY, capped);
+                    }
+                    wmem_map_insert(capped, GUINT_TO_POINTER(record_id), GUINT_TO_POINTER(1));
+                    proto_tree_add_expert(tree, pinfo, &ei_tls_hs_too_many_fragments, tvb, offset, offset_end - offset);
                     *hs_reassembly_id_p = 0;
+                    rs = NULL;
+                }
+
+                if (rs && tvb_captured_length(tvb) < offset + subset_len) {
+                    // Not all data has been captured. As we are missing data, the
+                    // reassembly cannot be completed nor do we know the boundary
+                    // where the next handshake message starts. Stop reassembly.
+                    *hs_reassembly_id_p = 0;
+                    rs = NULL;
+                }
+
+                if (rs) {
+                    // Check if the handshake message is complete.
+                    uint8_t msg_type = hdr[0];
+                    bool is_last = frags_len + subset_len == msg_len;
+                    unsigned reassembly_id = *hs_reassembly_id_p;
+                    frag_info = save_tls_handshake_fragment(pinfo, curr_layer_num_tls, record_id, reassembly_id,
+                            tvb, offset, subset_len, frags_len, msg_type, is_last, session);
+                    if (is_last) {
+                        // Reassembly finished, next message should not continue this message.
+                        *hs_reassembly_id_p = 0;
+                        wmem_map_remove(tls_hs_reasm_states, GUINT_TO_POINTER(reassembly_id));
+                    } else {
+                        rs->frags_len = frags_len + subset_len;
+                        rs->nfrags++;
+                        rs->hdr_len = hdr_len;
+                        memcpy(rs->hdr, hdr, sizeof(hdr));
+                    }
                 }
             }
         }
     } else {
+        wmem_map_t *capped = (wmem_map_t *)p_get_proto_data(wmem_file_scope(), pinfo, proto_tls, TLS_HS_CAP_KEY);
+        if (capped && wmem_map_contains(capped, GUINT_TO_POINTER(record_id))) {
+            proto_tree_add_expert(tree, pinfo, &ei_tls_hs_too_many_fragments, tvb, offset, offset_end - offset);
+        }
         // Lookup the reassembled handshake matching this frame (if any).
         SslPacketInfo *pi = (SslPacketInfo *)p_get_proto_data(wmem_file_scope(), pinfo, proto_tls, curr_layer_num_tls);
         if (pi) {
-            for (TlsHsFragment *rec = pi->hs_fragments; rec; rec = rec->next) {
+            TlsHsFragment *rec = pi->hs_fragments;
+            if (pi == tls_hs_lookup_pi && tls_hs_lookup_frag &&
+                    tls_hs_lookup_frag->record_id <= record_id) {
+                // Records are normally looked up in increasing order.
+                rec = tls_hs_lookup_frag;
+            }
+            for (; rec; rec = rec->next) {
                 if (rec->record_id == record_id) {
                     frag_info = rec;
+                    tls_hs_lookup_pi = pi;
+                    tls_hs_lookup_frag = rec;
                     break;
                 }
             }
@@ -3070,10 +3232,27 @@ dissect_tls_handshake(tvbuff_t *tvb, packet_info *pinfo,
         if (msg_len == 0 || subset_len < msg_len) {
             // Need more data to find the message length or complete it.
             if (!PINFO_FD_VISITED(pinfo)) {
+                if (!tvb_bytes_exist(tvb, offset, subset_len)) {
+                    // Not all data has been captured, so there is nothing to
+                    // reassemble. Just show the data.
+                    tls_show_handshake_details(pinfo, tree, version,
+                            tvb_bytes_exist(tvb, offset, 1) ? tvb_get_uint8(tvb, offset) : 0,
+                            false, is_first_msg, false, tvb, offset, subset_len);
+                    break;
+                }
                 uint8_t msg_type = tvb_get_uint8(tvb, offset);
                 *hs_reassembly_id_p = ++hs_reassembly_id_count;
                 frag_info = save_tls_handshake_fragment(pinfo, curr_layer_num_tls, record_id, *hs_reassembly_id_p,
                         tvb, offset, subset_len, 0, msg_type, false, session);
+                if (!tls_hs_reasm_states) {
+                    tls_hs_reasm_states = wmem_map_new(wmem_file_scope(), g_direct_hash, g_direct_equal);
+                }
+                tls_hs_reasm_state_t *rs = wmem_new0(wmem_file_scope(), tls_hs_reasm_state_t);
+                rs->frags_len = subset_len;
+                rs->nfrags = 1;
+                rs->hdr_len = subset_len < 4 ? subset_len : 4;
+                tvb_memcpy(tvb, rs->hdr, offset, rs->hdr_len);
+                wmem_map_insert(tls_hs_reasm_states, GUINT_TO_POINTER(*hs_reassembly_id_p), rs);
             } else {
                 // The first pass must have created a new fragment.
                 if (!frag_info || frag_info->offset != 0) {
@@ -3854,7 +4033,7 @@ dissect_ssl2_hnd_client_hello(tvbuff_t *tvb, packet_info *pinfo,
     }
 
     /* iterate through the cipher specs, showing them */
-    while (cipher_spec_length > 0)
+    while (cipher_spec_length >= 3)
     {
         if (cs_tree)
             proto_tree_add_item(cs_tree, hf_ssl2_handshake_cipher_spec,
@@ -3862,6 +4041,8 @@ dissect_ssl2_hnd_client_hello(tvbuff_t *tvb, packet_info *pinfo,
         offset += 3;        /* length of one cipher spec */
         cipher_spec_length -= 3;
     }
+    /* A length that is not a multiple of 3 leaves a partial spec: skip it. */
+    offset += cipher_spec_length;
 
     /* if there's a session id, show it */
     if (session_id_length > 0)
@@ -4080,13 +4261,14 @@ dissect_ssl2_hnd_server_hello(tvbuff_t *tvb,
         }
 
         /* iterate through the cipher specs */
-        while (cipher_spec_length > 0)
+        while (cipher_spec_length >= 3)
         {
             proto_tree_add_item(subtree, hf_ssl2_handshake_cipher_spec,
                                 tvb, offset, 3, ENC_BIG_ENDIAN);
             offset += 3;
             cipher_spec_length -= 3;
         }
+        offset += cipher_spec_length;
     }
 
     if (connection_id_length > 0)
@@ -5120,6 +5302,7 @@ proto_register_tls(void)
         { &ei_tls_unexpected_message, { "tls.unexpected_message", PI_PROTOCOL, PI_ERROR, "Unexpected message", EXPFILL }},
 
       /* Generated from convert_proto_tree_add_text.pl */
+      { &ei_tls_hs_too_many_fragments, { "tls.handshake.too_many_fragments", PI_PROTOCOL, PI_WARN, "Too many fragments in handshake message, reassembly stopped", EXPFILL }},
       { &ei_tls_ignored_unknown_record, { "tls.ignored_unknown_record", PI_PROTOCOL, PI_WARN, "Ignored Unknown Record", EXPFILL }},
 
         SSL_COMMON_EI_LIST(dissect_ssl3_hf, "tls")
@@ -5302,6 +5485,7 @@ proto_reg_handoff_tls(void)
     register_ber_oid_dissector("1.3.6.1.4.1.11129.2.4.2", dissect_tls_sct_ber, proto_tls, "SignedCertificateTimestampList");
     register_ber_oid_dissector("1.3.6.1.4.1.11129.2.4.5", dissect_tls_sct_ber, proto_tls, "SignedCertificateTimestampList");
 
+    tls_proto_tcp = proto_get_id_by_filter_name("tcp");
     heur_dissector_add("tcp", dissect_ssl_heur, "SSL/TLS over TCP", "tls_tcp", proto_tls, HEURISTIC_ENABLE);
     dissector_add_string("http.upgrade", "tls", tls_handle);
     dissector_add_string("http.upgrade", "TLS/1.0", tls_handle);

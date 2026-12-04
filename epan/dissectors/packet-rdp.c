@@ -22,6 +22,7 @@
 #include <epan/expert.h>
 #include <epan/strutil.h>
 #include <epan/crc32-tvb.h>
+#include <epan/exceptions.h>
 #include "packet-tls.h"
 #include "packet-t124.h"
 #include "packet-rdp.h"
@@ -107,6 +108,7 @@ static int ett_rdp_fastpath_compression;
 
 static expert_field ei_rdp_neg_len_invalid;
 static expert_field ei_rdp_not_correlation_info;
+static expert_field ei_rdp_too_many_links;
 
 static int hf_rdp_rt_cookie;
 static int hf_rdp_neg_type;
@@ -1349,6 +1351,11 @@ static const value_string rdp_wMonth_vals[] = {
 
 
 static wmem_map_t *rdp_transport_links;
+/* UDP conversation -> rdp_transports_link_t */
+static wmem_map_t *rdp_transport_udp_links;
+
+/* Upper bound for the number of multitransport links of a capture */
+#define RDP_MAX_TRANSPORT_LINKS 10000
 
 typedef struct {
 	bool reliable;
@@ -1368,15 +1375,15 @@ typedef struct {
 static unsigned
 rdp_udp_conversation_hash(const void *k)
 {
-	unsigned h;
-	int i;
 	const rdp_transports_key_t *key = (const rdp_transports_key_t *)k;
+	uint8_t buf[1 + 4 + 16];
 
-	h = key->reliable + key->requestId;
-	for (i = 0; i < 16; i++)
-		h += key->securityCookie[i];
+	/* hash the whole key, the struct has padding */
+	buf[0] = key->reliable;
+	memcpy(buf + 1, &key->requestId, 4);
+	memcpy(buf + 5, key->securityCookie, 16);
 
-	return h;
+	return (unsigned)wmem_strong_hash(buf, sizeof(buf));
 }
 
 static gboolean
@@ -1424,16 +1431,17 @@ rdp_get_conversation_data(packet_info *pinfo)
 }
 
 static int
+dissect_rdp_fields(tvbuff_t *tvb, unsigned offset, packet_info *pinfo, proto_tree *tree, const rdp_field_info_t *fields, unsigned totlen);
+
+static int
 // NOLINTNEXTLINE(misc-no-recursion)
-dissect_rdp_fields(tvbuff_t *tvb, unsigned offset, packet_info *pinfo, proto_tree *tree, const rdp_field_info_t *fields, unsigned totlen)
+dissect_rdp_fields_impl(tvbuff_t *tvb, unsigned offset, packet_info *pinfo, proto_tree *tree, const rdp_field_info_t *fields, unsigned totlen)
 {
   const rdp_field_info_t *c;
   unsigned          len;
   unsigned          base_offset = offset;
   uint32_t          info_flags = 0;
   unsigned          encoding;
-
-  increment_dissection_depth(pinfo);
 
   for ( ; fields->pfield != NULL; fields++) {
     c = fields;
@@ -1505,8 +1513,26 @@ dissect_rdp_fields(tvbuff_t *tvb, unsigned offset, packet_info *pinfo, proto_tre
               /* XXX: err if > totlen ??          */
   }
 
-  decrement_dissection_depth(pinfo);
   return offset;
+}
+
+/* Restore the dissection depth when the fields throw an exception. */
+static int
+// NOLINTNEXTLINE(misc-no-recursion)
+dissect_rdp_fields(tvbuff_t *tvb, unsigned offset, packet_info *pinfo, proto_tree *tree, const rdp_field_info_t *fields, unsigned totlen)
+{
+  volatile int ret = 0;
+
+  increment_dissection_depth(pinfo);
+  TRY {
+    ret = dissect_rdp_fields_impl(tvb, offset, pinfo, tree, fields, totlen);
+  }
+  FINALLY {
+    decrement_dissection_depth(pinfo);
+  }
+  ENDTRY;
+
+  return ret;
 }
 
 static int
@@ -1603,7 +1629,7 @@ dissect_rdp_clientNetworkData(tvbuff_t *tvb, unsigned offset, packet_info *pinfo
     pi        = proto_tree_add_item(next_tree, hf_rdp_channelDefArray, tvb, offset, channelCount * 12, ENC_NA);
     next_tree = proto_item_add_subtree(pi, ett_rdp_channelDefArray);
 
-    if (rdp_info)
+    if (rdp_info && !PINFO_FD_VISITED(pinfo))
       rdp_info->maxChannels = MIN(channelCount, RDP_MAX_CHANNELS);
 
     for (i = 0; i < MIN(channelCount, RDP_MAX_CHANNELS); i++) {
@@ -1631,7 +1657,7 @@ dissect_rdp_clientNetworkData(tvbuff_t *tvb, unsigned offset, packet_info *pinfo
       offset = dissect_rdp_fields(tvb, offset, pinfo, channel_tree, channel_fields, 0);
     }
 
-    if (rdp_info) {
+    if (rdp_info && !PINFO_FD_VISITED(pinfo)) {
       /* value_strings are normally terminated with a {0, NULL} entry */
       rdp_info->staticChannels[i].value  = 0;
       rdp_info->staticChannels[i].strptr = NULL;
@@ -2337,27 +2363,23 @@ rdp_transport_set_udp_conversation(const packet_info *pinfo _U_, bool reliable, 
 #if 0
 		printf("%d: strange, TCP conversation was not existing when adding UDP part\n", pinfo->num);
 #endif
+		if (wmem_map_size(rdp_transport_links) >= RDP_MAX_TRANSPORT_LINKS)
+			return;
 		transport_link = wmem_new0(wmem_file_scope(), rdp_transports_link_t);
 
 		memcpy(&transport_link->key, &key, sizeof(key));
+		wmem_map_insert(rdp_transport_links, &transport_link->key, transport_link);
 	}
 
 	transport_link->udp_conversation = conv;
+	wmem_map_insert(rdp_transport_udp_links, conv, transport_link);
 }
 
-
-static gboolean
-transport_link_find_from_udp(gpointer key _U_, gpointer value, gpointer user_data)
-{
-	rdp_transports_link_t *transportLink = (rdp_transports_link_t *)value;
-
-	return (transportLink->udp_conversation == user_data);
-}
 
 conversation_t *
 rdp_find_tcp_conversation_from_udp(conversation_t *udp)
 {
-	rdp_transports_link_t *transportLink = (rdp_transports_link_t *)wmem_map_find(rdp_transport_links, transport_link_find_from_udp, udp);
+	rdp_transports_link_t *transportLink = (rdp_transports_link_t *)wmem_map_lookup(rdp_transport_udp_links, udp);
 	if (!transportLink)
 		return NULL;
 
@@ -2432,12 +2454,17 @@ dissect_rdp_MessageChannelData(tvbuff_t *tvb, packet_info *pinfo, proto_tree *tr
 
 		transport_link = (rdp_transports_link_t *)wmem_map_lookup(rdp_transport_links, &transport_key);
 		if (!transport_link) {
-			transport_link = wmem_new0(wmem_file_scope(), rdp_transports_link_t);
+			if (wmem_map_size(rdp_transport_links) >= RDP_MAX_TRANSPORT_LINKS) {
+				proto_tree_add_expert_format(tree, pinfo, &ei_rdp_too_many_links, tvb, offset, 0,
+					"More than %u MultiTransport requests, not tracking this one", RDP_MAX_TRANSPORT_LINKS);
+			} else {
+				transport_link = wmem_new0(wmem_file_scope(), rdp_transports_link_t);
 
-			memcpy(&transport_link->key, &transport_key, sizeof(transport_key));
-			transport_link->tcp_conversation = find_or_create_conversation(pinfo);
+				memcpy(&transport_link->key, &transport_key, sizeof(transport_key));
+				transport_link->tcp_conversation = find_or_create_conversation(pinfo);
 
-			wmem_map_insert(rdp_transport_links, &transport_link->key , transport_link);
+				wmem_map_insert(rdp_transport_links, &transport_link->key , transport_link);
+			}
 		}
 
 		next_tree = proto_tree_add_subtree(tree, tvb, offset, -1,
@@ -2696,7 +2723,8 @@ dissect_rdp_SendData(tvbuff_t *tvb, packet_info *pinfo, proto_tree *tree, void* 
           break;
         case ERROR_ALERT:
           /*offset =*/ dissect_rdp_fields(tvb, offset, pinfo, next_tree, error_fields, 0);
-          rdp_info->licenseAgreed = pinfo->num;
+          if (!PINFO_FD_VISITED(pinfo))
+            rdp_info->licenseAgreed = pinfo->num;
           break;
         default:
           /* Unknown msgType */
@@ -2706,7 +2734,8 @@ dissect_rdp_SendData(tvbuff_t *tvb, packet_info *pinfo, proto_tree *tree, void* 
         /*offset =*/ dissect_rdp_encrypted(tvb, offset, pinfo, next_tree, NULL);
 
         /* XXX: we assume the license is agreed in this exchange */
-        rdp_info->licenseAgreed = pinfo->num;
+        if (!PINFO_FD_VISITED(pinfo))
+          rdp_info->licenseAgreed = pinfo->num;
       }
       return tvb_captured_length(tvb);
 
@@ -3121,8 +3150,10 @@ dissect_rdp_ServerData(tvbuff_t *tvb, packet_info *pinfo, proto_tree *tree, void
         /*lcl_offset =*/ dissect_rdp_fields(tvb, lcl_offset, pinfo, next_tree, encryption_fields, 0);
       }
 
-      rdp_info->encryptionMethod = encryptionMethod;
-      rdp_info->encryptionLevel  = encryptionLevel;
+      if (!PINFO_FD_VISITED(pinfo)) {
+        rdp_info->encryptionMethod = encryptionMethod;
+        rdp_info->encryptionLevel  = encryptionLevel;
+      }
       break;
     }
 
@@ -3874,6 +3905,7 @@ static void
 init_server_conversations(void)
 {
 	rdp_transport_links = wmem_map_new(wmem_file_scope(), rdp_udp_conversation_hash, rdp_udp_conversation_equal_matched);
+	rdp_transport_udp_links = wmem_map_new(wmem_file_scope(), g_direct_hash, g_direct_equal);
 }
 
 
@@ -5581,6 +5613,7 @@ proto_register_rdp(void) {
   };
   static ei_register_info ei[] = {
      { &ei_rdp_neg_len_invalid, { "rdp.neg_len.invalid", PI_PROTOCOL, PI_ERROR, "Invalid length", EXPFILL }},
+     { &ei_rdp_too_many_links, { "rdp.too_many_links", PI_PROTOCOL, PI_WARN, "Too many MultiTransport requests", EXPFILL }},
      { &ei_rdp_not_correlation_info, { "rdp.not_correlation_info", PI_PROTOCOL, PI_ERROR, "What follows RDP Negotiation Request is not an RDP Correlation Info", EXPFILL }},
   };
   module_t *rdp_module;

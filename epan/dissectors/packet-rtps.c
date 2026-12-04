@@ -4460,6 +4460,18 @@ static uint64_t rtps_util_add_seq_number(proto_tree *tree, tvbuff_t *tvb, int of
 #define RTPS_MAX_USER_DEFINED_VISITS 50000
 static unsigned user_defined_visits_left;
 
+/* Skip count elements of a native type without dissecting them. The product
+ * is computed in 64 bits and the skip must stay inside the data, so a huge
+ * count cannot wrap the offset. */
+static int rtps_skip_native_elements(tvbuff_t *tvb, int offset, unsigned count, int element_length) {
+    uint64_t total = (uint64_t)count * (uint64_t)(unsigned)element_length;
+    if (offset < 0 || (unsigned)offset > tvb_reported_length(tvb)
+            || total > (uint64_t)tvb_reported_length(tvb) - (uint64_t)(unsigned)offset) {
+        THROW(ReportedBoundsError);
+    }
+    return offset + (int)total;
+}
+
 /* this is a recursive function. _info may or may not be NULL depending on the use iteration */
 // NOLINTNEXTLINE(misc-no-recursion)
 static int dissect_user_defined(proto_tree *tree, tvbuff_t * tvb, packet_info *pinfo, int offset, unsigned encoding, unsigned encoding_version,
@@ -4477,6 +4489,11 @@ static int dissect_user_defined(proto_tree *tree, tvbuff_t * tvb, packet_info *p
         THROW(ReportedBoundsError);
     }
     user_defined_visits_left--;
+
+    if (pinfo->dissection_depth + 16 >= prefs.gui_max_tree_depth) {
+        /* Caught in rtps_util_try_dissector(), which adds an expert info */
+        THROW(ReportedBoundsError);
+    }
 
     if (_info)  { /* first call enters here */
         info = _info;
@@ -4511,7 +4528,7 @@ static int dissect_user_defined(proto_tree *tree, tvbuff_t * tvb, packet_info *p
     if (extensibility == EXTENSIBILITY_MUTABLE) {
       rtps_util_dissect_parameter_header(tvb, &offset, encoding, &member_id, &member_length);
       offset_zero = offset;
-      if ((member_id & PID_LIST_END) == PID_LIST_END){
+      if (member_id == PID_LIST_END){
        /* If this is the end of the list, don't add a tree.
        * If we add more logic here in the future, take into account that
        * offset is incremented by 4 */
@@ -4692,7 +4709,7 @@ static int dissect_user_defined(proto_tree *tree, tvbuff_t * tvb, packet_info *p
                     NULL, name);
             } else if (array_kind_length != -1) {
                 /* Total length of the array. Nothing else to do here. */
-                offset += bound * array_kind_length;
+                offset = rtps_skip_native_elements(tvb, offset, bound, array_kind_length);
                 break;
             }
 
@@ -4716,7 +4733,7 @@ static int dissect_user_defined(proto_tree *tree, tvbuff_t * tvb, packet_info *p
                     /* If this array has elements that won't be shown and is an array of native type
                      * we can calculate the total offset and break the loop */
                     if (array_kind_length != -1) {
-                        offset += (bound - i) * array_kind_length;
+                        offset = rtps_skip_native_elements(tvb, offset, bound - i, array_kind_length);
                         break;
                     }
                 }
@@ -4765,7 +4782,7 @@ static int dissect_user_defined(proto_tree *tree, tvbuff_t * tvb, packet_info *p
             /* If it is a native type we can calculate the sequence length and finish. */
             } else if (sequence_kind_length != -1) {
                 /* Number of elements integer size + number of elements * size of the native type */
-                offset += 4 + seq_size * sequence_kind_length;
+                offset = rtps_skip_native_elements(tvb, offset + 4, seq_size, sequence_kind_length);
                 break;
             }
             offset += 4;
@@ -4788,7 +4805,7 @@ static int dissect_user_defined(proto_tree *tree, tvbuff_t * tvb, packet_info *p
                     /* If this array has elements that won't be shown and is an array of native type
                      * we can calculate the total offset and break the loop */
                     if (sequence_kind_length != -1) {
-                        offset += (seq_size - i) * sequence_kind_length;
+                        offset = rtps_skip_native_elements(tvb, offset, seq_size - i, sequence_kind_length);
                         break;
                     }
                 }
@@ -5040,7 +5057,7 @@ static int dissect_mutable_member(proto_tree *tree , tvbuff_t * tvb, packet_info
     int64_t key;
 
     rtps_util_dissect_parameter_header(tvb, &offset, encoding, &member_id, &member_length);
-    if ((member_id & PID_LIST_END) == PID_LIST_END){
+    if (member_id == PID_LIST_END){
     /* If this is the end of the list, don't add a tree.
     * If we add more logic here in the future, take into account that
     * offset is incremented by 4 */
@@ -7730,6 +7747,8 @@ static void rtps_util_add_type_element_struct(proto_tree* tree, packet_info* pin
 
 static void rtps_util_add_type_library(proto_tree *tree, packet_info * pinfo,
         tvbuff_t * tvb, int offset, const unsigned encoding, uint32_t size);
+static void rtps_util_add_type_library_elements(proto_tree *library_tree, packet_info * pinfo,
+        tvbuff_t * tvb, int offset, const unsigned encoding, uint32_t count);
 
 // NOLINTNEXTLINE(misc-no-recursion)
 static void rtps_util_add_type_element_module(proto_tree *tree, packet_info * pinfo,
@@ -7820,21 +7839,45 @@ static int rtps_util_add_type_library_element(proto_tree *tree, packet_info * pi
   return offset;
 }
 
+#define RTPS_MAX_TYPE_LIBRARY_NESTING 32
+
+/* The depth and the nesting are restored when an element throws */
+// NOLINTNEXTLINE(misc-no-recursion)
+static void rtps_util_add_type_library_elements(proto_tree *library_tree, packet_info * pinfo,
+        tvbuff_t * tvb, int offset, const unsigned encoding, uint32_t count) {
+  volatile int cur_offset = offset;
+  unsigned nesting = p_get_proto_depth(pinfo, proto_rtps);
+  p_set_proto_depth(pinfo, proto_rtps, nesting + 1);
+  increment_dissection_depth(pinfo);
+  TRY {
+    for (uint32_t i = 0; i < count; i++) {
+      cur_offset = rtps_util_add_type_library_element(library_tree, pinfo, tvb,
+              cur_offset, encoding);
+    }
+  }
+  FINALLY {
+    decrement_dissection_depth(pinfo);
+    p_set_proto_depth(pinfo, proto_rtps, nesting);
+  }
+  ENDTRY;
+}
+
 // NOLINTNEXTLINE(misc-no-recursion)
 static void rtps_util_add_type_library(proto_tree *tree, packet_info * pinfo,
         tvbuff_t * tvb, int offset, const unsigned encoding, uint32_t size) {
   proto_tree * library_tree;
-  uint32_t long_number, i;
+  uint32_t long_number;
   long_number = tvb_get_uint32(tvb, offset, encoding);
   library_tree = proto_tree_add_subtree_format(tree, tvb, offset, size,
                     ett_rtps_type_library, NULL, "Type Library (%d elements)", long_number);
   offset += 4;
-  increment_dissection_depth(pinfo);
-  for (i = 0; i < long_number; i++) {
-      offset = rtps_util_add_type_library_element(library_tree, pinfo, tvb,
-              offset, encoding);
+  /* Each module level adds several tree levels, so bound the nesting itself */
+  if (p_get_proto_depth(pinfo, proto_rtps) >= RTPS_MAX_TYPE_LIBRARY_NESTING ||
+      pinfo->dissection_depth + 16 >= prefs.gui_max_tree_depth) {
+    proto_tree_add_expert(library_tree, pinfo, &ei_rtps_typecode_too_deep, tvb, offset, 0);
+    return;
   }
-  decrement_dissection_depth(pinfo);
+  rtps_util_add_type_library_elements(library_tree, pinfo, tvb, offset, encoding, long_number);
 }
 
 static void rtps_util_add_typeobject(proto_tree *tree, packet_info * pinfo,
@@ -9868,7 +9911,7 @@ static void rtps_add_zlib_compressed_typeobject(proto_tree *tree, packet_info * 
   tvbuff_t *compressed_type_object_subset;
   proto_tree *decompressed_type_object_subtree;
 
-  compressed_type_object_subset = tvb_new_subset_length(tvb, offset, decompressed_size);
+  compressed_type_object_subset = tvb_new_subset_length(tvb, offset, compressed_size);
   decompressed_data_child_tvb = tvb_child_uncompress_zlib(tvb, compressed_type_object_subset, 0, compressed_size);
   if (decompressed_data_child_tvb) {
     decompressed_type_object_subtree = proto_tree_add_subtree(tree, decompressed_data_child_tvb,
@@ -10186,7 +10229,11 @@ static int rtps_util_add_fragment_number_set(proto_tree *tree, packet_info *pinf
   return offset;
 }
 
-static void rtps_util_insert_type_mapping_in_registry(packet_info *pinfo, type_mapping *type_mapping_object) {
+/* The mapping being built lives in the packet pool. When it is complete it is
+ * copied into file scope and *type_mapping_ref is redirected to the registered
+ * copy, so parameters that follow still update it. */
+static void rtps_util_insert_type_mapping_in_registry(packet_info *pinfo, type_mapping **type_mapping_ref) {
+  type_mapping *type_mapping_object = *type_mapping_ref;
   if (type_mapping_object) {
     if ((type_mapping_object->fields_visited & TOPIC_INFO_ALL_SET) == TOPIC_INFO_ALL_SET &&
               type_mapping_object->guid.fields_present == GUID_HAS_ALL &&
@@ -10194,6 +10241,9 @@ static void rtps_util_insert_type_mapping_in_registry(packet_info *pinfo, type_m
         if (((type_mapping_object->guid.entity_id & 0x02) == 0x02) || ((type_mapping_object->guid.entity_id & 0x04) == 0x04)){
           /* If it is an application defined writer matches 0x02. Matches 0x04 if it is an application defined reader */
           type_mapping_object->dcps_publication_frame_number = pinfo->num;
+          type_mapping_object = wmem_new(wmem_file_scope(), type_mapping);
+          *type_mapping_object = **type_mapping_ref;
+          *type_mapping_ref = type_mapping_object;
           wmem_map_insert(registry, &(type_mapping_object->guid), type_mapping_object);
         }
     }
@@ -10245,11 +10295,8 @@ static unsigned hash_by_participant_guid(const void *key) {
 }
 
 static unsigned hash_by_guid(const void *key) {
-  const endpoint_guid * guid = (const endpoint_guid *) key;
-  if ((guid->fields_present & GUID_HAS_APP_ID) != GUID_HAS_APP_ID)
-    return 0xFFFFFFFF; /* If the app_id is not present, we cannot calculate a hash, so we return a constant value to put all these entries in the same bucket */
-
-  return g_int_hash(&(guid->app_id));
+  /* compare_by_guid() compares the whole structure, so hash all of it */
+  return wmem_strong_hash((const uint8_t *)key, sizeof(endpoint_guid));
 }
 
 static gboolean compare_by_guid(const void *guid_a, const void *guid_b) {
@@ -10511,6 +10558,7 @@ static bool rtps_util_try_dissector(proto_tree *tree,
            * data cannot cause reads past the data region. */
           tvbuff_t *payload_tvb = tvb_new_subset_length(tvb, offset, payload_size);
           proto_item_append_text(tree, " (TypeId: 0x%016" PRIx64 ")", info->type_id);
+          unsigned saved_depth = pinfo->dissection_depth;
           user_defined_visits_left = RTPS_MAX_USER_DEFINED_VISITS;
           TRY {
             dissect_user_defined(tree, payload_tvb, pinfo, 0, encoding, encoding_version, info,
@@ -10518,6 +10566,8 @@ static bool rtps_util_try_dissector(proto_tree *tree,
                 0 /* flags */, 0 /* member_id */, true);
           }
           CATCH_NONFATAL_ERRORS {
+            /* dissect_user_defined() does not restore the depth when it throws */
+            pinfo->dissection_depth = saved_depth;
             /* Payload could not be decoded, e.g. encrypted topic data */
             expert_add_info(pinfo, tree,
                 &ei_rtps_user_data_dissection_error);
@@ -10927,7 +10977,7 @@ static bool dissect_parameter_sequence_rti_dds(proto_tree *rtps_parameter_tree, 
         case RTI_OSAPI_COMPRESSION_CLASS_ID_ZLIB: {
           /* + 12 Because First 4 bytes of the sequence are the number of elements in the sequence */
           proto_tree_add_item(rtps_parameter_tree, hf_rtps_compressed_serialized_type_object, tvb, offset + 12, param_length - 8, encoding);
-          compressed_type_object_subset = tvb_new_subset_length(tvb, offset + 12, decompressed_size);
+          compressed_type_object_subset = tvb_new_subset_length(tvb, offset + 12, compressed_size);
           rtps_add_zlib_compressed_typeobject(rtps_parameter_tree, pinfo, compressed_type_object_subset,
             0, encoding, compressed_size, decompressed_size, type_mapping_object);
           break;
@@ -13238,7 +13288,7 @@ static int dissect_parameter_sequence(proto_tree *tree, packet_info *pinfo, tvbu
      * bits in fields_visited, and type_id and the names are only set
      * when discovery carries them.
      */
-    type_mapping_object = wmem_new0(wmem_file_scope(), type_mapping);
+    type_mapping_object = wmem_new0(pinfo->pool, type_mapping);
   }
 
   rtps_parameter_sequence_tree = proto_tree_add_subtree_format(tree, tvb, offset, size,
@@ -13262,7 +13312,7 @@ static int dissect_parameter_sequence(proto_tree *tree, packet_info *pinfo, tvbu
     param_length_length = 2;
     parameter = tvb_get_uint16(tvb, offset, encoding);
     param_length = tvb_get_uint16(tvb, offset+2, encoding);
-    if ((parameter & PID_EXTENDED) == PID_EXTENDED) {
+    if (parameter == PID_EXTENDED) {
       offset += 4;
       /* get extended member id and length */
       parameter = tvb_get_uint32(tvb, offset, encoding);
@@ -13396,7 +13446,7 @@ static int dissect_parameter_sequence(proto_tree *tree, packet_info *pinfo, tvbu
                 offset, param_length, ENC_NA);
     }
 
-    rtps_util_insert_type_mapping_in_registry(pinfo, type_mapping_object);
+    rtps_util_insert_type_mapping_in_registry(pinfo, &type_mapping_object);
     offset += param_length;
   }
   return offset;
@@ -13567,7 +13617,7 @@ static void dissect_parameterized_serialized_data(proto_tree *tree, tvbuff_t *tv
     uint32_t member_id = tvb_get_uint16(tvb, offset, encoding);
     uint32_t member_length = tvb_get_uint16(tvb, offset + 2, encoding);
 
-    if ((member_id & PID_EXTENDED) == PID_EXTENDED) {
+    if (member_id == PID_EXTENDED) {
       /* Extended 12-byte header:
        * [0..1]: PID_EXTENDED
        * [2..3]: length of extended payload in bytes (should be 8 for [ext_id(4) + ext_len(4)])
@@ -13582,7 +13632,7 @@ static void dissect_parameterized_serialized_data(proto_tree *tree, tvbuff_t *tv
       proto_tree_add_item(member_tree, hf_rtps_pl_cdr_member_length_ext, tvb, offset+8, 4, encoding);
       offset += 12;
       deserialized_size += 12;
-    } else if ((member_id & PID_LIST_END) == PID_LIST_END){
+    } else if (member_id == PID_LIST_END){
       /* If this is the end of the list, don't add a tree.
        * If we add more logic here in the future, take into account that
        * offset is incremented by 4 */
@@ -14008,14 +14058,14 @@ static void dissect_serialized_data(proto_tree *tree, packet_info *pinfo, tvbuff
           if (guid != NULL && (guid->entity_id == ENTITYID_TL_SVC_REQ_WRITER ||
               guid->entity_id == ENTITYID_TL_SVC_REQ_SECURE_WRITER)) {
             rtps_util_dissect_type_lookup_request(dissected_data_holder_tree,
-              pinfo, tvb, offset, encapsulation_id);
+              pinfo, data_holder_tvb, offset, encapsulation_id);
           } else if (guid != NULL && (guid->entity_id == ENTITYID_TL_SVC_REPLY_WRITER ||
               guid->entity_id == ENTITYID_TL_SVC_REPLY_SECURE_WRITER)) {
             rtps_util_dissect_type_lookup_reply(dissected_data_holder_tree,
-              pinfo, tvb, offset, encapsulation_id);
+              pinfo, data_holder_tvb, offset, encapsulation_id);
           } else {
             proto_tree_add_item(dissected_data_holder_tree,
-              hf_rtps_data_serialize_data, tvb, offset, size, ENC_NA);
+              hf_rtps_data_serialize_data, data_holder_tvb, offset, size, ENC_NA);
           }
           break;
         case ENCAPSULATION_D_CDR2_LE:
@@ -14026,12 +14076,12 @@ static void dissect_serialized_data(proto_tree *tree, packet_info *pinfo, tvbuff
              * are appendable, there will be a dheader for each one if we are
              * using delimited CDR2
              */
-            offset = rtps_util_add_xcdr2_delimited_header(dissected_data_holder_tree, tvb, offset);
-            offset = rtps_util_add_xcdr2_delimited_header(dissected_data_holder_tree, tvb, offset);
-            offset = rtps_util_add_xcdr2_delimited_header(dissected_data_holder_tree, tvb, offset);
-            offset = rtps_util_add_xcdr2_delimited_header(dissected_data_holder_tree, tvb, offset);
+            offset = rtps_util_add_xcdr2_delimited_header(dissected_data_holder_tree, data_holder_tvb, offset);
+            offset = rtps_util_add_xcdr2_delimited_header(dissected_data_holder_tree, data_holder_tvb, offset);
+            offset = rtps_util_add_xcdr2_delimited_header(dissected_data_holder_tree, data_holder_tvb, offset);
+            offset = rtps_util_add_xcdr2_delimited_header(dissected_data_holder_tree, data_holder_tvb, offset);
             rtps_util_dissect_type_lookup_request(dissected_data_holder_tree,
-              pinfo, tvb, offset, encapsulation_id);
+              pinfo, data_holder_tvb, offset, encapsulation_id);
           } else if (guid != NULL && (guid->entity_id == ENTITYID_TL_SVC_REPLY_WRITER ||
               guid->entity_id == ENTITYID_TL_SVC_REPLY_SECURE_WRITER)) {
             /*
@@ -14039,15 +14089,15 @@ static void dissect_serialized_data(proto_tree *tree, packet_info *pinfo, tvbuff
              * are appendable, there will be a dheader for each one if we are
              * using delimited CDR2
              */
-            offset = rtps_util_add_xcdr2_delimited_header(dissected_data_holder_tree, tvb, offset);
-            offset = rtps_util_add_xcdr2_delimited_header(dissected_data_holder_tree, tvb, offset);
-            offset = rtps_util_add_xcdr2_delimited_header(dissected_data_holder_tree, tvb, offset);
-            offset = rtps_util_add_xcdr2_delimited_header(dissected_data_holder_tree, tvb, offset);
+            offset = rtps_util_add_xcdr2_delimited_header(dissected_data_holder_tree, data_holder_tvb, offset);
+            offset = rtps_util_add_xcdr2_delimited_header(dissected_data_holder_tree, data_holder_tvb, offset);
+            offset = rtps_util_add_xcdr2_delimited_header(dissected_data_holder_tree, data_holder_tvb, offset);
+            offset = rtps_util_add_xcdr2_delimited_header(dissected_data_holder_tree, data_holder_tvb, offset);
             rtps_util_dissect_type_lookup_reply(dissected_data_holder_tree,
-              pinfo, tvb, offset, encapsulation_id);
+              pinfo, data_holder_tvb, offset, encapsulation_id);
           } else {
             proto_tree_add_item(dissected_data_holder_tree,
-              hf_rtps_data_serialize_data, tvb, offset, size, ENC_NA);
+              hf_rtps_data_serialize_data, data_holder_tvb, offset, size, ENC_NA);
           }
           break;
         default:
@@ -14780,10 +14830,25 @@ static void dissect_HEADER_EXTENSION(tvbuff_t* tvb, packet_info* pinfo, uint8_t 
     if (enable_rtps_crc_check && is_crc_supported) {
       char* tvb_zero_checksum = NULL;
       rtps_tvb_field *rtps_root = NULL;
+      unsigned checksum_pos = 0;
+      bool checksum_in_root = false;
 
-      checksum_flags = PROTO_CHECKSUM_VERIFY;
       rtps_root = (rtps_tvb_field*)p_get_proto_data(pinfo->pool, pinfo, proto_rtps, RTPS_ROOT_MESSAGE_KEY);
-      if (rtps_root != NULL) {
+      if (rtps_root != NULL && rtps_root->tvb_offset >= 0 && rtps_root->tvb_len > 0 &&
+          tvb_get_ds_tvb(tvb) == tvb_get_ds_tvb(rtps_root->tvb)) {
+        /* Position of the checksum inside the RTPS message. This tvb is a
+         * submessage subset, and may belong to another frame when it comes
+         * through RTPS-PROC, so the verification is only done when it lies
+         * inside the root message. */
+        unsigned root_start = tvb_raw_offset(rtps_root->tvb) + (unsigned)rtps_root->tvb_offset;
+        unsigned he_start = tvb_raw_offset(tvb) + offsetToHeaderExtensionData;
+        if (he_start >= root_start) {
+          checksum_pos = he_start - root_start + offset;
+          checksum_in_root = (uint64_t)checksum_pos + (unsigned)checksum_len <= (unsigned)rtps_root->tvb_len;
+        }
+      }
+      if (checksum_in_root) {
+        checksum_flags = PROTO_CHECKSUM_VERIFY;
         /* The checksum in the wire is the checksum of the RTPS message with the
          * checksum field set to 0. To calculate the checksum of the RTPS message
          * we need to set those bytes to 0 in a separate buffer.
@@ -14791,7 +14856,7 @@ static void dissect_HEADER_EXTENSION(tvbuff_t* tvb, packet_info* pinfo, uint8_t 
         tvb_zero_checksum = tvb_memdup(pinfo->pool, rtps_root->tvb, rtps_root->tvb_offset, rtps_root->tvb_len);
 
         /* Set checksum bytes to 0 */
-        memset(tvb_zero_checksum + offsetToHeaderExtensionData + offset, 0, checksum_len);
+        memset(tvb_zero_checksum + checksum_pos, 0, checksum_len);
         switch (checksum_type) {
           case RTPS_HE_CHECKSUM_CRC32:
             /* Checksum is always big endian */
@@ -16334,14 +16399,16 @@ static void dissect_RTPS_DATA(tvbuff_t *tvb, packet_info *pinfo, uint8_t flags,
 static void dissect_RTPS_DATA_SESSION(tvbuff_t* tvb, packet_info* pinfo, uint8_t flags,
   unsigned encoding, int octets_to_next_header, proto_tree* tree,
   uint16_t vendor_id, endpoint_guid* guid) {
-    bool is_data_session_intermediate = false;
+    /* The flag is looked up through the proto data key after this function
+     * returns (append_submessage_col_info()), so it is not a stack variable. */
+    bool *is_data_session_intermediate = wmem_new0(pinfo->pool, bool);
     proto_item* ti = NULL;
     unsigned offset = 0;
 
-    p_set_proto_data(pinfo->pool, pinfo, proto_rtps, RTPS_DATA_SESSION_FINAL_PROTODATA_KEY, &is_data_session_intermediate);
+    p_set_proto_data(pinfo->pool, pinfo, proto_rtps, RTPS_DATA_SESSION_FINAL_PROTODATA_KEY, is_data_session_intermediate);
     dissect_RTPS_DATA(tvb, pinfo, flags, encoding, octets_to_next_header,
       tree, vendor_id, true, guid);
-    ti = proto_tree_add_boolean(tree, hf_rtps_data_session_intermediate, tvb, offset, 0, is_data_session_intermediate);
+    ti = proto_tree_add_boolean(tree, hf_rtps_data_session_intermediate, tvb, offset, 0, *is_data_session_intermediate);
     proto_item_set_generated(ti);
 }
 
@@ -16425,7 +16492,7 @@ static void dissect_RTPS_DATA_FRAG_kind(tvbuff_t *tvb, packet_info *pinfo, uint8
    */
   unsigned offset = 0;
   int min_len;
-  uint64_t sample_seq_number = 0;
+  uint32_t reassembly_id = 0;
   uint32_t frag_number = 0, frag_size = 0, sample_size = 0, num_frags = 0;
   uint32_t wid;                  /* Writer EntityID */
   bool from_builtin_writer;
@@ -16480,6 +16547,16 @@ static void dissect_RTPS_DATA_FRAG_kind(tvbuff_t *tvb, packet_info *pinfo, uint8
     encoding, "writerSeqNumber", hf_rtps_sm_seq_number);
   coherent_set_entity_info_object.guid = *guid;
   offset += 8;
+
+  /* Fragments of one sample share the writer and its sequence number. The
+   * reassembly table only looks at the addresses and this id, so mix the
+   * writer's GUID and the sequence number into it. */
+  {
+    uint32_t id_parts[6] = { guid->host_id, guid->app_id, guid->instance_id, guid->entity_id,
+      (uint32_t)(coherent_set_entity_info_object.writer_seq_number >> 32),
+      (uint32_t)coherent_set_entity_info_object.writer_seq_number };
+    reassembly_id = wmem_strong_hash((const uint8_t *)id_parts, sizeof(id_parts));
+  }
 
   /* virtual Sequence Number (Only in RTPS_DATA_FRAG_SESSION)*/
   if (is_session) {
@@ -16544,7 +16621,7 @@ static void dissect_RTPS_DATA_FRAG_kind(tvbuff_t *tvb, packet_info *pinfo, uint8
         pinfo->fragmented = true;
         frag_msg = fragment_add_check(&rtps_reassembly_table,
             tvb, offset + (frag_index_in_submessage * frag_size), pinfo,
-            (uint32_t)sample_seq_number, /* ID for fragments belonging together */
+            reassembly_id, /* ID for fragments belonging together */
             (void *)guid, /* make sure only fragments from the same writer are considered for reassembly */
             fragment_offset, /* fragment offset */
             this_frag_size, /* fragment length */
@@ -17085,7 +17162,8 @@ static void dissect_INFO_TS(tvbuff_t *tvb, packet_info *pinfo, uint8_t flags,
 /* *                           I N F O _ S R C                           * */
 /* *********************************************************************** */
 static void dissect_INFO_SRC(tvbuff_t *tvb, packet_info *pinfo, uint8_t flags,
-                const unsigned encoding, int octets_to_next_header, proto_tree *tree, uint16_t rtps_version) {
+                const unsigned encoding, int octets_to_next_header, proto_tree *tree, uint16_t rtps_version,
+                endpoint_guid *guid) {
   /* RTPS 1.0/1.1:
    * 0...2...........7...............15.............23...............31
    * +-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+
@@ -17162,6 +17240,12 @@ static void dissect_INFO_SRC(tvbuff_t *tvb, packet_info *pinfo, uint8_t flags,
   } else {
       rtps_util_add_guid_prefix_v2(tree, tvb, offset, hf_rtps_guid_prefix_src,
           hf_rtps_host_id, hf_rtps_app_id, hf_rtps_sm_instance_id, hf_rtps_guid_prefix);
+      /* The submessages that follow come from this participant */
+      if (guid != NULL) {
+        guid->host_id = tvb_get_ntohl(tvb, offset);
+        guid->app_id = tvb_get_ntohl(tvb, offset + 4);
+        guid->instance_id = tvb_get_ntohl(tvb, offset + 8);
+      }
   }
 }
 
@@ -17760,7 +17844,7 @@ static void dissect_SECURE_PREFIX(tvbuff_t *tvb, packet_info *pinfo _U_,
   offset += 3;
 
   algorithm_offset = offset;
-  proto_tree_add_item(sec_data_header_tree, hf_rtps_secure_dataheader_transformation_kind, tvb,
+  transformation_kind_item = proto_tree_add_item(sec_data_header_tree, hf_rtps_secure_dataheader_transformation_kind, tvb,
           offset, 1, ENC_BIG_ENDIAN);
 
   offset += 1;
@@ -18215,7 +18299,7 @@ static bool dissect_rtps_submessage_v1(tvbuff_t *tvb, packet_info *pinfo, uint8_
       break;
 
     case SUBMESSAGE_INFO_SRC:
-      dissect_INFO_SRC(tvb, pinfo, flags, encoding, octets_to_next_header, rtps_submessage_tree, version);
+      dissect_INFO_SRC(tvb, pinfo, flags, encoding, octets_to_next_header, rtps_submessage_tree, version, guid);
       break;
 
     case SUBMESSAGE_INFO_REPLY_IP4:

@@ -64,6 +64,7 @@
 #include <wsutil/utf8_entities.h>
 #include <wsutil/str_util.h>
 #include <wsutil/ws_roundup.h>
+#include <wsutil/pint.h>
 
 #include "packet-sctp.h"
 
@@ -407,6 +408,7 @@ static expert_field ei_sctp_nr_sack_chunk_number_tsns_nr_gap_acked_100;
 static expert_field ei_sctp_sack_chunk_gap_block_out_of_order;
 static expert_field ei_sctp_chunk_length_bad;
 static expert_field ei_sctp_too_many_fragments;
+static expert_field ei_sctp_too_many_ack_lookups;
 static expert_field ei_sctp_tsn_retransmitted;
 static expert_field ei_sctp_sack_chunk_gap_block_malformed;
 static expert_field ei_sctp_sack_chunk_number_tsns_gap_acked_100;
@@ -622,8 +624,13 @@ sctp_assoc_half_hash(const void *key)
 {
   const assoc_info_t *k = (const assoc_info_t *)key;
 
-  /* Add the ports so that the hash is the same regardless of direction */
-  return g_direct_hash(GUINT_TO_POINTER(k->sport + k->dport));
+  /* Order the ports so that the hash is the same regardless of direction,
+   * but still tells different port pairs apart. The vtags and addresses
+   * cannot be hashed: a zero (unknown) vtag matches any other. */
+  uint32_t low = MIN(k->sport, k->dport);
+  uint32_t high = MAX(k->sport, k->dport);
+
+  return g_direct_hash(GUINT_TO_POINTER((low << 16) | high));
 }
 
 static unsigned
@@ -789,31 +796,33 @@ find_assoc_index(assoc_info_t* tmpinfo, packet_info *pinfo)
       ws_info("association not found on second pass");
     }
   } else {
+    const bool update = !PINFO_FD_VISITED(pinfo);
     inf.assoc_index = info->assoc_index;
-    /* Now figure out why we matched and fill in new information. */
-    if (info->sport == tmpinfo->dport &&
+    /* Now figure out why we matched and fill in new information. The
+     * tables are only updated on the first pass. */
+    if (info->sport == tmpinfo->sport &&
         sctp_vtag_match(info->verification_tag1, tmpinfo->verification_tag1) &&
         sctp_vtag_match(info->verification_tag2, tmpinfo->verification_tag2)) {
       /* We already checked the addresses if needed when looking up in the map. */
-      if (info->verification_tag1 == 0) {
+      if (update && info->verification_tag1 == 0) {
         info->verification_tag1 = tmpinfo->verification_tag1;
       }
-      if (info->verification_tag2 == 0) {
+      if (update && info->verification_tag2 == 0) {
         info->verification_tag2 = tmpinfo->verification_tag2;
       }
     } else if (sctp_vtag_match(info->verification_tag1, tmpinfo->verification_tag2) &&
         sctp_vtag_match(info->verification_tag2, tmpinfo->verification_tag1)) {
       /* We already checked the addresses if needed when looking up in the map. */
       inf.direction = 2;
-      if (info->verification_tag1 == 0) {
+      if (update && info->verification_tag1 == 0) {
         info->verification_tag1 = tmpinfo->verification_tag2;
       }
-      if (info->verification_tag2 == 0) {
+      if (update && info->verification_tag2 == 0) {
         info->verification_tag2 = tmpinfo->verification_tag1;
       }
     }
-    if (info->verification_tag1 != 0 && info->verification_tag2 != 0) {
-      DISSECTOR_ASSERT(wmem_map_remove(assoc_info_half_map, info) != NULL);
+    if (update && info->verification_tag1 != 0 && info->verification_tag2 != 0) {
+      wmem_map_remove(assoc_info_half_map, info);
       wmem_map_insert(assoc_info_map, info, info);
       info = sctp_assoc_reverse(wmem_file_scope(), info);
       wmem_map_insert(assoc_info_map, info, info);
@@ -1174,6 +1183,11 @@ get_half_assoc(packet_info *pinfo, uint32_t spt, uint32_t dpt, uint32_t vtag)
     wmem_tree_insert32_array(dirs_by_ptvtag, k, ha);
   }
 
+  /* The pairing is state that is built on the first pass only; later
+   * passes must see the same halves as the first one did. */
+  if (PINFO_FD_VISITED(pinfo))
+    return ha;
+
   /* at this point we have an unmatched half, look for its other half using the ports and IP address */
   k = make_address_key(pinfo->pool, dpt, spt, &(pinfo->dst));
 
@@ -1434,6 +1448,24 @@ sctp_ack(packet_info *pinfo, tvbuff_t *tvb,  proto_tree *acks_tree,
        } */
 }
 
+/* Upper bounds on the work one SCTP packet can cause in the ack tracking:
+ * TSN lookups when acks are first recorded, and entries of the per-frame
+ * ack list visited while displaying them. */
+#define SCTP_MAX_ACK_LOOKUPS 65536
+#define SCTP_MAX_ACK_WALK    (1u << 20)
+static unsigned sctp_ack_lookups_left;
+static unsigned sctp_ack_walk_left;
+static bool sctp_ack_budget_reported;
+
+static void
+sctp_ack_budget_exhausted(packet_info *pinfo, proto_tree *acks_tree)
+{
+  if (!sctp_ack_budget_reported) {
+    sctp_ack_budget_reported = true;
+    expert_add_info(pinfo, acks_tree, &ei_sctp_too_many_ack_lookups);
+  }
+}
+
 #define RELTSNACK(tsn) (((tsn) < h->peer->first_tsn) ? ((tsn) + (0xffffffff - (h->peer->first_tsn)) + 1) : ((tsn) - h->peer->first_tsn))
 static void
 sctp_ack_block(packet_info *pinfo, sctp_half_assoc_t *h, tvbuff_t *tvb,
@@ -1461,26 +1493,41 @@ sctp_ack_block(packet_info *pinfo, sctp_half_assoc_t *h, tvbuff_t *tvb,
   }
 
 
-  if ((t = (sctp_tsn_t *)wmem_tree_lookup32(h->peer->tsn_acks, framenum))) {
-    for(;t;t = t->next) {
-      uint32_t tsn = t->tsn;
+  if (PINFO_FD_VISITED(pinfo)) {
+    /* The acks were recorded on the first pass; display the ones in range. */
+    if ((t = (sctp_tsn_t *)wmem_tree_lookup32(h->peer->tsn_acks, framenum))) {
+      for(;t;t = t->next) {
+        uint32_t tsn = t->tsn;
 
-      tsn -= h->peer->first_tsn;
+        if (sctp_ack_walk_left == 0) {
+          sctp_ack_budget_exhausted(pinfo, acks_tree);
+          break;
+        }
+        sctp_ack_walk_left--;
 
-      if (t->ack.framenum == framenum && ( (!tsn_start_ptr) || rel_start <= tsn) && tsn <= rel_end)
-        ack_tree(t, acks_tree, tvb, pinfo);
+        tsn -= h->peer->first_tsn;
+
+        if (t->ack.framenum == framenum && ( (!tsn_start_ptr) || rel_start <= tsn) && tsn <= rel_end)
+          ack_tree(t, acks_tree, tvb, pinfo);
+      }
     }
 
     return;
   }
 
-  if (PINFO_FD_VISITED(pinfo) || rel_end < rel_start || rel_end - rel_start > 0xffff0000 ) return;
+  if (rel_end < rel_start || rel_end - rel_start > 0xffff0000 ) return;
 
   if (! tsn_start_ptr )
     h->peer->cumm_ack = rel_end + 1;
 
   if (rel_start <= rel_end && rel_end - rel_start < 5000 ) {
     uint32_t rel_tsn, i;
+    if (rel_end - rel_start + 1 > sctp_ack_lookups_left) {
+      sctp_ack_lookups_left = 0;
+      sctp_ack_budget_exhausted(pinfo, acks_tree);
+      return;
+    }
+    sctp_ack_lookups_left -= rel_end - rel_start + 1;
     for (i=0; i <= rel_end-rel_start; i++) {
       rel_tsn = (uint32_t) (i+rel_start);
       sctp_ack(pinfo, tvb,  acks_tree, h, rel_tsn);
@@ -2922,21 +2969,47 @@ frag_hash(const void *k)
 {
   const frag_key *key = (const frag_key *) k;
 
-  return key->sport ^ key->dport ^ key->verification_tag ^
-         key->stream_id ^ key->stream_seq_num ^ key->u_bit;
+  uint8_t buf[2 + 2 + 4 + 2 + 4 + 1];
+
+  /* Hash every field that frag_equal() compares; XORing them lets an
+   * attacker pick many keys with one hash value. */
+  phtonu16(buf, key->sport);
+  phtonu16(buf + 2, key->dport);
+  phtonu32(buf + 4, key->verification_tag);
+  phtonu16(buf + 8, key->stream_id);
+  phtonu32(buf + 10, key->stream_seq_num);
+  buf[14] = key->u_bit;
+
+  return wmem_strong_hash(buf, sizeof(buf));
 }
 
 
-/* Upper bound on the fragments stored for one message; every new fragment
- * costs a walk over the list of the message. */
+/* Upper bound on the fragments waiting for reassembly for one message key;
+ * every new fragment costs a walk over the list of the message. Fragments
+ * whose data was used for a reassembled message no longer count. */
 #define SCTP_MAX_FRAGMENTS_PER_MSG 1024
+/* Upper bound on all fragments, reassembled or not, kept for one message
+ * key: the fragments stay in the list, because later passes show them. */
+#define SCTP_MAX_FRAGMENTS_TOTAL_PER_MSG 16384
 
 /* sctp_frag_msg with a fragment counter. The base structure must be first so
  * that the message can be freed through a sctp_frag_msg pointer. */
 typedef struct _sctp_frag_msg_ext {
   sctp_frag_msg msg;
-  unsigned nfrags;
+  unsigned nfrags;      /* fragments that still hold data */
+  unsigned total_frags; /* all fragments in the list */
 } sctp_frag_msg_ext;
+
+/* Release the data of a fragment used for a reassembled message */
+static void
+release_fragment_data(sctp_frag_msg *msg, sctp_fragment *frag)
+{
+  if (frag->data) {
+    g_free(frag->data);
+    frag->data = NULL;
+    ((sctp_frag_msg_ext *)msg)->nfrags--;
+  }
+}
 
 static void
 frag_free_msgs(sctp_frag_msg *msg)
@@ -3043,6 +3116,7 @@ add_fragment(tvbuff_t *tvb, packet_info *pinfo, proto_tree *tree, uint32_t tsn,
   if (!msg) {
     sctp_frag_msg_ext *msg_ext = g_new(sctp_frag_msg_ext, 1);
     msg_ext->nfrags = 0;
+    msg_ext->total_frags = 0;
     msg = &msg_ext->msg;
     msg->begins = NULL;
     msg->ends = NULL;
@@ -3101,12 +3175,14 @@ add_fragment(tvbuff_t *tvb, packet_info *pinfo, proto_tree *tree, uint32_t tsn,
     return NULL;
 
   /* Bound the work done for one message */
-  if (((sctp_frag_msg_ext *)msg)->nfrags >= SCTP_MAX_FRAGMENTS_PER_MSG) {
+  if (((sctp_frag_msg_ext *)msg)->nfrags >= SCTP_MAX_FRAGMENTS_PER_MSG ||
+      ((sctp_frag_msg_ext *)msg)->total_frags >= SCTP_MAX_FRAGMENTS_TOTAL_PER_MSG) {
     col_append_str(pinfo->cinfo, COL_INFO, "(Too many message fragments) ");
     expert_add_info(pinfo, tree, &ei_sctp_too_many_fragments);
     return NULL;
   }
   ((sctp_frag_msg_ext *)msg)->nfrags++;
+  ((sctp_frag_msg_ext *)msg)->total_frags++;
 
   /* create new fragment */
   fragment = g_new(sctp_fragment, 1);
@@ -3428,8 +3504,7 @@ fragment_reassembly(tvbuff_t *tvb, sctp_fragment *fragment,
       fragment_checked_memcpy(message, frag_i, &offset);
 
       /* release fragment data */
-      g_free(frag_i->data);
-      frag_i->data = NULL;
+      release_fragment_data(msg, frag_i);
     }
 
     for (frag_i = msg->fragments;
@@ -3439,8 +3514,7 @@ fragment_reassembly(tvbuff_t *tvb, sctp_fragment *fragment,
       fragment_checked_memcpy(message, frag_i, &offset);
 
       /* release fragment data */
-      g_free(frag_i->data);
-      frag_i->data = NULL;
+      release_fragment_data(msg, frag_i);
     }
 
   } else {
@@ -3451,8 +3525,7 @@ fragment_reassembly(tvbuff_t *tvb, sctp_fragment *fragment,
       fragment_checked_memcpy(message, frag_i, &offset);
 
       /* release fragment data */
-      g_free(frag_i->data);
-      frag_i->data = NULL;
+      release_fragment_data(msg, frag_i);
     }
   }
 
@@ -3618,6 +3691,35 @@ export_sctp_data_chunk(packet_info *pinfo, tvbuff_t *tvb, uint32_t payload_proto
   tap_queue_packet(exported_pdu_tap, pinfo, exp_pdu_data);
 }
 
+/* Dissect a payload, showing an exception from the upper layer on the
+ * chunk instead of dropping the rest of the packet. The upper layer may
+ * leave the dissection depth raised when it throws, so restore it. */
+static bool
+dissect_payload_catch(tvbuff_t *payload_tvb, packet_info *pinfo, proto_tree *tree, uint32_t ppi)
+{
+  volatile bool retval = false;
+  const unsigned saved_depth = pinfo->dissection_depth;
+
+  TRY {
+    retval = dissect_payload(payload_tvb, pinfo, tree, ppi);
+  }
+  CATCH_NONFATAL_ERRORS {
+    pinfo->dissection_depth = saved_depth;
+    /*
+     * Somebody threw an exception that means that there was a problem
+     * dissecting the payload; that means that a dissector was found,
+     * so we don't need to dissect the payload as data or update the
+     * protocol or info columns.
+     *
+     * Just show the exception and then continue dissecting chunks.
+     */
+    show_exception(payload_tvb, pinfo, tree, EXCEPT_CODE, GET_MESSAGE);
+  }
+  ENDTRY;
+
+  return retval;
+}
+
 static bool
 dissect_fragmented_payload(tvbuff_t *payload_tvb, packet_info *pinfo, proto_tree *tree,
                            proto_tree *chunk_tree, uint32_t tsn, uint32_t ppi, uint16_t stream_id,
@@ -3644,7 +3746,7 @@ dissect_fragmented_payload(tvbuff_t *payload_tvb, packet_info *pinfo, proto_tree
     bool retval;
     wmem_list_frame_t *cur = wmem_list_tail(pinfo->layers);
 
-    retval = dissect_payload(new_tvb, pinfo, tree, ppi);
+    retval = dissect_payload_catch(new_tvb, pinfo, tree, ppi);
     export_sctp_data_chunk(pinfo, new_tvb, ppi, wmem_list_frame_next(cur));
     return retval;
   }
@@ -3847,24 +3949,10 @@ dissect_data_chunk(tvbuff_t *chunk_tvb,
   if (call_subdissector) {
     /* This isn't a fragment or reassembly is off and it's the first fragment */
 
-    volatile bool retval = false;
+    bool retval;
     wmem_list_frame_t *cur = wmem_list_tail(pinfo->layers);
 
-    TRY {
-      retval = dissect_payload(payload_tvb, pinfo, tree, payload_proto_id);
-    }
-    CATCH_NONFATAL_ERRORS {
-      /*
-       * Somebody threw an exception that means that there was a problem
-       * dissecting the payload; that means that a dissector was found,
-       * so we don't need to dissect the payload as data or update the
-       * protocol or info columns.
-       *
-       * Just show the exception and then continue dissecting chunks.
-       */
-      show_exception(payload_tvb, pinfo, tree, EXCEPT_CODE, GET_MESSAGE);
-    }
-    ENDTRY;
+    retval = dissect_payload_catch(payload_tvb, pinfo, tree, payload_proto_id);
 
     export_sctp_data_chunk(pinfo, payload_tvb, payload_proto_id, wmem_list_frame_next(cur));
     return retval;
@@ -4028,6 +4116,7 @@ dissect_sack_chunk(packet_info *pinfo, tvbuff_t *chunk_tvb, proto_tree *chunk_tr
   uint32_t tsns_gap_acked = 0;
   uint32_t a_rwnd;
   uint16_t last_end;
+  int32_t last_acked_end;
 
   raw_cum_tsn_ack = tvb_get_ntohl(chunk_tvb, SACK_CHUNK_CUMULATIVE_TSN_ACK_OFFSET);
   cum_tsn_ack = raw_cum_tsn_ack;
@@ -4061,6 +4150,7 @@ dissect_sack_chunk(packet_info *pinfo, tvbuff_t *chunk_tvb, proto_tree *chunk_tr
   sctp_ack_block(pinfo, ha, chunk_tvb, acks_tree, NULL, raw_cum_tsn_ack);
 
   last_end = 0;
+  last_acked_end = -1;
   for(gap_block_number = 0; gap_block_number < number_of_gap_blocks; gap_block_number++) {
     proto_item *pi;
     proto_tree *pt;
@@ -4085,7 +4175,11 @@ dissect_sack_chunk(packet_info *pinfo, tvbuff_t *chunk_tvb, proto_tree *chunk_tr
                              gap_block_offset + SACK_CHUNK_GAP_BLOCK_START_LENGTH, SACK_CHUNK_GAP_BLOCK_END_LENGTH, cum_tsn_ack + end);
     proto_item_set_generated(pi);
 
-    sctp_ack_block(pinfo, ha, chunk_tvb, block_tree, &tsn_start, raw_cum_tsn_ack + end);
+    /* Only ascending, non-overlapping blocks are tracked */
+    if (start <= end && (int32_t)start > last_acked_end) {
+      sctp_ack_block(pinfo, ha, chunk_tvb, block_tree, &tsn_start, raw_cum_tsn_ack + end);
+      last_acked_end = end;
+    }
     gap_block_offset += SACK_CHUNK_GAP_BLOCK_LENGTH;
 
     tsns_gap_acked += (end+1 - start);
@@ -4187,6 +4281,7 @@ dissect_nr_sack_chunk(packet_info *pinfo, tvbuff_t *chunk_tvb, proto_tree *chunk
   uint32_t tsns_gap_acked = 0;
   uint32_t tsns_nr_gap_acked = 0;
   uint16_t last_end;
+  int32_t last_acked_end;
 
   flags_tree  = proto_item_add_subtree(flags_item, ett_sctp_nr_sack_chunk_flags);
   proto_tree_add_item(flags_tree, hf_nr_sack_chunk_ns, chunk_tvb, CHUNK_FLAGS_OFFSET, CHUNK_FLAGS_LENGTH, ENC_BIG_ENDIAN);
@@ -4209,6 +4304,7 @@ dissect_nr_sack_chunk(packet_info *pinfo, tvbuff_t *chunk_tvb, proto_tree *chunk
   sctp_ack_block(pinfo, ha, chunk_tvb, acks_tree, NULL, cum_tsn_ack);
 
   last_end = 0;
+  last_acked_end = -1;
   for(gap_block_number = 0; gap_block_number < number_of_gap_blocks; gap_block_number++) {
     proto_item *pi;
     proto_tree *pt;
@@ -4233,7 +4329,11 @@ dissect_nr_sack_chunk(packet_info *pinfo, tvbuff_t *chunk_tvb, proto_tree *chunk
                                gap_block_offset + NR_SACK_CHUNK_GAP_BLOCK_START_LENGTH, NR_SACK_CHUNK_GAP_BLOCK_END_LENGTH, cum_tsn_ack + end);
     proto_item_set_generated(pi);
 
-    sctp_ack_block(pinfo, ha, chunk_tvb, block_tree, &tsn_start, cum_tsn_ack + end);
+    /* Only ascending, non-overlapping blocks are tracked */
+    if (start <= end && (int32_t)start > last_acked_end) {
+      sctp_ack_block(pinfo, ha, chunk_tvb, block_tree, &tsn_start, cum_tsn_ack + end);
+      last_acked_end = end;
+    }
     gap_block_offset += NR_SACK_CHUNK_GAP_BLOCK_LENGTH;
     tsns_gap_acked += (end - start) + 1;
 
@@ -4587,9 +4687,15 @@ dissect_re_config_chunk(tvbuff_t *chunk_tvb, uint16_t chunk_length, packet_info 
 #define HMAC_OFFSET          (HMAC_ID_OFFSET + HMAC_ID_LENGTH)
 
 static void
-dissect_auth_chunk(tvbuff_t *chunk_tvb, uint16_t chunk_length, proto_tree *chunk_tree, proto_item *chunk_item _U_)
+dissect_auth_chunk(tvbuff_t *chunk_tvb, uint16_t chunk_length, packet_info *pinfo, proto_tree *chunk_tree, proto_item *chunk_item)
 {
   unsigned hmac_length;
+
+  if (chunk_length < CHUNK_HEADER_LENGTH + HMAC_ID_LENGTH + SHARED_KEY_ID_LENGTH) {
+    expert_add_info_format(pinfo, chunk_item, &ei_sctp_chunk_length_bad, "Bogus AUTH chunk length %u < %u", chunk_length,
+                           CHUNK_HEADER_LENGTH + HMAC_ID_LENGTH + SHARED_KEY_ID_LENGTH);
+    return;
+  }
 
   hmac_length = chunk_length - CHUNK_HEADER_LENGTH - HMAC_ID_LENGTH - SHARED_KEY_ID_LENGTH;
   proto_tree_add_item(chunk_tree, hf_shared_key_id, chunk_tvb, SHARED_KEY_ID_OFFSET, SHARED_KEY_ID_LENGTH, ENC_BIG_ENDIAN);
@@ -4908,7 +5014,7 @@ dissect_sctp_chunk(tvbuff_t *chunk_tvb,
     dissect_re_config_chunk(chunk_tvb, length, pinfo, chunk_tree, chunk_item);
     break;
   case SCTP_AUTH_CHUNK_ID:
-    dissect_auth_chunk(chunk_tvb, length, chunk_tree, chunk_item);
+    dissect_auth_chunk(chunk_tvb, length, pinfo, chunk_tree, chunk_item);
     break;
   case SCTP_NR_SACK_CHUNK_ID:
     dissect_nr_sack_chunk(pinfo, chunk_tvb, chunk_tree, chunk_item, flags_item, ha);
@@ -4954,7 +5060,8 @@ dissect_sctp_chunks(tvbuff_t *tvb, packet_info *pinfo, proto_tree *tree, proto_i
 {
   proto_item *pi;
   tvbuff_t *chunk_tvb;
-  uint16_t length, total_length, remaining_length;
+  uint16_t length;
+  unsigned total_length, remaining_length;
   int last_offset, offset;
   bool sctp_item_length_set;
   assoc_info_t tmpinfo;
@@ -5205,6 +5312,7 @@ dissect_sctp(tvbuff_t *tvb, packet_info *pinfo, proto_tree *tree, void* data _U_
   uint16_t source_port, destination_port;
   unsigned   number_of_ppid;
   volatile bool dissected = false;
+  const unsigned saved_depth = pinfo->dissection_depth;
 
   /* Extract the common header */
   source_port      = tvb_get_ntohs(tvb, SOURCE_PORT_OFFSET);
@@ -5252,12 +5360,21 @@ dissect_sctp(tvbuff_t *tvb, packet_info *pinfo, proto_tree *tree, void* data _U_
   p_add_proto_data(pinfo->pool, pinfo, hf_source_port, pinfo->curr_layer_num, GUINT_TO_POINTER(pinfo->srcport));
   p_add_proto_data(pinfo->pool, pinfo, hf_destination_port, pinfo->curr_layer_num, GUINT_TO_POINTER(pinfo->destport));
 
+  sctp_ack_lookups_left = SCTP_MAX_ACK_LOOKUPS;
+  sctp_ack_walk_left = SCTP_MAX_ACK_WALK;
+  sctp_ack_budget_reported = false;
+
   TRY {
     dissect_sctp_packet(tvb, pinfo, tree, false);
     dissected = true;
   }
 
   FINALLY {
+    /* Chunks, parameters and error causes raise the dissection depth around
+     * their nested dissectors; if one of them threw, the depth was not
+     * lowered again. Restore it for whoever called us. */
+    pinfo->dissection_depth = saved_depth;
+
     /* The taps read the chunk tvbs outside of any TRY block, so do not
      * hand them a packet whose chunks threw an exception. */
     if (dissected && !pinfo->flags.in_error_pkt && sctp_info.number_of_tvbs > 0)
@@ -5496,6 +5613,7 @@ proto_register_sctp(void)
       { &ei_sctp_sack_chunk_number_tsns_gap_acked_100, { "sctp.sack_number_of_tsns_gap_acked.100", PI_SEQUENCE, PI_WARN, "More than 100 TSNs were gap-acknowledged in this SACK.", EXPFILL }},
       { &ei_sctp_nr_sack_chunk_number_tsns_gap_acked_100, { "sctp.nr_sack_number_of_tsns_gap_acked.100", PI_SEQUENCE, PI_WARN, "More than 100 TSNs were gap-acknowledged in this NR-SACK.", EXPFILL }},
       { &ei_sctp_nr_sack_chunk_number_tsns_nr_gap_acked_100, { "sctp.nr_sack_number_of_tsns_nr_gap_acked.100", PI_SEQUENCE, PI_WARN, "More than 100 TSNs were nr-gap-acknowledged in this NR-SACK.", EXPFILL }},
+      { &ei_sctp_too_many_ack_lookups, { "sctp.too_many_ack_lookups", PI_PROTOCOL, PI_WARN, "Too many acknowledged TSNs in one packet, acknowledgements not tracked", EXPFILL }},
       { &ei_sctp_too_many_fragments, { "sctp.too_many_fragments", PI_PROTOCOL, PI_WARN, "Too many fragments in one message, not reassembled", EXPFILL }},
       { &ei_sctp_chunk_length_bad, { "sctp.chunk_length.bad", PI_MALFORMED, PI_ERROR, "Chunk length bad", EXPFILL }},
       { &ei_sctp_bad_sctp_checksum, { "sctp.checksum_bad.expert", PI_CHECKSUM, PI_ERROR, "Bad SCTP checksum.", EXPFILL }},

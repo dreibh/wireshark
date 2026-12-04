@@ -8443,6 +8443,12 @@ ssl_dissect_hnd_hello_ext_quic_transport_parameters(ssl_common_dissect_t *hf, tv
 
             proto_tree_add_item_ret_varint(parameter_tree, hf->hf.hs_ext_quictp_parameter_len,
                                            tvb, offset, -1, ENC_VARINT_QUIC, &parameter_length64, &len);
+            if (parameter_length64 > UINT32_MAX) {
+                proto_tree_add_expert_format(parameter_tree, pinfo, &hf->ei.malformed_vector_length,
+                                             tvb, offset, len, "Transport parameter length %" PRIu64 " too large",
+                                             parameter_length64);
+                return next_offset;
+            }
             parameter_length = (uint32_t)parameter_length64;
             offset += len;
 
@@ -8556,7 +8562,7 @@ ssl_dissect_hnd_hello_ext_quic_transport_parameters(ssl_common_dissect_t *hf, tv
             break;
             case SSL_HND_QUIC_TP_PREFERRED_ADDRESS: {
                 uint32_t connectionid_length;
-                quic_cid_t cid;
+                quic_cid_t cid = {0};
 
                 proto_tree_add_item(parameter_tree, hf->hf.hs_ext_quictp_parameter_pa_ipv4address,
                                     tvb, offset, 4, ENC_BIG_ENDIAN);
@@ -10649,7 +10655,7 @@ tls_transcript_hash_algos(SslDecryptSession *ssl, int *algo, int *algo2)
         break;
     }
 
-    if (!(ssl->state & SSL_CIPHER))
+    if (!(ssl->state & SSL_CIPHER) || ssl->cipher_suite == NULL)
         return false;
 
     switch (ssl->session.version) {
@@ -11534,16 +11540,24 @@ ssl_dissect_hnd_compress_certificate(ssl_common_dissect_t *hf, tvbuff_t *tvb, pr
     ti = proto_tree_add_item(tree, hf->hf.hs_ext_compress_certificate_compressed_certificate_message,
                              tvb, offset, compressed_certificate_message_length, ENC_NA);
 
+    /* The declared length bounds the output of the decompressor. */
+    if (uncompressed_length == 0 || uncompressed_length > (1U << 24)) {
+        proto_tree_add_expert_format(tree, pinfo, &hf->ei.decompression_error,
+                                     tvb, offset, compressed_certificate_message_length,
+                                     "Invalid uncompressed length %u", uncompressed_length);
+        return;
+    }
+
     /* Certificate decompression following algorithm */
     switch (algorithm) {
     case 1: /* zlib */
-        uncompressed_tvb = tvb_child_uncompress_zlib(tvb, tvb, offset, compressed_certificate_message_length);
+        uncompressed_tvb = tvb_child_uncompress_zlib_max(tvb, tvb, offset, compressed_certificate_message_length, uncompressed_length);
         break;
     case 2: /* brotli */
-        uncompressed_tvb = tvb_child_uncompress_brotli(tvb, tvb, offset, compressed_certificate_message_length);
+        uncompressed_tvb = tvb_child_uncompress_brotli_max(tvb, tvb, offset, compressed_certificate_message_length, uncompressed_length);
         break;
     case 3: /* zstd */
-        uncompressed_tvb = tvb_child_uncompress_zstd(tvb, tvb, offset, compressed_certificate_message_length);
+        uncompressed_tvb = tvb_child_uncompress_zstd_max(tvb, tvb, offset, compressed_certificate_message_length, uncompressed_length);
         break;
     }
 

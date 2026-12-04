@@ -1610,6 +1610,15 @@ endif()
 if(BUILD_wireshark OR BUILD_stratoshark)
 	# We don't use any QVulkan* classes, so tell Qt's CMake modules not to look for Vulkan.
 	set(CMAKE_DISABLE_FIND_PACKAGE_WrapVulkanHeaders ON)
+	if(MINGW AND CMAKE_CROSSCOMPILING)
+		# Qt's deployment support looks for the host qtpaths wrapper in the
+		# target sysroot, but Fedora's MinGW packages move it elsewhere, so
+		# Qt warns that it can't find it:
+		# https://bugzilla.redhat.com/show_bug.cgi?id=2590217
+		# We don't use Qt's deployment API (our own scripts generate the
+		# NSIS manifests), so the warning doesn't matter.
+		set(QT_NO_QTPATHS_DEPLOYMENT_WARNING ON)
+	endif()
 	set(qtver 6)
 	if(DEFINED ENV{WIRESHARK_QT6_PREFIX_PATH})
 		list(APPEND CMAKE_PREFIX_PATH $ENV{WIRESHARK_QT6_PREFIX_PATH})
@@ -1816,6 +1825,21 @@ if (QT_FOUND)
 		)
 		if(_qt_qmake_bat)
 			set (QT_WINDEPLOYQT_EXTRA_ARGS "--qmake \"${_qt_qmake_bat}\"")
+		endif()
+
+		# Qt plugins not to deploy, as windeployqt --exclude-plugins names.
+		set(WIRESHARK_QT_EXCLUDE_PLUGINS)
+		if(NOT DEPLOY_QT_FFMPEG_PLUGIN)
+			list(APPEND WIRESHARK_QT_EXCLUDE_PLUGINS ffmpegmediaplugin)
+		endif()
+		# Arguments for windeployqt and windeployqt-to-nsis.py, and for
+		# windeployqt-to-nsis.ps1 and windeployqt-to-wix.ps1.
+		set(WIRESHARK_WINDEPLOYQT_EXCLUDE_ARGS)
+		set(WIRESHARK_WINDEPLOYQT_PS1_EXCLUDE_ARGS)
+		if(WIRESHARK_QT_EXCLUDE_PLUGINS)
+			string(JOIN "," _exclude_plugins ${WIRESHARK_QT_EXCLUDE_PLUGINS})
+			set(WIRESHARK_WINDEPLOYQT_EXCLUDE_ARGS --exclude-plugins ${_exclude_plugins})
+			set(WIRESHARK_WINDEPLOYQT_PS1_EXCLUDE_ARGS -ExcludePlugins ${_exclude_plugins})
 		endif()
 	elseif(APPLE)
 		find_program(QT_MACDEPLOYQT_EXECUTABLE macdeployqt
@@ -3390,6 +3414,7 @@ if(BUILD_wireshark AND QT_FOUND)
 			COMMAND "${QT_WINDEPLOYQT_EXECUTABLE}"
 				${QT_WINDEPLOYQT_EXTRA_ARGS}
 				--no-compiler-runtime
+				${WIRESHARK_WINDEPLOYQT_EXCLUDE_ARGS}
 				--verbose 0
 				$<$<BOOL:${MSVC}>:--pdb>
 				"$<TARGET_FILE:wireshark>"
@@ -3399,6 +3424,7 @@ if(BUILD_wireshark AND QT_FOUND)
 		install(CODE "execute_process(COMMAND
 			\"${QT_WINDEPLOYQT_EXECUTABLE}\"
 			--no-compiler-runtime
+			${WIRESHARK_WINDEPLOYQT_EXCLUDE_ARGS}
 			\"\${CMAKE_INSTALL_PREFIX}/${CMAKE_INSTALL_BINDIR}/Wireshark.exe\")"
 		)
 
@@ -3504,6 +3530,7 @@ if(BUILD_stratoshark AND QT_FOUND)
 			COMMAND set "PATH=${QT_BIN_PATH};%PATH%"
 			COMMAND "${QT_WINDEPLOYQT_EXECUTABLE}"
 				--no-compiler-runtime
+				${WIRESHARK_WINDEPLOYQT_EXCLUDE_ARGS}
 				--verbose 0
 				$<$<BOOL:${MSVC}>:--pdb>
 				"$<TARGET_FILE:stratoshark>"
@@ -3513,6 +3540,7 @@ if(BUILD_stratoshark AND QT_FOUND)
 		install(CODE "execute_process(COMMAND
 			\"${QT_WINDEPLOYQT_EXECUTABLE}\"
 			--no-compiler-runtime
+			${WIRESHARK_WINDEPLOYQT_EXCLUDE_ARGS}
 			\"\${CMAKE_INSTALL_PREFIX}/${CMAKE_INSTALL_BINDIR}/Stratoshark.exe\")"
 		)
 

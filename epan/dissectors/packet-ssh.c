@@ -122,6 +122,7 @@ typedef struct _ssh_message_info_t {
                                  (there can be multiple records in a frame). */
     uint32_t byte_seq;
     uint32_t next_byte_seq;
+    bool seq_valid;         /**< byte_seq and next_byte_seq were assigned. */
     struct _ssh_message_info_t* next;
     uint8_t calc_mac[DIGEST_MAX_SIZE];
 } ssh_message_info_t;
@@ -129,6 +130,8 @@ typedef struct _ssh_message_info_t {
 typedef struct {
     bool from_server;
     ssh_message_info_t * messages;
+    ssh_message_info_t * last_message;  /**< Tail of messages. */
+    wmem_map_t *message_map;            /**< record id -> message. */
 } ssh_packet_info_t;
 
 typedef struct _ssh_channel_info_t {
@@ -216,6 +219,7 @@ struct ssh_flow_data {
     wmem_array_t    *kex_server_version;
     wmem_array_t    *kex_client_key_exchange_init;
     wmem_array_t    *kex_server_key_exchange_init;
+    bool             kex_secret_done;  /**< Keys were derived for the current KEX. */
     wmem_array_t    *kex_server_host_key_blob;
     wmem_array_t    *kex_gex_bits_min;
     wmem_array_t    *kex_gex_bits_req;
@@ -938,6 +942,7 @@ static void ssh_derive_symmetric_key(ssh_bignum *shared_secret,
         ssh_bignum *result_key, struct ssh_flow_data *global_data, unsigned we_need);
 
 static void ssh_choose_enc_mac(struct ssh_flow_data *global_data);
+static void ssh_kex_derive_once(packet_info *pinfo, struct ssh_flow_data *global_data);
 static void ssh_decryption_set_cipher_id(struct ssh_peer_data *peer);
 static void ssh_decryption_setup_cipher(struct ssh_peer_data *peer,
         ssh_bignum *iv, ssh_bignum *key);
@@ -946,6 +951,7 @@ static void ssh_decryption_setup_mac(struct ssh_peer_data *peer,
         ssh_bignum *iv);
 static ssh_packet_info_t* ssh_get_packet_info(packet_info *pinfo, bool is_response);
 static ssh_message_info_t* ssh_get_message(packet_info *pinfo, int record_id);
+static void ssh_add_message(ssh_packet_info_t *packet, ssh_message_info_t *message);
 static unsigned ssh_decrypt_packet(tvbuff_t *tvb, packet_info *pinfo,
         struct ssh_peer_data *peer_data, int offset);
 static bool ssh_decrypt_chacha20(gcry_cipher_hd_t hd, uint32_t seqnr,
@@ -1648,11 +1654,7 @@ ssh_dissect_key_exchange(tvbuff_t *tvb, packet_info *pinfo,
         message->next = NULL;
         ssh_debug_printf("%s->sequence_number++ > %d\n", is_response?"server":"client", peer_data->sequence_number);
 
-        ssh_message_info_t **pmessage = &packet->messages;
-        while(*pmessage){
-            pmessage = &(*pmessage)->next;
-        }
-        *pmessage = message;
+        ssh_add_message(packet, message);
     }
 
     /* padding length */
@@ -1762,8 +1764,7 @@ static int ssh_dissect_kex_dh(uint8_t msg_code, tvbuff_t *tvb,
             proto_tree_add_expert_format(tree, pinfo, &ei_ssh_invalid_keylen, tvb, offset, 2,
                 "Invalid key length: %u", tvb_get_ntohl(tvb, offset));
         }
-        ssh_choose_enc_mac(global_data);
-        ssh_keylog_hash_write_secret(global_data, pinfo->pool);
+        ssh_kex_derive_once(pinfo, global_data);
 
         offset += ssh_tree_add_mpint(tvb, offset, tree, hf_ssh_dh_f);
         offset += ssh_tree_add_hostsignature(tvb, pinfo, offset, tree, "KEX host signature",
@@ -1772,6 +1773,20 @@ static int ssh_dissect_kex_dh(uint8_t msg_code, tvbuff_t *tvb,
     }
 
     return offset;
+}
+
+/* Choose the cipher and MAC and derive the keys, once per KEX and only on
+ * the first pass: the shared secret computation can be expensive and its
+ * result does not change when a frame is dissected again. */
+static void
+ssh_kex_derive_once(packet_info *pinfo, struct ssh_flow_data *global_data)
+{
+    if (PINFO_FD_VISITED(pinfo) || global_data->kex_secret_done) {
+        return;
+    }
+    global_data->kex_secret_done = true;
+    ssh_choose_enc_mac(global_data);
+    ssh_keylog_hash_write_secret(global_data, pinfo->pool);
 }
 
 static int ssh_dissect_kex_dh_gex(uint8_t msg_code, tvbuff_t *tvb,
@@ -1814,8 +1829,7 @@ static int ssh_dissect_kex_dh_gex(uint8_t msg_code, tvbuff_t *tvb,
         if (!PINFO_FD_VISITED(pinfo)) {
             ssh_read_f(tvb, offset, global_data);
             // f (server ephemeral key public part), K_S (host key)
-            ssh_choose_enc_mac(global_data);
-            ssh_keylog_hash_write_secret(global_data, pinfo->pool);
+            ssh_kex_derive_once(pinfo, global_data);
         }
         offset += ssh_tree_add_mpint(tvb, offset, tree, hf_ssh_dh_f);
         offset += ssh_tree_add_hostsignature(tvb, pinfo, offset, tree, "KEX host signature",
@@ -1876,8 +1890,7 @@ ssh_dissect_kex_ecdh(uint8_t msg_code, tvbuff_t *tvb,
                 "Invalid key length: %u", tvb_get_ntohl(tvb, offset));
         }
 
-        ssh_choose_enc_mac(global_data);
-        ssh_keylog_hash_write_secret(global_data, pinfo->pool);
+        ssh_kex_derive_once(pinfo, global_data);
 
         offset += ssh_tree_add_string(tvb, offset, tree, hf_ssh_ecdh_q_s, hf_ssh_ecdh_q_s_length);
         offset += ssh_tree_add_hostsignature(tvb, pinfo, offset, tree, "KEX host signature",
@@ -1979,8 +1992,8 @@ ssh_dissect_kex_pq_hybrid(uint8_t msg_code, tvbuff_t *tvb,
         // Print warning when PQ hybrid KEM is detected in KEX
         // This implementation currently rely on SHARED_SECRET only and do not work with PRIVATE_KEY
         if (!PINFO_FD_VISITED(pinfo)) {
-            ws_warning("POST-QUANTUM KEX_HYBRID detected: KEX = %s", kex_name);
-            ws_warning("SHARED_SECRET decryption is supported - PRIVATE_KEY decryption is not supported");
+            ws_debug("POST-QUANTUM KEX_HYBRID detected: KEX = %s", kex_name);
+            ws_debug("SHARED_SECRET decryption is supported - PRIVATE_KEY decryption is not supported");
         }
         // Print noisy debug info
         ws_noisy(">>> HYBRID KEM: msg_code = %u, offset = %d, kex = %s", msg_code, offset, kex_name);
@@ -2148,11 +2161,9 @@ ssh_dissect_kex_pq_hybrid(uint8_t msg_code, tvbuff_t *tvb,
             return offset + 4;
         }
 
-        // Select encryption and MAC based on negotiated algorithms.
-        ssh_choose_enc_mac(global_data);
-
-        // Write session secrets to keylog file (if enabled).
-        ssh_keylog_hash_write_secret(global_data, pinfo->pool);
+        // Select encryption and MAC based on negotiated algorithms and
+        // derive the session keys (once per KEX, on the first pass).
+        ssh_kex_derive_once(pinfo, global_data);
 
         // PQ-hybrid KEMs cannot use ssh_add_tree_string => manual dissection
         // Get PQ blob size
@@ -2221,6 +2232,27 @@ ssh_dissect_kex_pq_hybrid(uint8_t msg_code, tvbuff_t *tvb,
     return offset; // Final offset after packet is processed by ssh_dissect_kex_pq_hybrid()
 }
 
+/* Append a message to the frame's list (keeping the tail) and index it by
+ * its record id, so neither appending nor lookup walks the list. */
+static void
+ssh_add_message(ssh_packet_info_t *packet, ssh_message_info_t *message)
+{
+    if (packet->last_message) {
+        packet->last_message->next = message;
+    } else {
+        packet->messages = message;
+    }
+    packet->last_message = message;
+
+    if (!packet->message_map) {
+        packet->message_map = wmem_map_new(wmem_file_scope(), g_direct_hash, g_direct_equal);
+    }
+    /* Keep the first message of an id, as the list walk did. */
+    if (!wmem_map_contains(packet->message_map, GINT_TO_POINTER(message->id))) {
+        wmem_map_insert(packet->message_map, GINT_TO_POINTER(message->id), message);
+    }
+}
+
 static ssh_message_info_t*
 ssh_get_message(packet_info *pinfo, int record_id)
 {
@@ -2231,15 +2263,11 @@ ssh_get_message(packet_info *pinfo, int record_id)
         return NULL;
     }
 
-    ssh_message_info_t *message = NULL;
-    for (message = packet->messages; message; message = message->next) {
-        ws_noisy("%u:looking for message %d now %d", pinfo->num, record_id, message->id);
-        if (message->id == record_id) {
-            return message;
-        }
+    if (!packet->message_map) {
+        return NULL;
     }
 
-    return NULL;
+    return (ssh_message_info_t *)wmem_map_lookup(packet->message_map, GINT_TO_POINTER(record_id));
 }
 
 static int
@@ -2446,7 +2474,7 @@ static void ssh_set_kex_specific_dissector(struct ssh_flow_data *global_data)
     }
     else
     {
-        ws_warning("NOT SUPPORTED OR UNKNOWN KEX DETECTED: ALGORITHM = %s", kex_name);
+        ws_debug("NOT SUPPORTED OR UNKNOWN KEX DETECTED: ALGORITHM = %s", kex_name);
     }
 }
 
@@ -2627,6 +2655,8 @@ ssh_dissect_key_init(tvbuff_t *tvb, packet_info *pinfo, int offset,
         uint8_t *data = (uint8_t *)wmem_alloc(pinfo->pool, payload_length + 1);
         tvb_memcpy(tvb, data + 1, start_offset, payload_length);
         data[0] = SSH_MSG_KEXINIT;
+        /* A new KEX starts: derive keys once for its reply. */
+        global_data->kex_secret_done = false;
         if(is_response){
             ssh_hash_buffer_put_string(global_data->kex_server_key_exchange_init, data, payload_length + 1);
         }else{
@@ -3691,12 +3721,12 @@ ssh_decryption_setup_cipher(struct ssh_peer_data *peer_data,
             return;
         }
         uint8_t k1[32], iv1[16];
-        if(key->data){
+        if(key->data && key->length >= (unsigned)iKeyLen){
             memcpy(k1, key->data, iKeyLen);
         }else{
             memset(k1, 0, iKeyLen);
         }
-        if(iv->data){
+        if(iv->data && iv->length >= 16){
             memcpy(iv1, iv->data, 16);
         }else{
             memset(iv1, 0, 16);
@@ -3730,12 +3760,12 @@ ssh_decryption_setup_cipher(struct ssh_peer_data *peer_data,
             return;
         }
         uint8_t k1[32], iv1[16];
-        if(key->data){
+        if(key->data && key->length >= (unsigned)iKeyLen){
             memcpy(k1, key->data, iKeyLen);
         }else{
             memset(k1, 0, iKeyLen);
         }
-        if(iv->data){
+        if(iv->data && iv->length >= 16){
             memcpy(iv1, iv->data, 16);
         }else{
             memset(iv1, 0, 16);
@@ -3769,16 +3799,16 @@ ssh_decryption_setup_cipher(struct ssh_peer_data *peer_data,
             return;
         }
 
-        uint8_t k1[32], iv2[12];
-        if(key->data){
+        uint8_t k1[32];
+        if(key->data && key->length >= (unsigned)iKeyLen){
             memcpy(k1, key->data, iKeyLen);
         }else{
             memset(k1, 0, iKeyLen);
         }
-        if(iv->data){
+        if(iv->data && iv->length >= 12){
             memcpy(peer_data->iv, iv->data, 12);
         }else{
-            memset(iv2, 0, 12);
+            memset(peer_data->iv, 0, 12);
         }
 
         ssh_debug_printf("ssh: cipher is aes%d-gcm\n", iKeyLen*8);
@@ -3804,7 +3834,7 @@ ssh_decryption_setup_mac(struct ssh_peer_data *peer_data,
         ssh_bignum *iv)
 {
     if(peer_data->mac_id == CIPHER_MAC_SHA2_256){
-        if(iv->data){
+        if(iv->data && iv->length >= 32){
             memcpy(peer_data->hmac_iv, iv->data, 32);
         }else{
             memset(peer_data->hmac_iv, 0, 32);
@@ -4313,7 +4343,7 @@ ssh_decrypt_packet(tvbuff_t *tvb, packet_info *pinfo,
         int record_id = tvb_raw_offset(tvb)+offset;
         ssh_message_info_t *message;
 
-        message = wmem_new(wmem_file_scope(), ssh_message_info_t);
+        message = wmem_new0(wmem_file_scope(), ssh_message_info_t);
         message->sequence_number = peer_data->sequence_number++;
         message->plain_data = wmem_memdup(wmem_file_scope(), plain, data_len);
         message->data_len = data_len;
@@ -4322,11 +4352,7 @@ ssh_decrypt_packet(tvbuff_t *tvb, packet_info *pinfo,
         memcpy(message->calc_mac, calc_mac, DIGEST_MAX_SIZE);
         ssh_debug_printf("%s->sequence_number++ > %d\n", is_response?"server":"client", peer_data->sequence_number);
 
-        ssh_message_info_t **pmessage = &packet->messages;
-        while(*pmessage){
-            pmessage = &(*pmessage)->next;
-        }
-        *pmessage = message;
+        ssh_add_message(packet, message);
     }
 
     offset += message_length + mac_len + 4;
@@ -4490,16 +4516,18 @@ ssh_dissect_decrypted_packet(tvbuff_t *tvb, packet_info *pinfo,
             case SSH_MSG_KEXINIT:
             {
                 ws_debug("ssh: REKEY msg_code 20: storing frame %u number, offset %d" , pinfo->num, offset);
-                peer_data->rekey_trigger_frame = pinfo->num;
-                // Reset array while REKEY: sanitize server_key_exchange_init and force do_decrypt :
-                peer_data->global_data->kex_server_key_exchange_init = wmem_array_new(wmem_file_scope(), 1);
-                peer_data->global_data->do_decrypt      = true;
+                if (!PINFO_FD_VISITED(pinfo)) {
+                    peer_data->rekey_trigger_frame = pinfo->num;
+                    // Reset array while REKEY: sanitize server_key_exchange_init and force do_decrypt :
+                    peer_data->global_data->kex_server_key_exchange_init = wmem_array_new(wmem_file_scope(), 1);
+                    peer_data->global_data->do_decrypt      = true;
+                }
                 dissected_len = ssh_dissect_key_init(payload_tvb, pinfo, offset - 4, msg_type_tree, is_response, peer_data->global_data);
             break;
             }
             case SSH_MSG_NEWKEYS:
             {
-                if (peer_data->rekey_pending) {
+                if (!PINFO_FD_VISITED(pinfo) && peer_data->rekey_pending) {
                     ws_debug("ssh: REKEY pending... NEWKEYS frame %u", pinfo->num);
                     ws_debug("ssh: decrypting frame %u with key ID %u, seq=%u", pinfo->num, peer_data->cipher_id, peer_data->sequence_number);
                     if (peer_data->global_data->ext_kex_strict) {
@@ -4534,7 +4562,9 @@ ssh_dissect_decrypted_packet(tvbuff_t *tvb, packet_info *pinfo,
 
         msg_type_tree = proto_tree_add_subtree(tree, packet_tvb, offset, plen-1, ett_key_exchange, NULL, "Message: Transport (key exchange method specific)");
         ws_debug("ssh: rekey KEX_xxx_INIT/KEX_xxx_REPLY detected in frame %u", pinfo->num);
-        peer_data->rekey_pending = true;
+        if (!PINFO_FD_VISITED(pinfo)) {
+            peer_data->rekey_pending = true;
+        }
         dissected_len = peer_data->global_data->kex_specific_dissector(msg_code, payload_tvb, pinfo, offset -5, msg_type_tree, peer_data->global_data);
     }
 
@@ -5357,26 +5387,40 @@ again:
 }
 
 static void
-ssh_dissect_channel_data(tvbuff_t *tvb, packet_info *pinfo,
-        struct ssh_peer_data *peer_data _U_, proto_tree *tree,
-        ssh_message_info_t *message _U_, ssh_channel_info_t *channel)
+ssh_dissect_channel_data_inner(tvbuff_t *tvb, packet_info *pinfo,
+        proto_tree *tree, ssh_message_info_t *message, ssh_channel_info_t *channel)
 {
-
-    uint16_t save_can_desegment = pinfo->can_desegment;
-
-    if (ssh_desegment) {
+    /* Only messages that were given sequence numbers on the first pass can
+     * be reassembled. */
+    if (ssh_desegment && message->seq_valid) {
         pinfo->can_desegment = 2;
         desegment_ssh(tvb, pinfo, message->byte_seq, message->next_byte_seq, tree, channel);
     } else {
         pinfo->can_desegment = 0;
-        bool save_fragmented = pinfo->fragmented;
         pinfo->fragmented = true;
 
         ssh_process_payload(tvb, 0, pinfo, tree, channel);
+    }
+}
+
+static void
+ssh_dissect_channel_data(tvbuff_t *tvb, packet_info *pinfo,
+        struct ssh_peer_data *peer_data _U_, proto_tree *tree,
+        ssh_message_info_t *message, ssh_channel_info_t *channel)
+{
+    uint16_t save_can_desegment = pinfo->can_desegment;
+    bool save_fragmented = pinfo->fragmented;
+
+    /* Restore the state even if a subdissector throws and the caller
+     * goes on with the next PDU of the frame. */
+    TRY {
+        ssh_dissect_channel_data_inner(tvb, pinfo, tree, message, channel);
+    }
+    FINALLY {
+        pinfo->can_desegment = save_can_desegment;
         pinfo->fragmented = save_fragmented;
     }
-
-    pinfo->can_desegment = save_can_desegment;
+    ENDTRY;
 }
 
 static int
@@ -5545,6 +5589,7 @@ ssh_dissect_connection_specific(tvbuff_t *packet_tvb, packet_info *pinfo,
                 message->byte_seq = channel->byte_seq;
                 channel->byte_seq += slen;
                 message->next_byte_seq = channel->byte_seq;
+                message->seq_valid = true;
             }
             ssh_dissect_channel_data(next_tvb, pinfo, peer_data, msg_type_tree, message, channel);
         } else {
@@ -5568,6 +5613,7 @@ ssh_dissect_connection_specific(tvbuff_t *packet_tvb, packet_info *pinfo,
                 message->byte_seq = channel->byte_seq;
                 channel->byte_seq += slen;
                 message->next_byte_seq = channel->byte_seq;
+                message->seq_valid = true;
             }
             ssh_dissect_channel_data(next_tvb, pinfo, peer_data, msg_type_tree, message, channel);
         } else {
@@ -6043,29 +6089,17 @@ ssh_equal (const void *v, const void *v2)
 static unsigned
 ssh_hash  (const void *v)
 {
-    unsigned l,hash;
     const ssh_bignum* id;
-    const unsigned* cur;
 
     if (v == NULL) {
         return 0;
     }
 
-    hash = 0;
     id = (const ssh_bignum*) v;
 
-    /*  id and id->data are mallocated in ssh_save_master_key().  As such 'data'
-     *  should be aligned for any kind of access (for example as a unsigned as
-     *  is done below).  The intermediate void* cast is to prevent "cast
-     *  increases required alignment of target type" warnings on CPUs (such
-     *  as SPARCs) that do not allow misaligned memory accesses.
-     */
-    cur = (const unsigned*)(void*) id->data;
-
-    for (l=4; (l < id->length); l+=4, cur++)
-        hash = hash ^ (*cur);
-
-    return hash;
+    /* Hash every byte, which is all that ssh_equal() compares (plus the
+     * length). */
+    return (unsigned)wmem_strong_hash(id->data, id->length);
 }
 
 static void

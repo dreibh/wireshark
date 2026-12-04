@@ -13,6 +13,7 @@
 #include <epan/packet.h>
 #include <epan/prefs.h>
 #include <epan/expert.h>
+#include <epan/proto_data.h>
 #include <wsutil/wmem/wmem.h>
 #include <wsutil/saplzclzh.h>
 
@@ -293,6 +294,9 @@ static const value_string abap_types_typename_values[] = {
 
 static int proto_saprfc;
 
+/* Key of the per-frame budget of decompressed bytes (see below) */
+#define SAPRFC_DECOMPRESS_BUDGET_KEY 0x4443
+
 static int hf_saprfc_version;
 static int hf_saprfc_reqtype;
 static int hf_saprfc_address;
@@ -481,7 +485,6 @@ static dissector_handle_t saprfc_handle;
 //static dissector_handle_t saprfcinternal_handle;
 
 /* Keeps track of table content items */
-static uint32_t global_saprfc_table_content_counter = 0;
 
 
 void proto_register_saprfc(void);
@@ -512,7 +515,7 @@ dissect_saprfc_tables_compressed(tvbuff_t *tvb, packet_info *pinfo, proto_tree *
 	uint32_t table_offset = 0;
 	tvbuff_t *decompressed_tvb = NULL;
 	const uint8_t *compressed_buffer = NULL;
-	uint8_t *decompressed_buffer = NULL;
+	uint8_t *decompressed_buffer = NULL, *scratch_buffer = NULL;
 
 	proto_item *compression_header = NULL;
 	proto_tree *compression_header_tree = NULL;
@@ -546,18 +549,36 @@ dissect_saprfc_tables_compressed(tvbuff_t *tvb, packet_info *pinfo, proto_tree *
 	offset++;
 
 	if (global_saprfc_decompress){
+		uint32_t *budget = (uint32_t *)p_get_proto_data(pinfo->pool, pinfo, proto_saprfc, SAPRFC_DECOMPRESS_BUDGET_KEY);
+		if (budget == NULL) {
+			budget = wmem_new0(pinfo->pool, uint32_t);
+			p_add_proto_data(pinfo->pool, pinfo, proto_saprfc, SAPRFC_DECOMPRESS_BUDGET_KEY, budget);
+		}
+
 		if (reported_length == 0 || reported_length > global_saprfc_max_uncompressed_size) {
 			expert_add_info_format(pinfo, rl, &ei_saprfc_invalid_decompress_length,
 					"Reported uncompressed payload length %u is invalid or exceeds the configured maximum of %u bytes",
 					reported_length, global_saprfc_max_uncompressed_size);
+		} else if (reported_length > global_saprfc_max_uncompressed_size - *budget) {
+			expert_add_info_format(pinfo, rl, &ei_saprfc_invalid_decompress_length,
+					"Not decompressing: the items of this frame would exceed the configured maximum of %u bytes in total",
+					global_saprfc_max_uncompressed_size);
 		} else {
+			*budget += reported_length;
 			compressed_length = tvb_captured_length_remaining(tvb, table_offset);
 			compressed_buffer = tvb_get_ptr(tvb, table_offset, compressed_length);
-			decompressed_buffer = (uint8_t *)wmem_alloc0(pinfo->pool, reported_length);
+			/* Scratch buffer outside the packet pool: freeing there is a no-op, so
+			 * a failing item would keep reported_length bytes until the frame ends. */
+			scratch_buffer = (uint8_t *)g_malloc0(reported_length);
 			uncompress_length = reported_length;
 
-			rt = sap_lzclzh_decompress(pinfo->pool, compressed_buffer,
-				compressed_length, decompressed_buffer, &uncompress_length);
+			rt = sap_lzclzh_decompress(NULL, compressed_buffer,
+				compressed_length, scratch_buffer, &uncompress_length);
+
+			if (rt == CS_END_OF_STREAM && uncompress_length <= reported_length) {
+				decompressed_buffer = (uint8_t *)wmem_memdup(pinfo->pool, scratch_buffer, uncompress_length);
+			}
+			g_free(scratch_buffer);
 
 			decompress_return_code = proto_tree_add_int_format_value(compression_header_tree,
 					hf_saprfc_table_return_code, tvb, table_offset, 0, rt,
@@ -580,7 +601,9 @@ dissect_saprfc_tables_compressed(tvbuff_t *tvb, packet_info *pinfo, proto_tree *
 				add_new_data_source(pinfo, decompressed_tvb, "Uncompressed Table Data");
 
 				/* Add the table subtree using the new tvb. */
-				proto_tree_add_item(tree, hf_saprfc_table_content, decompressed_tvb, 0, -1, ENC_NA);
+				if (uncompress_length > 0) {
+					proto_tree_add_item(tree, hf_saprfc_table_content, decompressed_tvb, 0, -1, ENC_NA);
+				}
 
 				/* TODO: Dissect SAP RFC Table content */
 				return;
@@ -589,7 +612,9 @@ dissect_saprfc_tables_compressed(tvbuff_t *tvb, packet_info *pinfo, proto_tree *
 	}
 
 	/* Add the payload subtree */
-	proto_tree_add_item(tree, hf_saprfc_table_content, tvb, offset, -1, ENC_NA);
+	if (tvb_reported_length_remaining(tvb, offset) > 0) {
+		proto_tree_add_item(tree, hf_saprfc_table_content, tvb, offset, -1, ENC_NA);
+	}
 }
 
 static void
@@ -741,7 +766,7 @@ dissect_saprfc_tables(tvbuff_t *tvb, packet_info *pinfo, proto_tree *tree, uint3
 }
 
 static void
-dissect_saprfc_item(tvbuff_t *tvb, packet_info *pinfo, proto_item *item, proto_tree *item_value_tree, uint32_t offset, uint8_t item_id1, uint8_t item_id2, uint16_t item_length){
+dissect_saprfc_item(tvbuff_t *tvb, packet_info *pinfo, proto_item *item, proto_tree *item_value_tree, uint32_t offset, uint8_t item_id1, uint8_t item_id2, uint16_t item_length, uint32_t *table_content_counter){
 
 	if (item_id1==0x01 && item_id2==0x02){
 		const char *value_str = (char*)tvb_get_string_enc(pinfo->pool, tvb, offset, item_length, ENC_ASCII);
@@ -781,23 +806,31 @@ dissect_saprfc_item(tvbuff_t *tvb, packet_info *pinfo, proto_item *item, proto_t
 		proto_item_append_text(item, ", Total Row Count=%d", value_uint32);
 
 	} else if (item_id1==0x03 && item_id2==0x05){
-		global_saprfc_table_content_counter+= 1;
-		if (global_saprfc_table_content_counter==1){
+		bool first;
+
+		*table_content_counter += 1;
+		first = (*table_content_counter == 1);
+		if (first){
+			if (item_length < 8) {
+				expert_add_info_format(pinfo, item_value_tree, &ei_saprfc_item_length_invalid, "Table Content length is invalid");
+				return;
+			}
 			offset += 4;  /* Skip the first 4 bytes */
 			proto_tree_add_item(item_value_tree, hf_saprfc_table_length, tvb, offset, 4, ENC_BIG_ENDIAN);
 			offset += 4;
+			item_length -= 8;
 		}
 
 		proto_tree_add_none_format(item_value_tree, hf_saprfc_item_value, tvb, offset, item_length, "Table Content LZ");
 
-		if (global_saprfc_table_content_counter==1){
+		if (first){
 			proto_item_append_text(item, ", Table Content LZ (first)");
 		} else {
 			proto_item_append_text(item, ", Table Content LZ");
 		}
 
 	} else if (item_id1==0x03 && item_id2==0x06){
-		global_saprfc_table_content_counter = 0;
+		*table_content_counter = 0;
 		proto_tree_add_none_format(item_value_tree, hf_saprfc_item_value, tvb, offset, item_length, "Table Content End");
 		proto_item_append_text(item, ", Table Content End");
 
@@ -806,6 +839,10 @@ dissect_saprfc_item(tvbuff_t *tvb, packet_info *pinfo, proto_item *item, proto_t
 		uint8_t value_uint8;
 		uint32_t value_uint32;
 
+		if (item_length < 37) {
+			expert_add_info_format(pinfo, item_value_tree, &ei_saprfc_item_length_invalid, "Item length is too short");
+			return;
+		}
 		value_uint8 = tvb_get_uint8(tvb, offset);
 		proto_tree_add_none_format(item_value_tree, hf_saprfc_item_value, tvb, offset, 1, "#: %u", value_uint8);
 		proto_item_append_text(item, ", #=%u", value_uint8);
@@ -889,6 +926,7 @@ dissect_saprfc_payload(tvbuff_t *tvb, packet_info *info, proto_tree *tree, proto
 	int remaining_length;
 	unsigned reported_remaining_length;
 	bool has_session_header = false;
+	uint32_t table_content_counter = 0;
 	tvbuff_t *item_value_tvb = NULL;
 
 	proto_item *item = NULL, *item_value = NULL;
@@ -960,7 +998,7 @@ dissect_saprfc_payload(tvbuff_t *tvb, packet_info *info, proto_tree *tree, proto
 		item_value = proto_tree_add_item(item_tree, hf_saprfc_item_value, tvb, offset, item_value_length, ENC_NA);
 		item_value_tree = proto_item_add_subtree(item_value, ett_saprfc);
 		item_value_tvb = tvb_new_subset_length(tvb, offset, item_value_length);
-		dissect_saprfc_item(item_value_tvb, info, item, item_value_tree, 0, item_id1, item_id2, item_value_length);
+		dissect_saprfc_item(item_value_tvb, info, item, item_value_tree, 0, item_id1, item_id2, item_value_length, &table_content_counter);
 
 		/* Also send the tables items for reassembling */
 		if (global_saprfc_table_reassembly && item_id1==0x02 && item_id2==0x13){

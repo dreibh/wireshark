@@ -220,6 +220,7 @@ if(ASCIIDOCTOR_EXECUTABLE)
             message(CHECK_START "Checking if asciidoctor-pdf optimization works")
             set(_asciidoctor_pdf_test_command ${ASCIIDOCTOR_PDF_EXECUTABLE}
                 --require asciidoctor-pdf
+                --require asciidoctor/pdf/optimizer
                 --backend pdf
                 -a optimize
                 -v
@@ -234,10 +235,8 @@ if(ASCIIDOCTOR_EXECUTABLE)
                 ERROR_QUIET #or ERROR_VARIABLE OPTIMIZE_ERROR
             )
 
-            unset (_asciidoctor_pdf_optimize_args)
             if(OPTIMIZE_RESULT EQUAL 0)
                 set(ASCIIDOCTOR_PDF_OPTIMIZE_WORKS TRUE CACHE INTERNAL "Does asciidoctor-pdf optimize work")
-                set (_asciidoctor_pdf_optimize_args -a optimize)
                 message(CHECK_PASS "success")
             else()
                 set(ASCIIDOCTOR_PDF_OPTIMIZE_WORKS FALSE CACHE INTERNAL "Does asciidoctor-pdf optimize work")
@@ -247,10 +246,18 @@ if(ASCIIDOCTOR_EXECUTABLE)
             file(REMOVE "${TEST_ADOC_FILE}" "${TEST_PDF_FILE}")
         endif()
 
+        if(ASCIIDOCTOR_PDF_OPTIMIZE_WORKS)
+            set(_asciidoctor_pdf_optimize_args
+                --require ${CMAKE_SOURCE_DIR}/doc/asciidoctor-pdf-optimize.rb -a optimize)
+        else()
+            set(_asciidoctor_pdf_optimize_args -a optimize!)
+        endif()
+
         set(_asciidoctor_pdf_common_command
             ${CMAKE_COMMAND} -E env TZ=UTC "ASCIIDOCTORJ_OPTS=${_asciidoctorj_opts}"
             ${ASCIIDOCTOR_PDF_EXECUTABLE}
             --require asciidoctor-pdf
+            --require ${CMAKE_SOURCE_DIR}/doc/asciidoctor-pdf-tags.rb
             --backend pdf
             ${_asciidoctor_pdf_optimize_args}
             ${_asciidoctor_common_args}
@@ -272,6 +279,8 @@ if(ASCIIDOCTOR_EXECUTABLE)
                     ${CMAKE_CURRENT_SOURCE_DIR}/${_asciidocsource}
             DEPENDS
                     ${CMAKE_SOURCE_DIR}/doc/attributes.adoc
+                    ${CMAKE_SOURCE_DIR}/doc/asciidoctor-pdf-tags.rb
+                    ${CMAKE_SOURCE_DIR}/doc/asciidoctor-pdf-optimize.rb
                     ${CMAKE_CURRENT_SOURCE_DIR}/${_asciidocsource}
                     ${ARGN}
             VERBATIM

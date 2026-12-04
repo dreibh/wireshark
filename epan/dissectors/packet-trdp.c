@@ -1633,14 +1633,19 @@ static bool ComId_make_SID(ComId* self, const packet_info* pinfo, uint32_t stc, 
 
 static int proto_trdp;
 
-static bool ComId_assert_SSC(ComId* self, const packet_info* pinfo, uint32_t ssc, int* result) {
+/* The results of the SSC check are kept in one map per frame (key: raw offset of the
+ * element in the frame), as a frame may hold several PDUs. */
+static bool ComId_assert_SSC(ComId* self, const packet_info* pinfo, tvbuff_t *tvb, int offset, uint32_t ssc, int* result) {
     if (!self || !result) return FALSE;
 
     /* The result is computed on the first pass only and kept for later passes. */
-    int* saved = (int*)p_get_proto_data(wmem_file_scope(), (packet_info*)pinfo, proto_trdp, 0);
+    wmem_map_t *map = (wmem_map_t*)p_get_proto_data(wmem_file_scope(), (packet_info*)pinfo, proto_trdp, 0);
+    void *key = GUINT_TO_POINTER((unsigned)tvb_raw_offset(tvb) + (unsigned)offset + 1);
+    void *val = NULL;
+
     if (PINFO_FD_VISITED(pinfo)) {
-        if (!saved) return FALSE;
-        *result = *saved;
+        if (!map || !wmem_map_lookup_extended(map, key, NULL, &val)) return FALSE;
+        *result = GPOINTER_TO_INT(val);
         return TRUE;
     }
 
@@ -1651,9 +1656,11 @@ static bool ComId_assert_SSC(ComId* self, const packet_info* pinfo, uint32_t ssc
     if (con->sequence > 0xfffffff7 && ssc < 8) *result = 1; /* silently tolerate an overflow */
     con->sequence = ssc;
 
-    saved = wmem_new(wmem_file_scope(), int);
-    *saved = *result;
-    p_add_proto_data(wmem_file_scope(), (packet_info*)pinfo, proto_trdp, 0, saved);
+    if (!map) {
+        map = wmem_map_new(wmem_file_scope(), g_direct_hash, g_direct_equal);
+        p_add_proto_data(wmem_file_scope(), (packet_info*)pinfo, proto_trdp, 0, map);
+    }
+    wmem_map_insert(map, key, GINT_TO_POINTER(*result));
 
     return TRUE;
 }
@@ -1793,6 +1800,15 @@ static struct {
 
 static TrdpDict *pTrdpParser;
 
+/* Forget the sequence numbers when a capture file is closed. */
+static void trdp_cleanup(void) {
+    if (!pTrdpParser) return;
+    for (ComId* com = pTrdpParser->mTableComId; com; com = com->next) {
+        for (Connection* con = com->con; con; con = con->next)
+            con->sequence = 0;
+    }
+}
+
 /* @fn *static void checkPaddingAndOffset(tvbuff_t *tvb, packet_info *pinfo, proto_tree *tree, uint32_t offset)
  *
  * @brief Check for correct padding
@@ -1854,7 +1870,7 @@ static int checkPaddingAndOffset(tvbuff_t *tvb, packet_info *pinfo, proto_tree *
  *
  * @return the actual offset in the packet
  */
-// NOLINTNEXTLINE(misc-no-recursion) -- increment_dissection_depth() is used as guard
+// NOLINTNEXTLINE(misc-no-recursion) -- dataset_level is bounded by TRDP_MAX_DATASET_RECURSION
 static int dissect_trdp_dataset(tvbuff_t* tvb, packet_info *pinfo, proto_tree* trdp_tree, ComId* com, Dataset* ds,
                                      int offset, int clength,
                                      uint8_t dataset_level, const char* title, const int32_t arr_idx,
@@ -1862,6 +1878,10 @@ static int dissect_trdp_dataset(tvbuff_t* tvb, packet_info *pinfo, proto_tree* t
 {
 
     if (!com || !ds || !isAllZeros) return offset+clength;
+
+    /* The nesting is bounded by the dataset level and not by the global dissection depth,
+     * which would not be restored when a nested dataset throws an exception. */
+    if (dataset_level > TRDP_MAX_DATASET_RECURSION) return 0;
 
 
     int start_offset = offset; /* mark beginning of the dataset */
@@ -2045,22 +2065,17 @@ static int dissect_trdp_dataset(tvbuff_t* tvb, packet_info *pinfo, proto_tree* t
 
             default:
                 ws_debug("Unique type %d for %s", el->type.id, el->name);
-                /* safe guard against excessive recursion of datasets by using dissection-depth().
-                 * Problems should have been caught at dictionary reading. If it breaks here, it is some weird bug.
-                 */
-                /* use Wireshark's own protection. However, in the current dev-build of WS this value's (gui.max_tree_depth) default was much higher. */
-                /* be aware that each array introduces an extra level, as well as other protocol layers */
+                /* The recursion of datasets is bounded by dataset_level (see the check at the start
+                 * of this function). Problems should have been caught at dictionary reading. */
 
                 bytelen = clength - (offset - start_offset);
                 if (zeroScanMode || foldableDatasetMode) {
                     int offs = -1;
-                    increment_dissection_depth(pinfo);
                     // NOLINTNEXTLINE(misc-no-recursion)
                     offs = dissect_trdp_dataset( tvb, pinfo, userdata_element, com, el->linkedDS,
                                                  offset, bytelen, dataset_level + 1,
                                                  el->name, (element_count != 1) ? array_index : -1,
                                                  zeroScanMode || foldableDatasetMode, &zero_there);
-                    decrement_dissection_depth(pinfo);
                     bytelen = offs-offset;
                     /* TODO The result of a sub-dataset being zero or not should be stored/cached, because this is run way too repeatedly */
                     if (!zero_there) {
@@ -2178,7 +2193,7 @@ static int dissect_trdp_dataset(tvbuff_t* tvb, packet_info *pinfo, proto_tree* t
                 } else if (el->isUnit.ssc) { /* safeSequenceCount */
                     int isOk = -1;
                     /* approach conversation / pinfo->fd->visited */
-                    if (ComId_assert_SSC(com, pinfo, valuOrig, &isOk) && !isOk) {
+                    if (ComId_assert_SSC(com, pinfo, tvb, offset, valuOrig, &isOk) && !isOk) {
                         proto_tree_add_expert_format(userdata_element, pinfo, &ei_trdp_sdtv2_sequence, tvb, offset, el->width, "%d is not sequential.", valuOrig);
                     }
                     proto_tree_add_uint_format_value(userdata_element, el->hf_id, tvb, offset, el->width, valuOrig, "%u [%s]", valuOrig, isOk<0?"cannot verify":(isOk?"ok":"bad"));
@@ -2253,13 +2268,11 @@ static int dissect_trdp_dataset(tvbuff_t* tvb, packet_info *pinfo, proto_tree* t
                     //proto_tree_add_none_format(userdata_element, el->hf_id, tvb, offset, bytelen, "%s [zero, not used]", title);
                     proto_tree_add_bytes_format_value(userdata_element, el->hf_id, tvb, offset, bytelen, NULL, "%s [zero, not used]", el->linkedDS->type.name);
                 } else {
-                    increment_dissection_depth(pinfo);
                     // NOLINTNEXTLINE(misc-no-recursion)
                     int offs = dissect_trdp_dataset( tvb, pinfo, userdata_element, com, el->linkedDS,
                                                         offset, bytelen, dataset_level + 1,
                                                         el->name, (element_count != 1) ? array_index : -1,
                                                         FALSE, &zero_there);
-                    decrement_dissection_depth(pinfo);
                     if (!offs) return 0; /* break dissecting, if things went sideways */
                     bytelen = offs-offset;
                 }
@@ -2373,7 +2386,9 @@ static uint32_t build_trdp_tree(tvbuff_t *tvb, packet_info *pinfo, proto_tree *t
                 /* grow the tree, either because the PDU is non-zero, or it is forced by fold-mode  */
                 dissect_trdp_dataset(tvb, pinfo, trdp_tree, com, com?com->linkedDS:NULL, offset, datasetlength, 0, "dataset", -1, FALSE, &isAllZeros);
             }
-            offset = checkPaddingAndOffset(tvb, pinfo, trdp_tree, offset);
+            /* the padding follows the dataset */
+            if (datasetlength <= tvb_reported_length_remaining(tvb, offset))
+                offset = checkPaddingAndOffset(tvb, pinfo, trdp_tree, offset + datasetlength);
         }
     }
     return offset;
@@ -2824,6 +2839,7 @@ void proto_register_trdp(void) {
     proto_trdp      = proto_register_protocol(PROTO_NAME_TRDP, PROTO_TAG_TRDP, PROTO_FILTERNAME_TRDP);
     trdp_handle     = register_dissector(PROTO_DISSECTORNAME_TRDP,    (dissector_t)dissect_trdp,     proto_trdp);
     trdp_TCP_handle = register_dissector(PROTO_DISSECTORNAME_TRDPTCP, (dissector_t)dissect_trdp_tcp, proto_trdp);
+    register_cleanup_routine(trdp_cleanup);
     /* Delay registration of com-id and dataset-id definitions */
     proto_register_prefix("trdp", register_trdp_fields);
 
