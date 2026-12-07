@@ -1818,6 +1818,10 @@ static int usb_addr_str_len(const address* addr _U_)
 #define USB_DEVICE_CLASS     4
 #define USB_DEVICE_SUBCLASS  5
 #define USB_DEVICE_PROTOCOL  6
+/* Not visible to Decode As: the per-frame map of interface classes and the
+   per-pass count of URBs that selected a class dissector */
+#define USB_IFACE_CLASS_MAP  7
+#define USB_IFACE_CLASS_SEQ  8
 
 static void
 usb_device_prompt(packet_info *pinfo, char* result)
@@ -4075,6 +4079,47 @@ is_usb_standard_setup_request(usb_trans_info_t *usb_trans_info)
 }
 
 
+typedef struct {
+    uint16_t interfaceClass;
+    uint16_t interfaceSubclass;
+    uint16_t interfaceProtocol;
+} usb_iface_class_t;
+
+/* The interface class, subclass and protocol of a conversation change while
+ * the file is dissected (SET_INTERFACE, interface and endpoint descriptors),
+ * but only on the first pass.  Remember what each URB of a frame used on the
+ * first pass and restore it on later passes, so that the same dissector is
+ * chosen again.  There is one map per frame, keyed by the URB's position in
+ * the frame. */
+static void
+usb_sync_iface_class(packet_info *pinfo, usb_conv_info_t *conv)
+{
+    wmem_map_t *map = (wmem_map_t *)p_get_proto_data(wmem_file_scope(), pinfo, proto_usb, USB_IFACE_CLASS_MAP);
+    unsigned seq = GPOINTER_TO_UINT(p_get_proto_data(pinfo->pool, pinfo, proto_usb, USB_IFACE_CLASS_SEQ));
+    usb_iface_class_t *ic;
+
+    p_set_proto_data(pinfo->pool, pinfo, proto_usb, USB_IFACE_CLASS_SEQ, GUINT_TO_POINTER(seq + 1));
+
+    if (!PINFO_FD_VISITED(pinfo)) {
+        if (!map) {
+            map = wmem_map_new(wmem_file_scope(), g_direct_hash, g_direct_equal);
+            p_add_proto_data(wmem_file_scope(), pinfo, proto_usb, USB_IFACE_CLASS_MAP, map);
+        }
+        ic = wmem_new(wmem_file_scope(), usb_iface_class_t);
+        ic->interfaceClass = conv->interfaceClass;
+        ic->interfaceSubclass = conv->interfaceSubclass;
+        ic->interfaceProtocol = conv->interfaceProtocol;
+        wmem_map_insert(map, GUINT_TO_POINTER(seq), ic);
+    } else if (map) {
+        ic = (usb_iface_class_t *)wmem_map_lookup(map, GUINT_TO_POINTER(seq));
+        if (ic) {
+            conv->interfaceClass = ic->interfaceClass;
+            conv->interfaceSubclass = ic->interfaceSubclass;
+            conv->interfaceProtocol = ic->interfaceProtocol;
+        }
+    }
+}
+
 static int
 try_dissect_next_protocol(proto_tree *tree, tvbuff_t *next_tvb, packet_info *pinfo,
         urb_info_t *urb, uint8_t urb_type, proto_tree *urb_tree,
@@ -4256,6 +4301,8 @@ try_dissect_next_protocol(proto_tree *tree, tvbuff_t *next_tvb, packet_info *pin
         default:
             break;
     }
+
+    usb_sync_iface_class(pinfo, urb->conv);
 
     if (pinfo->fd &&
         urb->conv->interfaceClass != IF_CLASS_UNKNOWN &&
@@ -4959,7 +5006,7 @@ dissect_usbpcap_iso_packets(packet_info *pinfo _U_, proto_tree *urb_tree, uint8_
         }
         offset += 4;
 
-        if (iso_len && data_start_offset + this_offset + iso_len <= tvb_captured_length(tvb)) {
+        if (iso_len && (uint64_t)data_start_offset + this_offset + iso_len <= tvb_captured_length(tvb)) {
             proto_tree_add_item(iso_packet_tree, hf_usb_iso_data, tvb, (int)(data_start_offset + this_offset), (int)iso_len, ENC_NA);
             proto_tree_set_appendix(iso_packet_tree, tvb, data_start_offset + this_offset, iso_len);
         }
@@ -5040,7 +5087,7 @@ dissect_linux_usb_iso_transfer(packet_info *pinfo _U_, proto_tree *urb_tree,
            URBs to -EXDEV and fills the data part with valid data.
          */
         if ((pinfo->p2p_dir==P2P_DIR_SENT || !iso_status) &&
-                iso_len && data_base + iso_off + iso_len <= tvb_captured_length(tvb)) {
+                iso_len && (uint64_t)data_base + iso_off + iso_len <= tvb_captured_length(tvb)) {
             proto_tree_add_item(iso_desc_tree, hf_usb_iso_data, tvb, data_base + iso_off, iso_len, ENC_NA);
             proto_tree_set_appendix(iso_desc_tree, tvb, data_base+iso_off, iso_len);
         }
@@ -5222,8 +5269,8 @@ dissect_usb_payload(tvbuff_t *tvb, packet_info *pinfo,
     device_product_data = (device_product_data_t *) wmem_tree_lookup32_array_le(device_to_product_table, key);
     if (device_product_data && device_product_data->bus_id == urb->bus_id &&
             device_product_data->device_address == device_address) {
-        p_add_proto_data(pinfo->pool, pinfo, proto_usb, USB_VENDOR_ID, GUINT_TO_POINTER((unsigned)device_product_data->vendor));
-        p_add_proto_data(pinfo->pool, pinfo, proto_usb, USB_PRODUCT_ID, GUINT_TO_POINTER((unsigned)device_product_data->product));
+        p_set_proto_data(pinfo->pool, pinfo, proto_usb, USB_VENDOR_ID, GUINT_TO_POINTER((unsigned)device_product_data->vendor));
+        p_set_proto_data(pinfo->pool, pinfo, proto_usb, USB_PRODUCT_ID, GUINT_TO_POINTER((unsigned)device_product_data->product));
         urb->conv->deviceVendor = device_product_data->vendor;
         urb->conv->deviceProduct = device_product_data->product;
         urb->conv->deviceVersion = device_product_data->device;
@@ -5232,14 +5279,14 @@ dissect_usb_payload(tvbuff_t *tvb, packet_info *pinfo,
     device_protocol_data = (device_protocol_data_t *) wmem_tree_lookup32_array_le(device_to_protocol_table, key);
     if (device_protocol_data && device_protocol_data->bus_id == urb->bus_id &&
             device_protocol_data->device_address == device_address) {
-        p_add_proto_data(pinfo->pool, pinfo, proto_usb, USB_DEVICE_CLASS, GUINT_TO_POINTER(device_protocol_data->protocol >> 16));
-        p_add_proto_data(pinfo->pool, pinfo, proto_usb, USB_DEVICE_SUBCLASS, GUINT_TO_POINTER((device_protocol_data->protocol >> 8) & 0xFF));
-        p_add_proto_data(pinfo->pool, pinfo, proto_usb, USB_DEVICE_PROTOCOL, GUINT_TO_POINTER(device_protocol_data->protocol & 0xFF));
+        p_set_proto_data(pinfo->pool, pinfo, proto_usb, USB_DEVICE_CLASS, GUINT_TO_POINTER(device_protocol_data->protocol >> 16));
+        p_set_proto_data(pinfo->pool, pinfo, proto_usb, USB_DEVICE_SUBCLASS, GUINT_TO_POINTER((device_protocol_data->protocol >> 8) & 0xFF));
+        p_set_proto_data(pinfo->pool, pinfo, proto_usb, USB_DEVICE_PROTOCOL, GUINT_TO_POINTER(device_protocol_data->protocol & 0xFF));
         urb->device_protocol = device_protocol_data->protocol;
     }
 
-    p_add_proto_data(pinfo->pool, pinfo, proto_usb, USB_BUS_ID, GUINT_TO_POINTER((unsigned)urb->bus_id));
-    p_add_proto_data(pinfo->pool, pinfo, proto_usb, USB_DEVICE_ADDRESS, GUINT_TO_POINTER((unsigned)device_address));
+    p_set_proto_data(pinfo->pool, pinfo, proto_usb, USB_BUS_ID, GUINT_TO_POINTER((unsigned)urb->bus_id));
+    p_set_proto_data(pinfo->pool, pinfo, proto_usb, USB_DEVICE_ADDRESS, GUINT_TO_POINTER((unsigned)device_address));
 
     if (tvb_captured_length_remaining(tvb, offset) > 0) {
         next_tvb = tvb_new_subset_remaining(tvb, offset);
@@ -5376,7 +5423,7 @@ static int dissect_freebsd_usb_frames(proto_tree *tree, tvbuff_t *tvb,
                                     offset + dissected, framelen - dissected,
                                     ENC_NA);
             }
-            offset += WS_ROUNDUP_4(framelen);
+            offset += (int)WS_ROUNDUP_4((uint64_t)framelen);
         }
         proto_item_set_end(ti, tvb, offset);
     }
@@ -5434,7 +5481,7 @@ static int freebsd_collect_frame_data(proto_tree *tree, tvbuff_t *tvb,
                 tvb_composite_append(composite, chunk);
                 data_frame_count++;
             }
-            offset += WS_ROUNDUP_4(framelen);
+            offset += (int)WS_ROUNDUP_4((uint64_t)framelen);
         }
         proto_item_set_end(ti, tvb, offset);
     }

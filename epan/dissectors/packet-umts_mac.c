@@ -246,6 +246,12 @@ static uint16_t tree_add_common_dcch_dtch_fields(tvbuff_t *tvb, packet_info *pin
                         pinfo->destport, pinfo->srcport, NO_ADDR_B);
         if (p_conv != NULL) {
             umts_fp_conversation_info = (umts_fp_conversation_info_t *)conversation_get_proto_data(p_conv, proto_fp);
+            /* The per-frame fp_info may not come from this conversation
+             * (FP hint, DCT2000, K12), so channel_specific_info is only
+             * usable if the conversation is of the same channel type. */
+            if (umts_fp_conversation_info && umts_fp_conversation_info->channel != fpinf->channel) {
+                umts_fp_conversation_info = NULL;
+            }
         }
         /* Trying to resolve the U-RNTI for this C-RNTI based on the channel type*/
         switch(fpinf->channel){
@@ -268,24 +274,41 @@ static uint16_t tree_add_common_dcch_dtch_fields(tvbuff_t *tvb, packet_info *pin
                 }
                 break;
         }
-        if(channel_rnti_map) {
-            fp_crnti_allocation_info = (fp_crnti_allocation_info_t *)wmem_tree_lookup32(channel_rnti_map, c_rnti);
-        }
-        /* If not found in the RACH/FACH channel's map, Look in the global RNTIs map */
-        if(fp_crnti_allocation_info == NULL) {
-            fp_crnti_allocation_info = (fp_crnti_allocation_info_t *)wmem_tree_lookup32(rrc_global_urnti_crnti_map, c_rnti);
-            if(fp_crnti_allocation_info != NULL) {
-                /* If found in the global map, check how many times it was retrieved (including this one) */
-                fp_crnti_allocation_info->global_retrieval_count++;
-                /* If seen 2 times (RACH + fast FACH) remove from global map */
-                if(fp_crnti_allocation_info->global_retrieval_count == 2) {
-                    wmem_tree_remove32(rrc_global_urnti_crnti_map, c_rnti);
-                }
-                /* Also add to this channel's map for later retrieval */
-                if(channel_rnti_map) {
-                    wmem_tree_insert32(channel_rnti_map, c_rnti, (void *)fp_crnti_allocation_info);
+        if (PINFO_FD_VISITED(pinfo)) {
+            /* Use what the first pass resolved for this transport block. */
+            wmem_map_t *urnti_map = (wmem_map_t *)p_get_proto_data(wmem_file_scope(), pinfo, proto_umts_mac, UMTS_MAC_URNTI_KEY);
+            if (urnti_map) {
+                fp_crnti_allocation_info = (fp_crnti_allocation_info_t *)wmem_map_lookup(urnti_map, GUINT_TO_POINTER(fpinf->cur_tb));
+            }
+        } else {
+            wmem_map_t *urnti_map;
+            if(channel_rnti_map) {
+                fp_crnti_allocation_info = (fp_crnti_allocation_info_t *)wmem_tree_lookup32(channel_rnti_map, c_rnti);
+            }
+            /* If not found in the RACH/FACH channel's map, Look in the global RNTIs map */
+            if(fp_crnti_allocation_info == NULL) {
+                fp_crnti_allocation_info = (fp_crnti_allocation_info_t *)wmem_tree_lookup32(rrc_global_urnti_crnti_map, c_rnti);
+                if(fp_crnti_allocation_info != NULL) {
+                    /* If found in the global map, check how many times it was retrieved (including this one) */
+                    fp_crnti_allocation_info->global_retrieval_count++;
+                    /* If seen 2 times (RACH + fast FACH) remove from global map */
+                    if(fp_crnti_allocation_info->global_retrieval_count == 2) {
+                        wmem_tree_remove32(rrc_global_urnti_crnti_map, c_rnti);
+                    }
+                    /* Also add to this channel's map for later retrieval */
+                    if(channel_rnti_map) {
+                        wmem_tree_insert32(channel_rnti_map, c_rnti, (void *)fp_crnti_allocation_info);
+                    }
                 }
             }
+            /* Keep the result for this transport block for later passes
+             * (one map per frame, keyed by the transport block). */
+            urnti_map = (wmem_map_t *)p_get_proto_data(wmem_file_scope(), pinfo, proto_umts_mac, UMTS_MAC_URNTI_KEY);
+            if (urnti_map == NULL) {
+                urnti_map = wmem_map_new(wmem_file_scope(), g_direct_hash, g_direct_equal);
+                p_add_proto_data(wmem_file_scope(), pinfo, proto_umts_mac, UMTS_MAC_URNTI_KEY, urnti_map);
+            }
+            wmem_map_insert(urnti_map, GUINT_TO_POINTER(fpinf->cur_tb), fp_crnti_allocation_info);
         }
         /* Choosing between resolved U-RNTI (if found) or the C-RNTI as UE-ID for RLC */
         if(fp_crnti_allocation_info != NULL) {
@@ -370,7 +393,7 @@ static int dissect_mac_fdd_rach(tvbuff_t *tvb, packet_info *pinfo, proto_tree *t
     macinf = (umts_mac_info *)p_get_proto_data(wmem_file_scope(), pinfo, proto_umts_mac, 0);
     fpinf  = (fp_info *)p_get_proto_data(wmem_file_scope(), pinfo, proto_fp, 0);
     rlcinf = (rlc_info *)p_get_proto_data(wmem_file_scope(), pinfo, proto_umts_rlc, 0);
-    if (!macinf || !fpinf) {
+    if (!macinf || !fpinf || !rlcinf) {
         proto_tree_add_expert_remaining(rach_tree, pinfo, &ei_mac_per_frame_info_missing, tvb, 0);
         return 1;
     }
@@ -468,7 +491,7 @@ static int dissect_mac_fdd_fach(tvbuff_t *tvb, packet_info *pinfo, proto_tree *t
     fpinf  = (fp_info *)p_get_proto_data(wmem_file_scope(), pinfo, proto_fp, 0);
     rlcinf = (rlc_info *)p_get_proto_data(wmem_file_scope(), pinfo, proto_umts_rlc, 0);
 
-    if (!macinf || !fpinf) {
+    if (!macinf || !fpinf || !rlcinf) {
         proto_tree_add_expert_remaining(fach_tree, pinfo, &ei_mac_per_frame_info_missing, tvb, 0);
         return 1;
     }
@@ -724,7 +747,7 @@ static bool init_frag(tvbuff_t * tvb, body_parts * bp, unsigned length, unsigned
 
 static void mac_is_copy(mac_is_sdu * sdu, mac_is_fragment * frag, unsigned total_length, bool reverse)
 {
-    DISSECTOR_ASSERT(sdu->length+frag->length <= total_length);
+    /* reassemble() has checked that the fragments fit into total_length. */
     if (reverse) {
         memcpy(sdu->data+total_length-frag->length-sdu->length, frag->data, frag->length);
     } else {
@@ -737,12 +760,36 @@ static void mac_is_copy(mac_is_sdu * sdu, mac_is_fragment * frag, unsigned total
 /*
  * @param length Length of whole SDU, it will be verified.
  */
-static tvbuff_t * reassemble(tvbuff_t * tvb, body_parts ** body_parts_array, uint16_t head_tsn, unsigned length, mac_is_channel * ch, unsigned frame_num)
+static tvbuff_t * reassemble(tvbuff_t * tvb, packet_info *pinfo, body_parts ** body_parts_array, uint16_t head_tsn, unsigned length, mac_is_channel * ch, unsigned frame_num)
 {
     mac_is_sdu * sdu;
     mac_is_fragment * f;
     uint16_t i;
+    unsigned total, count = 0;
     GHashTable * sdus;
+
+    /* Check the whole chain before changing any state: a head, middle
+     * segments up to the slot that holds the tail, and a total that fits
+     * the SDU length. */
+    if (body_parts_array[head_tsn]->head == NULL) {
+        expert_add_info(pinfo, NULL, &ei_mac_macis_bad_fragment);
+        return NULL;
+    }
+    total = body_parts_array[head_tsn]->head->length;
+    for (i = (head_tsn+1)%MAX_TSN;
+         body_parts_array[i]->middle != NULL && body_parts_array[i]->tail == NULL;
+         i = (i+1)%MAX_TSN) {
+        total += body_parts_array[i]->middle->length;
+        if (++count >= MAX_TSN || total > length) {
+            expert_add_info(pinfo, NULL, &ei_mac_macis_bad_fragment);
+            return NULL;
+        }
+    }
+    if (body_parts_array[i]->tail == NULL ||
+        total + body_parts_array[i]->tail->length > length) {
+        expert_add_info(pinfo, NULL, &ei_mac_macis_bad_fragment);
+        return NULL;
+    }
 
     /* Find frag->sdu hash table for this channel. */
     sdus = (GHashTable *)g_hash_table_lookup(mac_is_sdus, ch);
@@ -766,15 +813,13 @@ static tvbuff_t * reassemble(tvbuff_t * tvb, body_parts ** body_parts_array, uin
     sdu->fragments = f; /* Set up fragments list to point at head. */
     sdu->frame_num = frame_num; /* Frame number where reassembly is being done. */
 
-    for (i = (head_tsn+1)%MAX_TSN; body_parts_array[i]->middle != NULL; i = (i+1)%MAX_TSN)
+    for (i = (head_tsn+1)%MAX_TSN; body_parts_array[i]->middle != NULL && body_parts_array[i]->tail == NULL; i = (i+1)%MAX_TSN)
     {
         f = f->next = body_parts_array[i]->middle; /* Iterate through. */
         g_hash_table_insert(sdus, f, sdu); /* Insert middle->sdu mapping. */
         body_parts_array[i]->middle = NULL; /* Reset. */
         mac_is_copy(sdu, f, length, false); /* Copy middle data into SDU. */
     }
-    DISSECTOR_ASSERT(body_parts_array[i]->tail != NULL);
-
     f->next = body_parts_array[i]->tail;
     g_hash_table_insert(sdus, f->next, sdu); /* Insert tail->sdu mapping. */
     body_parts_array[i]->tail = NULL; /* Reset tail. */
@@ -867,7 +912,7 @@ static unsigned find_tail(body_parts ** body_parts_array, uint16_t tsn)
 {
     unsigned length = 0;
     size_t count = 0;
-    for (tsn = (tsn+1)%MAX_TSN; body_parts_array[tsn]->middle != NULL; tsn = (tsn+1)%MAX_TSN) {
+    for (tsn = (tsn+1)%MAX_TSN; body_parts_array[tsn]->middle != NULL && body_parts_array[tsn]->tail == NULL; tsn = (tsn+1)%MAX_TSN) {
         /* All slots are middle segments, there is no tail. */
         if (++count >= MAX_TSN)
             return 0;
@@ -921,7 +966,7 @@ static tvbuff_t * mac_is_add_fragment(tvbuff_t * tvb _U_, packet_info *pinfo, pr
                 head_length = find_head(body_parts_array, &tsn);
                 if (head_length > 0) {
                     /* tsn is now TSN of head */
-                    return reassemble(tvb, body_parts_array, tsn, tail_length+head_length+maclength, &ch, pinfo->num);
+                    return reassemble(tvb, pinfo, body_parts_array, tsn, tail_length+head_length+maclength, &ch, pinfo->num);
                 }
             }
             /* XXX: haven't confirmed if case when middle segment comes last
@@ -937,7 +982,7 @@ static tvbuff_t * mac_is_add_fragment(tvbuff_t * tvb _U_, packet_info *pinfo, pr
             length += find_head(body_parts_array, &tsn);
             if (length > maclength) {
                 /* tsn is now TSN of head */
-                return reassemble(tvb, body_parts_array, tsn, length, &ch, pinfo->num);
+                return reassemble(tvb, pinfo, body_parts_array, tsn, length, &ch, pinfo->num);
             }
         }
         /* If last SDU is first segment of next. A head. */
@@ -949,7 +994,7 @@ static tvbuff_t * mac_is_add_fragment(tvbuff_t * tvb _U_, packet_info *pinfo, pr
             }
             length += find_tail(body_parts_array, tsn);
             if (length > maclength) {
-                return reassemble(tvb, body_parts_array, tsn, length, &ch, pinfo->num);
+                return reassemble(tvb, pinfo, body_parts_array, tsn, length, &ch, pinfo->num);
             }
         /* If our SDU is not fragmented. */
         } else {
@@ -1066,7 +1111,7 @@ static int dissect_mac_fdd_edch_type2(tvbuff_t *tvb, packet_info *pinfo, proto_t
     uint16_t tsn;
     proto_item *pi, *temp;
     proto_tree *macis_pdu_tree, *macis_sdu_tree;
-    umts_mac_is_info * mac_is_info = (umts_mac_is_info *)p_get_proto_data(wmem_file_scope(), pinfo, proto_umts_mac, 0);
+    umts_mac_is_info * mac_is_info = (umts_mac_is_info *)p_get_proto_data(wmem_file_scope(), pinfo, proto_umts_mac, UMTS_MAC_IS_INFO_KEY);
     rlc_info * rlcinf = (rlc_info *)p_get_proto_data(wmem_file_scope(), pinfo, proto_umts_rlc, 0);
     struct fp_info *p_fp_info = (struct fp_info *)p_get_proto_data(wmem_file_scope(), pinfo, proto_fp, 0);
 

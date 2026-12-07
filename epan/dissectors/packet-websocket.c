@@ -47,8 +47,16 @@ static dissector_handle_t sip_handle;
 #define WEBSOCKET_JSON 2
 #define WEBSOCKET_SIP 3
 
-/* Use key values counting down from UINT32_MAX to avoid clash with pkt_info proto_data key */
-#define FRAG_DATA_KEY (UINT32_MAX - 0)
+/* Proto data keys. The file scope data of a frame is one map (WS_PD_FRAME)
+ * from the number of the data PDU in the frame, counted from 1 in dissection
+ * order, to a websocket_pdu_t. A frame can hold any number of PDUs, so a
+ * proto data entry per PDU would make every lookup walk the frame's list.
+ * WS_PD_INDEX is the packet scope counter of the PDUs dissected so far in
+ * the current pass over the frame. WS_PD_BUDGET is the packet scope number
+ * of decompressed bytes that the messages of the frame may still keep. */
+#define WS_PD_FRAME 0
+#define WS_PD_INDEX 1
+#define WS_PD_BUDGET 2
 
 static int   pref_text_type             = WEBSOCKET_NONE;
 static bool pref_decompress         = true;
@@ -67,20 +75,27 @@ typedef struct {
   zlib_streamp  server_take_over_context;
   zlib_streamp  client_take_over_context;
 #endif /* USE_ZLIB_OR_ZLIBNG */
-  uint32_t      frag_id;
+  uint32_t      frag_id[2]; /* current reassembly id, by direction (from_server) */
   /* The following two parameters are only valid on the first linear pass. */
   uint8_t       first_frag_opcode;
   bool          first_frag_pmc;
   uint8_t       http_version;
 } websocket_conv_t;
 
-#ifdef USE_ZLIB_OR_ZLIBNG
 typedef struct {
   uint8_t *decompr_payload;
   unsigned decompr_len;
   bool     truncated;
 } websocket_packet_t;
-#endif /* USE_ZLIB_OR_ZLIBNG */
+
+/* What the first pass learned about one data PDU of a frame. */
+typedef struct {
+  websocket_packet_t *pkt;         /* result of the decompression, if any */
+  uint32_t            frag_id;     /* reassembly id, if the PDU is a fragment */
+  uint8_t             frag_opcode; /* opcode and pmc of the first fragment, */
+  bool                frag_pmc;    /* set on the PDU that completes a reassembly */
+  bool                frag_done;
+} websocket_pdu_t;
 
 static int websocket_follow_tap;
 
@@ -188,16 +203,47 @@ static const fragment_items ws_frag_items = {
     "websocket fragments"
 };
 
-typedef struct {
-  uint8_t opcode;
-  bool    pmc;
-} websocket_frag_t;
-
 static dissector_table_t port_subdissector_table;
 static dissector_table_t protocol_subdissector_table;
 static heur_dissector_list_t heur_subdissector_list;
 
 static reassembly_table ws_reassembly_table;
+
+/* The next reassembly id. It is only used on the first pass. */
+static uint32_t websocket_frag_id_counter;
+
+/*
+ * Return the record for the next data PDU of this frame, or NULL if there
+ * is none (a later pass over a frame whose first pass did not get here).
+ * The PDUs are numbered in dissection order, which is the same in every pass.
+ */
+static websocket_pdu_t *
+websocket_get_pdu(packet_info *pinfo)
+{
+  unsigned     *counter = (unsigned *)p_get_proto_data(pinfo->pool, pinfo, proto_websocket, WS_PD_INDEX);
+  wmem_map_t   *map;
+  websocket_pdu_t *pdu;
+
+  if (counter == NULL) {
+    counter = wmem_new0(pinfo->pool, unsigned);
+    p_add_proto_data(pinfo->pool, pinfo, proto_websocket, WS_PD_INDEX, counter);
+  }
+  (*counter)++;
+
+  map = (wmem_map_t *)p_get_proto_data(wmem_file_scope(), pinfo, proto_websocket, WS_PD_FRAME);
+  if (map == NULL) {
+    if (PINFO_FD_VISITED(pinfo))
+      return NULL;
+    map = wmem_map_new(wmem_file_scope(), g_direct_hash, g_direct_equal);
+    p_add_proto_data(wmem_file_scope(), pinfo, proto_websocket, WS_PD_FRAME, map);
+  }
+  pdu = (websocket_pdu_t *)wmem_map_lookup(map, GUINT_TO_POINTER(*counter));
+  if (pdu == NULL && !PINFO_FD_VISITED(pinfo)) {
+    pdu = wmem_new0(wmem_file_scope(), websocket_pdu_t);
+    wmem_map_insert(map, GUINT_TO_POINTER(*counter), pdu);
+  }
+  return pdu;
+}
 
 static tvbuff_t *
 tvb_unmasked(tvbuff_t *tvb, packet_info *pinfo, const unsigned offset, unsigned payload_length, const uint8_t *masking_key)
@@ -278,12 +324,31 @@ websocket_init_z_stream_context(int8_t wbits)
 /* Same constants as tvbuff_zlib.c */
 #define TVB_Z_MIN_BUFSIZ 32768
 #define TVB_Z_MAX_BUFSIZ 1048576 * 10
-/* Maximum decompressed size kept per message; the rest is inflated and
- * discarded so that the sliding window stays in sync. */
+/* Maximum decompressed size kept per message, and in all messages of a
+ * frame together; the rest is inflated and discarded so that the sliding
+ * window stays in sync. */
 #define WS_MAX_DECOMPRESSED (10U * 1024U * 1024U)
+#define WS_MAX_DECOMPRESSED_FRAME (64U * 1024U * 1024U)
+/* The decompressed data is kept for the life of the capture file, because
+ * with context takeover a message cannot be inflated again on its own. Keep
+ * at most WS_KEEP_BASE bytes plus WS_KEEP_RATIO times the compressed bytes
+ * seen in the file; deflate can expand about 1000:1. Messages are inflated
+ * only on the first pass, in frame order, so the totals do not depend on
+ * how often a frame is dissected again. */
+#define WS_KEEP_BASE  (64U * 1024U * 1024U)
+#define WS_KEEP_RATIO 64U
+static uint64_t ws_compr_seen;
+static uint64_t ws_decompr_kept;
+
+static void
+websocket_cleanup(void)
+{
+  ws_compr_seen = 0;
+  ws_decompr_kept = 0;
+}
 
 static bool
-websocket_uncompress(tvbuff_t* tvb, packet_info* pinfo, zlib_streamp z_strm, tvbuff_t** uncompressed_tvb, uint32_t key, bool *truncated)
+websocket_uncompress(tvbuff_t* tvb, packet_info* pinfo, zlib_streamp z_strm, tvbuff_t** uncompressed_tvb, websocket_pdu_t *pdu, bool *truncated)
 {
   /*
    * Decompressing a message: append "0x00 0x00 0xff 0xff" to the end of
@@ -293,11 +358,27 @@ websocket_uncompress(tvbuff_t* tvb, packet_info* pinfo, zlib_streamp z_strm, tvb
   uint8_t  *decompr_payload = NULL;
   unsigned  decompr_len = 0;
   unsigned  compr_len, decompr_buf_len;
+  unsigned  max_decompr = WS_MAX_DECOMPRESSED;
+  unsigned *budget;
+  uint64_t  file_allowance;
   uint8_t  *compr_payload, *decompr_buf;
   int       err;
 
   *truncated = false;
+  budget = (unsigned *)p_get_proto_data(pinfo->pool, pinfo, proto_websocket, WS_PD_BUDGET);
+  if (budget == NULL) {
+    budget = wmem_new(pinfo->pool, unsigned);
+    *budget = WS_MAX_DECOMPRESSED_FRAME;
+    p_add_proto_data(pinfo->pool, pinfo, proto_websocket, WS_PD_BUDGET, budget);
+  }
+  if (*budget < max_decompr)
+    max_decompr = *budget;
   compr_len = tvb_captured_length(tvb) + 4;
+  ws_compr_seen += compr_len;
+  file_allowance = WS_KEEP_BASE + WS_KEEP_RATIO * ws_compr_seen;
+  file_allowance = file_allowance > ws_decompr_kept ? file_allowance - ws_decompr_kept : 0;
+  if (file_allowance < max_decompr)
+    max_decompr = (unsigned)file_allowance;
   compr_payload = (uint8_t *)wmem_alloc(pinfo->pool, compr_len);
   tvb_memcpy(tvb, compr_payload, 0, compr_len-4);
   compr_payload[compr_len-4] = compr_payload[compr_len-3] = 0x00;
@@ -335,12 +416,12 @@ websocket_uncompress(tvbuff_t* tvb, packet_info* pinfo, zlib_streamp z_strm, tvb
          * probably gets left in a bad state.  */
         continue;
       }
-      if (avail_bytes && decompr_len >= WS_MAX_DECOMPRESSED) {
+      if (avail_bytes && decompr_len >= max_decompr) {
         *truncated = true;
         avail_bytes = 0;
-      } else if (avail_bytes > WS_MAX_DECOMPRESSED - decompr_len) {
+      } else if (avail_bytes > max_decompr - decompr_len) {
         *truncated = true;
-        avail_bytes = WS_MAX_DECOMPRESSED - decompr_len;
+        avail_bytes = max_decompr - decompr_len;
       }
       if (avail_bytes) {
         decompr_payload = (uint8_t *)wmem_realloc(wmem_file_scope(), decompr_payload,
@@ -351,16 +432,22 @@ websocket_uncompress(tvbuff_t* tvb, packet_info* pinfo, zlib_streamp z_strm, tvb
     }
   } while (err == Z_OK);
 
+  wmem_free(pinfo->pool, decompr_buf);
+  wmem_free(pinfo->pool, compr_payload);
+  *budget -= decompr_len;
+
   if (err == Z_STREAM_END || err == Z_BUF_ERROR) {
     /* Data was (partially) uncompressed. */
     websocket_packet_t *pkt_info = wmem_new0(wmem_file_scope(), websocket_packet_t);
     pkt_info->truncated = *truncated;
+    ws_decompr_kept += decompr_len;
     if (decompr_len > 0) {
       pkt_info->decompr_payload = decompr_payload;
       pkt_info->decompr_len = decompr_len;
       *uncompressed_tvb = tvb_new_child_real_data(tvb, decompr_payload, decompr_len, decompr_len);
     }
-    p_add_proto_data(wmem_file_scope(), pinfo, proto_websocket, key, pkt_info);
+    if (pdu)
+      pdu->pkt = pkt_info;
     return true;
   } else {
     /* decompression failed */
@@ -407,7 +494,7 @@ dissect_websocket_control_frame(tvbuff_t *tvb, packet_info *pinfo, proto_tree *t
 }
 
 static void
-dissect_websocket_data_frame(tvbuff_t *tvb, packet_info *pinfo, proto_tree *tree, proto_tree *pl_tree, uint8_t opcode, websocket_conv_t *websocket_conv, bool pmc _U_, int raw_offset _U_, bool from_server _U_)
+dissect_websocket_data_frame(tvbuff_t *tvb, packet_info *pinfo, proto_tree *tree, proto_tree *pl_tree, uint8_t opcode, websocket_conv_t *websocket_conv, bool pmc _U_, websocket_pdu_t *pdu _U_, bool from_server _U_)
 {
   proto_item         *ti;
   dissector_handle_t  handle = NULL;
@@ -444,18 +531,17 @@ dissect_websocket_data_frame(tvbuff_t *tvb, packet_info *pinfo, proto_tree *tree
       }
 
       if (z_strm) {
-        uncompress_ok = websocket_uncompress(tvb, pinfo, z_strm, &uncompressed, raw_offset, &truncated);
+        uncompress_ok = websocket_uncompress(tvb, pinfo, z_strm, &uncompressed, pdu, &truncated);
       } else {
         /* no context take over, initialize a new context */
         z_strm = wmem_new0(pinfo->pool, zlib_stream);
         if (ZLIB_PREFIX(inflateInit2)(z_strm, wbits) == Z_OK) {
-          uncompress_ok = websocket_uncompress(tvb, pinfo, z_strm, &uncompressed, raw_offset, &truncated);
+          uncompress_ok = websocket_uncompress(tvb, pinfo, z_strm, &uncompressed, pdu, &truncated);
         }
         ZLIB_PREFIX(inflateEnd)(z_strm);
       }
     } else {
-      websocket_packet_t *pkt_info =
-          (websocket_packet_t *)p_get_proto_data(wmem_file_scope(), pinfo, proto_websocket, raw_offset);
+      websocket_packet_t *pkt_info = pdu ? pdu->pkt : NULL;
       if (pkt_info) {
         uncompress_ok = true;
         truncated = pkt_info->truncated;
@@ -475,7 +561,12 @@ dissect_websocket_data_frame(tvbuff_t *tvb, packet_info *pinfo, proto_tree *tree
     }
     if (truncated) {
       proto_tree_add_expert_format(tree, pinfo, &ei_ws_decompression_truncated, tvb, 0, 0,
-                                   "Decompressed payload truncated to %u bytes", WS_MAX_DECOMPRESSED);
+                                   "Decompressed payload truncated to %u bytes",
+                                   uncompressed ? tvb_captured_length(uncompressed) : 0);
+      if (!uncompressed) {
+        /* Nothing was kept, do not dissect the compressed data. */
+        return;
+      }
     }
   }
 #endif /* USE_ZLIB_OR_ZLIBNG */
@@ -572,7 +663,7 @@ websocket_parse_extensions(websocket_conv_t *websocket_conv, const char *str)
 }
 
 static void
-dissect_websocket_payload(tvbuff_t *tvb, packet_info *pinfo, proto_tree *tree, proto_tree *ws_tree, bool fin, uint8_t opcode, websocket_conv_t *websocket_conv, bool pmc, int raw_offset, unsigned masked_payload_length, bool from_server)
+dissect_websocket_payload(tvbuff_t *tvb, packet_info *pinfo, proto_tree *tree, proto_tree *ws_tree, bool fin, uint8_t opcode, websocket_conv_t *websocket_conv, bool pmc, unsigned masked_payload_length, bool from_server)
 {
   const unsigned      offset = 0, length = tvb_reported_length(tvb);
   const unsigned      capture_length = tvb_captured_length(tvb);
@@ -580,6 +671,7 @@ dissect_websocket_payload(tvbuff_t *tvb, packet_info *pinfo, proto_tree *tree, p
   proto_tree         *pl_tree;
   tvbuff_t           *tvb_appdata;
   tvbuff_t           *frag_tvb = NULL;
+  websocket_pdu_t    *pdu;
 
   /* Payload */
   ti = proto_tree_add_item(ws_tree, hf_ws_payload, tvb, offset, length, ENC_NA);
@@ -599,6 +691,9 @@ dissect_websocket_payload(tvbuff_t *tvb, packet_info *pinfo, proto_tree *tree, p
     return;
   }
 
+  /* The state of this PDU kept from the first pass */
+  pdu = websocket_get_pdu(pinfo);
+
   /* According to RFC 6455 5.5, control frames can be interjected in the
    * middle of a fragmented message, can have a payload, and MUST NOT be
    * fragmented. So we do not save the first frag opcode and pmc until now.
@@ -612,6 +707,9 @@ dissect_websocket_payload(tvbuff_t *tvb, packet_info *pinfo, proto_tree *tree, p
 
     websocket_conv->first_frag_opcode = opcode;
     websocket_conv->first_frag_pmc = pmc;
+    /* Every message gets its own reassembly id, so that two messages
+     * completed in one frame are not mixed up on later passes. */
+    websocket_conv->frag_id[from_server] = ++websocket_frag_id_counter;
   }
 
   bool save_fragmented = pinfo->fragmented;
@@ -622,14 +720,13 @@ dissect_websocket_payload(tvbuff_t *tvb, packet_info *pinfo, proto_tree *tree, p
 
     pinfo->fragmented = true;
 
-    /* XXX - The same fragment ID is used for all reassemblies on this
-     * conversation. Note this doesn't work properly if more than one
-     * reassembly for the same conversation completes in the same frame
-     * in the capture file. That should be rare in practice, though.
-     * (This is a common issue with fragment_add_seq_next.)
-     */
+    /* The reassembly id of the message is chosen on the first pass and
+     * kept for the PDU, the conversation only has the latest one. */
+    if (pdu && !PINFO_FD_VISITED(pinfo)) {
+      pdu->frag_id = websocket_conv->frag_id[from_server];
+    }
     frag_msg = fragment_add_seq_next(&ws_reassembly_table, tvb, offset,
-              pinfo, websocket_conv->frag_id,
+              pinfo, pdu ? pdu->frag_id : websocket_conv->frag_id[from_server],
               NULL, tvb_captured_length_remaining(tvb, offset),
               !fin);
     frag_tvb = process_reassembled_data(tvb, offset, pinfo,
@@ -641,21 +738,21 @@ dissect_websocket_payload(tvbuff_t *tvb, packet_info *pinfo, proto_tree *tree, p
     /* Fragments were fully reassembled. */
     tvb_appdata = frag_tvb;
 
-    websocket_frag_t *frag_data;
-
-    if (!PINFO_FD_VISITED(pinfo)) {
+    if (pdu && !PINFO_FD_VISITED(pinfo)) {
       /* First time fragments fully reassembled, store opcode from first fragment */
-      frag_data = wmem_new(wmem_file_scope(), websocket_frag_t);
-      frag_data->opcode = websocket_conv->first_frag_opcode;
-      frag_data->pmc = websocket_conv->first_frag_pmc;
-      p_add_proto_data(wmem_file_scope(), pinfo, proto_websocket, FRAG_DATA_KEY, frag_data);
-    } else {
-      /* Lookup opcode and pmc from first fragment */
-      frag_data = p_get_proto_data(wmem_file_scope(), pinfo, proto_websocket, FRAG_DATA_KEY);
-      DISSECTOR_ASSERT(frag_data);
+      pdu->frag_opcode = websocket_conv->first_frag_opcode;
+      pdu->frag_pmc = websocket_conv->first_frag_pmc;
+      pdu->frag_done = true;
     }
-    opcode = frag_data->opcode;
-    pmc = frag_data->pmc;
+    if (pdu && pdu->frag_done) {
+      /* Opcode and pmc from first fragment */
+      opcode = pdu->frag_opcode;
+      pmc = pdu->frag_pmc;
+    } else {
+      /* Cannot happen, the reassembly was found on this pass */
+      pinfo->fragmented = save_fragmented;
+      return;
+    }
   } else {
     /* Right now this is exactly the same, this may change when exts. are added.
     tvb_appdata = tvb_new_subset_length(tvb, offset, length);
@@ -672,14 +769,13 @@ dissect_websocket_payload(tvbuff_t *tvb, packet_info *pinfo, proto_tree *tree, p
     return;
   }
 
-  dissect_websocket_data_frame(tvb_appdata, pinfo, tree, pl_tree, opcode, websocket_conv, pmc, raw_offset, from_server);
+  dissect_websocket_data_frame(tvb_appdata, pinfo, tree, pl_tree, opcode, websocket_conv, pmc, pdu, from_server);
   pinfo->fragmented = save_fragmented;
 }
 
 static int
 dissect_websocket_frame(tvbuff_t *tvb, packet_info *pinfo, proto_tree *tree, void *data)
 {
-  static uint32_t frag_id_counter = 0;
   proto_item       *ti, *ti_len;
   uint8_t           opcode;
   bool              mask, fin, pmc = false;
@@ -700,7 +796,8 @@ dissect_websocket_frame(tvbuff_t *tvb, packet_info *pinfo, proto_tree *tree, voi
   websocket_conv = (websocket_conv_t *)conversation_get_proto_data(conv, proto_websocket);
   if (!websocket_conv) {
     websocket_conv = wmem_new0(wmem_file_scope(), websocket_conv_t);
-    websocket_conv->frag_id = ++frag_id_counter;
+    websocket_conv->frag_id[0] = ++websocket_frag_id_counter;
+    websocket_conv->frag_id[1] = ++websocket_frag_id_counter;
 
     if (http_info) {
       /* The header value may be packet scope (HTTP/2, HTTP/3). */
@@ -812,7 +909,7 @@ dissect_websocket_frame(tvbuff_t *tvb, packet_info *pinfo, proto_tree *tree, voi
     } else {
       tvb_payload = tvb_new_subset_length(tvb, payload_offset, payload_length);
     }
-    dissect_websocket_payload(tvb_payload, pinfo, tree, ws_tree, fin, opcode, websocket_conv, pmc, tvb_raw_offset(tvb), (mask ? payload_length : 0), from_server);
+    dissect_websocket_payload(tvb_payload, pinfo, tree, ws_tree, fin, opcode, websocket_conv, pmc, (mask ? payload_length : 0), from_server);
   }
 
   return tvb_captured_length(tvb);
@@ -1134,6 +1231,9 @@ proto_register_websocket(void)
   expert_register_field_array(expert_websocket, ei, array_length(ei));
 
   websocket_handle = register_dissector("websocket", dissect_websocket, proto_websocket);
+#ifdef USE_ZLIB_OR_ZLIBNG
+  register_cleanup_routine(websocket_cleanup);
+#endif
   websocket_tcp_handle = register_dissector("websocket_tcp", dissect_websocket_tcp, proto_websocket);
 
   websocket_module = prefs_register_protocol(proto_websocket, NULL);

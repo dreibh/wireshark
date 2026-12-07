@@ -209,6 +209,9 @@ static expert_field ei_nt_ace_extends_beyond_data;
 static expert_field ei_nt_ace_cond_too_deep;
 static expert_field ei_nt_ace_sra_bad_count;
 static expert_field ei_nt_ace_sra_bad_value_offset;
+static expert_field ei_nt_ace_sra_bad_name_offset;
+static expert_field ei_nt_ace_sra_too_many_value_bytes;
+static expert_field ei_nt_ace_cond_bad_len;
 static expert_field ei_nt_ace_extends_beyond_reassembled_data;
 static expert_field ei_nt_group_sid_beyond_data;
 static expert_field ei_nt_group_sid_beyond_reassembled_data;
@@ -2862,14 +2865,21 @@ dissect_nt_ace_system_resource_attribute(tvbuff_t *tvb, packet_info* pinfo, int 
 	proto_tree_add_uint(sra_tree, hf_nt_ace_sra_name_offset,
 			    tvb, offset, sizeof(name), name);
 
-	int name_offset = (start_offset + name);
-	unsigned name_len = tvb_unicode_strsize(tvb, name_offset);
-	proto_item *name_item;
-	name_item = proto_tree_add_item(sra_tree, hf_nt_ace_sra_name,
-					tvb, name_offset, name_len,
-					ENC_UTF_16 | ENC_LITTLE_ENDIAN);
-	proto_item_append_text(sra_item, ": %s=",
-			       proto_item_get_display_repr(pinfo->pool, name_item));
+	/* The name and the values must lie within the ACE: dissect them in
+	   a subset of the ACE so that a string cannot run on past its end. */
+	tvbuff_t *ace_tvb = tvb_new_subset_length(tvb, start_offset, size);
+	if (name < size) {
+		unsigned name_len = tvb_unicode_strsize(ace_tvb, (int)name);
+		proto_item *name_item;
+		name_item = proto_tree_add_item(sra_tree, hf_nt_ace_sra_name,
+						ace_tvb, (int)name, name_len,
+						ENC_UTF_16 | ENC_LITTLE_ENDIAN);
+		proto_item_append_text(sra_item, ": %s=",
+				       proto_item_get_display_repr(pinfo->pool, name_item));
+	} else {
+		expert_add_info(pinfo, sra_item, &ei_nt_ace_sra_bad_name_offset);
+		proto_item_append_text(sra_item, ": (invalid name)=");
+	}
 	offset += sizeof(name);
 
 	/* ValueType */
@@ -2945,6 +2955,9 @@ dissect_nt_ace_system_resource_attribute(tvbuff_t *tvb, packet_info* pinfo, int 
 						    NULL, "Values");
 	}
 
+	/* Bound the bytes all the values together may take to the size of
+	   the ACE, offsets that overlap cannot multiply the work. */
+	unsigned value_bytes = 0;
 	proto_item_append_text(sra_item, "{");
 	for (uint32_t i = 0; i < value_count; ++i) {
 		if (i) {
@@ -2958,8 +2971,13 @@ dissect_nt_ace_system_resource_attribute(tvbuff_t *tvb, packet_info* pinfo, int 
 			expert_add_info(pinfo, vo_item, &ei_nt_ace_sra_bad_value_offset);
 			continue;
 		}
-		dissect_nt_ace_system_resource_attribute_value(tvb, pinfo, start_offset + value_offset,
+		int value_end = dissect_nt_ace_system_resource_attribute_value(ace_tvb, pinfo, (int)value_offset,
 							       value_tree, value_type, sra_item);
+		value_bytes += (unsigned)value_end - value_offset;
+		if (value_bytes > size) {
+			expert_add_info(pinfo, vo_item, &ei_nt_ace_sra_too_many_value_bytes);
+			break;
+		}
 	}
 	proto_item_append_text(sra_item, "}");
 
@@ -2967,6 +2985,48 @@ dissect_nt_ace_system_resource_attribute(tvbuff_t *tvb, packet_info* pinfo, int 
 }
 
 #define COND_ACE_MAX_NESTING 32
+
+static int
+dissect_nt_conditional_ace_token(tvbuff_t *tvb, packet_info *pinfo, int offset, uint16_t size, proto_tree *parent_tree, unsigned nesting);
+
+/* Dissect the tokens of a composite. The dissection depth is restored
+   even if a nested token throws, as dissect_nt_acl() catches the
+   exception and carries on with the next ACE. */
+static int
+// NOLINTNEXTLINE(misc-no-recursion)
+dissect_nt_cond_ace_composite(tvbuff_t *tvb, packet_info *pinfo, int offset, int end_offset,
+			      uint16_t size, proto_tree *tree, unsigned nesting)
+{
+	volatile int off = offset;
+
+	increment_dissection_depth(pinfo);
+	TRY {
+		while (off < end_offset) {
+			off = dissect_nt_conditional_ace_token(tvb, pinfo, off, size, tree, nesting);
+		}
+	}
+	FINALLY {
+		decrement_dissection_depth(pinfo);
+	}
+	ENDTRY;
+	return off;
+}
+
+/* Check that the length of a length-prefixed token fits in the ACE.
+   offset is the offset of the data after the length. */
+static bool
+cond_ace_len_ok(packet_info *pinfo, proto_tree *tree, tvbuff_t *tvb, int offset,
+		int start_offset, uint16_t size, uint32_t len)
+{
+	int avail = size - (offset - start_offset);
+
+	if (avail < 0 || len > (uint32_t)avail) {
+		proto_tree_add_expert(tree, pinfo, &ei_nt_ace_cond_bad_len,
+				      tvb, offset, avail > 0 ? avail : 0);
+		return false;
+	}
+	return true;
+}
 
 /* Dissect Condition ACE token, see [MS-DTYP] v20180912 section 2.4.4.17.4 */
 static int
@@ -3059,6 +3119,10 @@ dissect_nt_conditional_ace_token(tvbuff_t *tvb, packet_info *pinfo, int offset, 
 	    case COND_ACE_TOKEN_UNICODE_STRING:
 		len = tvb_get_letohl(tvb, offset); /* in bytes */
 		offset += sizeof(len);
+		if (!cond_ace_len_ok(pinfo, tree, tvb, offset, start_offset, size, len)) {
+			offset = start_offset + size;
+			break;
+		}
 
 		proto_tree_add_item(tree, hf_nt_ace_cond_value_string,
 				    tvb, offset, len,
@@ -3069,6 +3133,10 @@ dissect_nt_conditional_ace_token(tvbuff_t *tvb, packet_info *pinfo, int offset, 
 	    case COND_ACE_TOKEN_OCTET_STRING:
 		len = tvb_get_letohl(tvb, offset); /* in bytes */
 		offset += sizeof(len);
+		if (!cond_ace_len_ok(pinfo, tree, tvb, offset, start_offset, size, len)) {
+			offset = start_offset + size;
+			break;
+		}
 
 		proto_tree_add_item(tree, hf_nt_ace_cond_value_octet_string,
 				    tvb, offset, len, ENC_NA);
@@ -3087,11 +3155,7 @@ dissect_nt_conditional_ace_token(tvbuff_t *tvb, packet_info *pinfo, int offset, 
 				offset += remaining > 0 ? remaining : 0;
 			} else if (remaining >= (int)len) {
 				int end_offset = offset + len;
-				increment_dissection_depth(pinfo);
-				while (offset < end_offset) {
-					offset = dissect_nt_conditional_ace_token(tvb, pinfo, offset, remaining, tree, nesting + 1);
-				}
-				decrement_dissection_depth(pinfo);
+				offset = dissect_nt_cond_ace_composite(tvb, pinfo, offset, end_offset, remaining, tree, nesting + 1);
 			} else {
 				/* malformed: composite len is longer
 				 * than the remaining data in the ace
@@ -3110,6 +3174,10 @@ dissect_nt_conditional_ace_token(tvbuff_t *tvb, packet_info *pinfo, int offset, 
 	    case COND_ACE_TOKEN_LOCAL_ATTRIBUTE:
 		len = tvb_get_letohl(tvb, offset); /* in bytes */
 		offset += sizeof(len);
+		if (!cond_ace_len_ok(pinfo, tree, tvb, offset, start_offset, size, len)) {
+			offset = start_offset + size;
+			break;
+		}
 
 		proto_tree_add_item(tree, hf_nt_ace_cond_local_attr,
 				    tvb, offset, len,
@@ -3120,6 +3188,10 @@ dissect_nt_conditional_ace_token(tvbuff_t *tvb, packet_info *pinfo, int offset, 
 	    case COND_ACE_TOKEN_USER_ATTRIBUTE:
 		len = tvb_get_letohl(tvb, offset); /* in bytes */
 		offset += sizeof(len);
+		if (!cond_ace_len_ok(pinfo, tree, tvb, offset, start_offset, size, len)) {
+			offset = start_offset + size;
+			break;
+		}
 
 		proto_tree_add_item(tree, hf_nt_ace_cond_user_attr,
 				    tvb, offset, len,
@@ -3130,6 +3202,10 @@ dissect_nt_conditional_ace_token(tvbuff_t *tvb, packet_info *pinfo, int offset, 
 	    case COND_ACE_TOKEN_RESOURCE_ATTRIBUTE:
 		len = tvb_get_letohl(tvb, offset); /* in bytes */
 		offset += sizeof(len);
+		if (!cond_ace_len_ok(pinfo, tree, tvb, offset, start_offset, size, len)) {
+			offset = start_offset + size;
+			break;
+		}
 
 		proto_tree_add_item(tree, hf_nt_ace_cond_resource_attr,
 				    tvb, offset, len,
@@ -3140,6 +3216,10 @@ dissect_nt_conditional_ace_token(tvbuff_t *tvb, packet_info *pinfo, int offset, 
 	    case COND_ACE_TOKEN_DEVICE_ATTRIBUTE:
 		len = tvb_get_letohl(tvb, offset); /* in bytes */
 		offset += sizeof(len);
+		if (!cond_ace_len_ok(pinfo, tree, tvb, offset, start_offset, size, len)) {
+			offset = start_offset + size;
+			break;
+		}
 
 		proto_tree_add_item(tree, hf_nt_ace_cond_device_attr,
 				    tvb, offset, len,
@@ -4560,15 +4640,15 @@ proto_do_register_windows_common(int proto_smb)
 		    NULL, HFILL }},
 
 		{ &hf_nt_ace_cond_value_int8,
-		  { "INT8", "nt.ace.cond.value_int8", FT_INT8, BASE_DEC,
+		  { "INT8", "nt.ace.cond.value_int8", FT_INT64, BASE_DEC,
 		    NULL, 0, NULL, HFILL }},
 
 		{ &hf_nt_ace_cond_value_int16,
-		  { "INT16", "nt.ace.cond.value_int16", FT_INT16, BASE_DEC,
+		  { "INT16", "nt.ace.cond.value_int16", FT_INT64, BASE_DEC,
 		    NULL, 0, NULL, HFILL }},
 
 		{ &hf_nt_ace_cond_value_int32,
-		  { "INT32", "nt.ace.cond.value_int32", FT_INT32, BASE_DEC,
+		  { "INT32", "nt.ace.cond.value_int32", FT_INT64, BASE_DEC,
 		    NULL, 0, NULL, HFILL }},
 
 		{ &hf_nt_ace_cond_value_int64,
@@ -4741,6 +4821,9 @@ proto_do_register_windows_common(int proto_smb)
 	static ei_register_info ei[] = {
 		{ &ei_nt_ace_cond_too_deep, { "nt.ace_cond_too_deep", PI_MALFORMED, PI_ERROR, "Conditional ACE composite nested too deeply", EXPFILL }},
 		{ &ei_nt_ace_sra_bad_count, { "nt.ace_sra_bad_count", PI_MALFORMED, PI_ERROR, "Value count larger than the ACE can hold", EXPFILL }},
+		{ &ei_nt_ace_sra_bad_name_offset, { "nt.ace_sra_bad_name_offset", PI_MALFORMED, PI_ERROR, "Name offset beyond end of ACE", EXPFILL }},
+		{ &ei_nt_ace_sra_too_many_value_bytes, { "nt.ace_sra_too_many_value_bytes", PI_MALFORMED, PI_ERROR, "Values take more bytes than the ACE holds", EXPFILL }},
+		{ &ei_nt_ace_cond_bad_len, { "nt.ace_cond_bad_len", PI_MALFORMED, PI_ERROR, "Conditional ACE token length extends beyond the ACE", EXPFILL }},
 		{ &ei_nt_ace_sra_bad_value_offset, { "nt.ace_sra_bad_value_offset", PI_MALFORMED, PI_ERROR, "Value offset beyond end of ACE", EXPFILL }},
 		{ &ei_nt_ace_extends_beyond_data, { "nt.ace_extends_beyond_data", PI_MALFORMED, PI_ERROR, "ACE Extends beyond end of data", EXPFILL }},
 		{ &ei_nt_ace_extends_beyond_reassembled_data, { "nt.ace_extends_beyond_reassembled_data", PI_MALFORMED, PI_ERROR, "ACE Extends beyond end of reassembled data", EXPFILL }},

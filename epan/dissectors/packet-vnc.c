@@ -65,6 +65,8 @@
 
 #include "config.h"
 
+#include <limits.h>
+
 #include <epan/packet.h>
 #include <epan/conversation.h>
 #include <epan/prefs.h>
@@ -572,7 +574,7 @@ static unsigned vnc_client_cut_text(tvbuff_t *tvb, packet_info *pinfo, unsigned 
 static unsigned vnc_client_cut_text_extended(tvbuff_t *tvb, packet_info *pinfo, unsigned *offset,
 				proto_tree *tree);
 static void vnc_client_cut_text_extended_non_compatible(tvbuff_t *tvb, packet_info *pinfo,
-			    unsigned *offset, proto_tree *tree, int message_length);
+			    unsigned *offset, proto_tree *tree, unsigned message_length);
 
 static unsigned vnc_server_framebuffer_update(tvbuff_t *tvb, packet_info *pinfo,
 					   unsigned *offset, proto_tree *tree);
@@ -631,12 +633,47 @@ static unsigned vnc_slrle_encoding(tvbuff_t *tvb, packet_info *pinfo, unsigned *
 
 static unsigned vnc_h264_encoding(tvbuff_t *tvb, unsigned *offset, proto_tree *tree);
 
+/* Largest decompressed output of one zlib stream, and of all the streams
+ * decompressed in one frame. */
+#define VNC_MAX_INFLATE_STREAM	(16U * 1024 * 1024)
+#define VNC_MAX_INFLATE_TOTAL	(32U * 1024 * 1024)
+#define VNC_INFLATE_BUDGET_KEY	1
+
 #define VNC_BYTES_NEEDED(a)					\
 	if((a) > (unsigned)tvb_reported_length_remaining(tvb, *offset))	\
 		return (a);
 
 /* Initialize the protocol and registered fields */
 static int proto_vnc; /* Protocol subtree */
+
+#if defined (HAVE_ZLIB) || defined (HAVE_ZLIBNG)
+/* The bytes that may still be inflated in this frame. It is kept in
+ * pinfo->pool, so every dissection pass of a frame starts with the full
+ * budget. */
+static unsigned *
+vnc_inflate_budget(packet_info *pinfo)
+{
+	unsigned *budget = (unsigned *)p_get_proto_data(pinfo->pool, pinfo, proto_vnc, VNC_INFLATE_BUDGET_KEY);
+
+	if (budget == NULL) {
+		budget = wmem_new(pinfo->pool, unsigned);
+		*budget = VNC_MAX_INFLATE_TOTAL;
+		p_add_proto_data(pinfo->pool, pinfo, proto_vnc, VNC_INFLATE_BUDGET_KEY, budget);
+	}
+	return budget;
+}
+#endif
+
+/* Number of bytes to ask TCP for when a message needs "needed" bytes counted
+ * from the current offset and "available" bytes are left there. */
+static unsigned
+vnc_desegment_len(unsigned needed, unsigned available)
+{
+	if (needed <= available || needed - available >= DESEGMENT_UNTIL_FIN)
+		return DESEGMENT_ONE_MORE_SEGMENT;
+	return needed - available;
+}
+
 static int hf_vnc_padding;
 static int hf_vnc_server_proto_ver;
 static int hf_vnc_client_proto_ver;
@@ -1031,6 +1068,8 @@ static expert_field ei_vnc_invalid_encoding;
 static expert_field ei_vnc_too_many_colors;
 static expert_field ei_vnc_too_many_cut_text;
 static expert_field ei_vnc_zrle_failed;
+static expert_field ei_vnc_zrle_truncated;
+static expert_field ei_vnc_inflate_limit;
 static expert_field ei_vnc_unknown_tight;
 static expert_field ei_vnc_reassemble;
 
@@ -1064,7 +1103,7 @@ dissect_vnc(tvbuff_t *tvb, packet_info *pinfo, proto_tree *tree, void* data)
 	 * there yet */
 	per_conversation_info = (vnc_conversation_t *)conversation_get_proto_data(conversation, proto_vnc);
 	if(!per_conversation_info) {
-		per_conversation_info = wmem_new(wmem_file_scope(), vnc_conversation_t);
+		per_conversation_info = wmem_new0(wmem_file_scope(), vnc_conversation_t);
 
 		per_conversation_info->vnc_next_state = VNC_SESSION_STATE_SERVER_VERSION;
 		per_conversation_info->security_type_selected = VNC_SECURITY_TYPE_INVALID;
@@ -1851,8 +1890,8 @@ vnc_client_to_server(tvbuff_t *tvb, packet_info *pinfo, unsigned *offset,
 		     vnc_conversation_t *per_conversation_info)
 {
 	uint8_t message_type;
-	int bytes_needed = 0;
-	int bytes_available;
+	unsigned bytes_needed = 0;
+	unsigned bytes_available;
 	proto_item *ti;
 	proto_tree *vnc_client_message_type_tree;
 
@@ -1897,6 +1936,7 @@ vnc_client_to_server(tvbuff_t *tvb, packet_info *pinfo, unsigned *offset,
 
 	case VNC_CLIENT_MESSAGE_TYPE_CLIENT_CUT_TEXT :
 		bytes_available = tvb_reported_length_remaining(tvb, *offset);
+		/* The offset is only moved when the whole message is there */
 		if(per_conversation_info->extended_clipboard_enabled) {
 			bytes_needed = vnc_client_cut_text_extended(tvb, pinfo, offset,
 						vnc_client_message_type_tree);
@@ -1905,8 +1945,9 @@ vnc_client_to_server(tvbuff_t *tvb, packet_info *pinfo, unsigned *offset,
 						vnc_client_message_type_tree);
 		}
 		if (bytes_available < bytes_needed && vnc_preference_desegment && pinfo->can_desegment) {
-			pinfo->desegment_offset = *offset;
-			pinfo->desegment_len = bytes_needed - bytes_available;
+			/* Reassemble from the message type byte */
+			pinfo->desegment_offset = *offset - 1;
+			pinfo->desegment_len = vnc_desegment_len(bytes_needed, bytes_available);
 			break;
 		}
 		break;
@@ -1943,9 +1984,9 @@ static void
 vnc_server_to_client(tvbuff_t *tvb, packet_info *pinfo, unsigned *offset,
 		     proto_tree *tree)
 {
-	int start_offset;
+	unsigned start_offset;
 	uint8_t message_type;
-	int bytes_needed = 0;
+	unsigned bytes_needed = 0;
 
 	proto_item *ti;
 	proto_tree *vnc_server_message_type_tree;
@@ -2009,6 +2050,10 @@ again:
 	if(bytes_needed > 0 && vnc_preference_desegment && pinfo->can_desegment) {
 		proto_tree_add_expert_remaining(vnc_server_message_type_tree, pinfo, &ei_vnc_reassemble, tvb, start_offset);
 		pinfo->desegment_offset = start_offset;
+		/* bytes_needed covers only the part that failed its check, not
+		 * the rest of the message, so ask for one more segment. An exact
+		 * length here makes TCP dissect a message of many small
+		 * rectangles about twice as often. */
 		pinfo->desegment_len = DESEGMENT_ONE_MORE_SEGMENT;
 		return;
 	}
@@ -2118,11 +2163,12 @@ vnc_client_set_encodings(tvbuff_t *tvb, packet_info *pinfo, unsigned *offset,
 			case VNC_ENCODING_TYPE_TIGHT:
 				per_conversation_info->preferred_encoding = encoding;
 				break;
-			case VNC_ENCODING_EXTENDED_CLIPBOARD:
-				per_conversation_info->extended_clipboard_enabled = true;
-				break;
 			}
 		}
+
+		/* A pseudo-encoding can be listed anywhere in the list */
+		if (tvb_get_ntohl(tvb, *offset) == VNC_ENCODING_EXTENDED_CLIPBOARD)
+			per_conversation_info->extended_clipboard_enabled = true;
 
 		*offset += 4;
 	}
@@ -2209,11 +2255,16 @@ vnc_client_cut_text(tvbuff_t *tvb, packet_info *pinfo, unsigned *offset,
 
 	col_set_str(pinfo->cinfo, COL_INFO, "Client cut text");
 
+	/* 3 bytes of padding, the length and the text. Nothing is consumed
+	 * until all of it is there, so that the caller can reassemble from
+	 * the start of the message. */
+	VNC_BYTES_NEEDED(7);
+	text_len = tvb_get_ntohl(tvb, *offset + 3);
+	VNC_BYTES_NEEDED((text_len > UINT_MAX - 7) ? UINT_MAX : 7 + text_len);
+
 	proto_tree_add_item(tree, hf_vnc_padding, tvb, *offset, 3, ENC_NA);
 	*offset += 3; /* Skip over 3 bytes of padding */
 
-	text_len = tvb_get_ntohl(tvb, *offset);
-	VNC_BYTES_NEEDED((uint32_t) text_len);
 	proto_tree_add_item(tree, hf_vnc_client_cut_text_len, tvb, *offset, 4,
 			    ENC_BIG_ENDIAN);
 	*offset += 4;
@@ -2230,8 +2281,10 @@ vnc_client_cut_text_extended(tvbuff_t *tvb, packet_info *pinfo, unsigned *offset
 {
 	int32_t raw_length;
 	unsigned message_length;
+	unsigned body_offset;
 	bool original_format;
 
+	VNC_BYTES_NEEDED(7);
 	raw_length = tvb_get_ntohil(tvb, *offset + 3);
 
 	if (raw_length >= 0) {
@@ -2242,12 +2295,13 @@ vnc_client_cut_text_extended(tvbuff_t *tvb, packet_info *pinfo, unsigned *offset
 		/* Negate in unsigned arithmetic; well defined for INT32_MIN. */
 		message_length = 0U - (unsigned) raw_length;
 	}
-	VNC_BYTES_NEEDED(message_length);
+	VNC_BYTES_NEEDED((message_length > UINT_MAX - 7) ? UINT_MAX : 7 + message_length);
 	proto_tree_add_item(tree, hf_vnc_padding, tvb, *offset, 3, ENC_NA);
 	*offset += 3; /* Skip over 3 bytes of padding */
 	col_set_str(pinfo->cinfo, COL_INFO, "Client cut text (extended)");
 	proto_tree_add_int(tree, hf_vnc_client_cut_text_len_ext, tvb, *offset, 4, raw_length);
 	*offset += 4;
+	body_offset = *offset;
 	if (original_format) {
 		proto_tree_add_item(tree, hf_vnc_client_cut_text, tvb, *offset,
 	    message_length, ENC_ASCII);
@@ -2255,16 +2309,17 @@ vnc_client_cut_text_extended(tvbuff_t *tvb, packet_info *pinfo, unsigned *offset
 		vnc_client_cut_text_extended_non_compatible(
 		    tvb, pinfo, offset, tree, message_length);
 	}
-	*offset += message_length;
+	/* The non-compatible parser moves the offset over what it dissected */
+	*offset = body_offset + message_length;
 	return 0;
 }
 
 
 static void
 vnc_client_cut_text_extended_non_compatible(tvbuff_t *tvb, packet_info *pinfo _U_, unsigned *offset,
-		    proto_tree *tree, int message_length)
+		    proto_tree *tree, unsigned message_length)
 {
-	int end_offset = *offset + message_length;
+	unsigned end_offset = *offset + message_length;
 	proto_tree_add_bitmask(tree, tvb, *offset, hf_vnc_ext_clipboard_flags,
 	       ett_vnc_ext_clipboard_flags, vnc_ext_clipboard_flags, ENC_BIG_ENDIAN);
 	uint32_t flags = tvb_get_uint32(tvb, *offset, ENC_BIG_ENDIAN);
@@ -2299,7 +2354,17 @@ vnc_client_cut_text_extended_non_compatible(tvbuff_t *tvb, packet_info *pinfo _U
 	if (has_utf || has_rtf || has_html || has_dib) {
 		int value_length;
 		int uncomp_offset = 0;
-		tvbuff_t *uncomp_tvb = tvb_child_uncompress_zlib(tvb, tvb, *offset, end_offset - *offset);
+		tvbuff_t *uncomp_tvb = NULL;
+
+		unsigned *budget = vnc_inflate_budget(pinfo);
+
+		if (end_offset > *offset && *budget > 0) {
+			unsigned max_out = MIN(VNC_MAX_INFLATE_STREAM, *budget);
+
+			uncomp_tvb = tvb_child_uncompress_zlib_max(tvb, tvb, *offset, end_offset - *offset, max_out);
+			if (uncomp_tvb != NULL)
+				*budget -= MIN(*budget, tvb_captured_length(uncomp_tvb));
+		}
 
 		if(uncomp_tvb != NULL) {
 			add_new_data_source(pinfo, uncomp_tvb, "Decompressed Data");
@@ -2335,6 +2400,8 @@ vnc_client_cut_text_extended_non_compatible(tvbuff_t *tvb, packet_info *pinfo _U
 					uncomp_offset, value_length, ENC_NA);
 				/* uncomp_offset += value_length; */
 			}
+		} else if (end_offset > *offset) {
+			proto_tree_add_expert(tree, pinfo, &ei_vnc_inflate_limit, tvb, *offset, end_offset - *offset);
 		}
 	}
 #else
@@ -2691,6 +2758,11 @@ vnc_hextile_encoding(tvbuff_t *tvb, packet_info *pinfo, unsigned *offset,
 	proto_tree *tile_tree, *subencoding_mask_tree, *subrect_tree, *num_subrects_tree;
 	proto_item *ti;
 	uint16_t    current_height  = 0, current_width;
+
+	/* Every tile takes at least one byte (its subencoding mask): ask
+	 * for that much up front so that an incomplete rectangle is not
+	 * dissected again for each segment that arrives. */
+	VNC_BYTES_NEEDED((unsigned)(((width + 15) / 16) * ((height + 15) / 16)));
 
 	while(current_height != height) {
 		if (current_height + 16 > height)
@@ -3379,9 +3451,28 @@ vnc_zrle_encoding(tvbuff_t *tvb, packet_info *pinfo _U_, unsigned *offset,
 			    data_len, ENC_NA);
 
 #if defined (HAVE_ZLIB) || defined (HAVE_ZLIBNG)
-	uncomp_tvb = tvb_child_uncompress_zlib(tvb, tvb, *offset, data_len);
+	/* The most a rectangle can need: a pixel and a run length byte per
+	 * pixel, and a subencoding byte and a full palette per 64x64 tile. */
+	uint64_t max_out = (uint64_t)width * height * (bytes_per_cpixel + 1U) +
+		(uint64_t)((width + 63U) / 64) * ((height + 63U) / 64) *
+		(1U + 128U * bytes_per_cpixel);
+	if (max_out > VNC_MAX_INFLATE_STREAM)
+		max_out = VNC_MAX_INFLATE_STREAM;
+	if (max_out < 1)
+		max_out = 1;
+	unsigned *budget = vnc_inflate_budget(pinfo);
+	if (max_out > *budget)
+		max_out = *budget;
+
+	if (max_out == 0) {
+		proto_tree_add_expert(tree, pinfo, &ei_vnc_inflate_limit, tvb, *offset, data_len);
+		*offset += data_len;
+		return 0;
+	}
+	uncomp_tvb = tvb_child_uncompress_zlib_max(tvb, tvb, *offset, data_len, (unsigned)max_out);
 
 	if(uncomp_tvb != NULL) {
+		*budget -= MIN(*budget, tvb_captured_length(uncomp_tvb));
 		add_new_data_source(pinfo, uncomp_tvb,
 				    "Uncompressed ZRLE data");
 
@@ -3404,7 +3495,10 @@ vnc_zrle_encoding(tvbuff_t *tvb, packet_info *pinfo _U_, unsigned *offset,
 
 		if(subencoding_type == 0) { /* Raw */
 			length = (unsigned)width * height * bytes_per_cpixel;
-			VNC_BYTES_NEEDED(length);
+			if (length > tvb_reported_length_remaining(uncomp_tvb, uncomp_offset)) {
+				proto_tree_add_expert_remaining(zrle_subencoding_tree, pinfo, &ei_vnc_zrle_truncated, uncomp_tvb, uncomp_offset);
+				goto zrle_done;
+			}
 
 			/* XXX - not working yet! */
 
@@ -3414,7 +3508,10 @@ vnc_zrle_encoding(tvbuff_t *tvb, packet_info *pinfo _U_, unsigned *offset,
 
 		} else if(subencoding_type >= 130 && subencoding_type <= 255) {
 			length = palette_size * bytes_per_cpixel;
-			VNC_BYTES_NEEDED(length);
+			if (length > tvb_reported_length_remaining(uncomp_tvb, uncomp_offset)) {
+				proto_tree_add_expert_remaining(zrle_subencoding_tree, pinfo, &ei_vnc_zrle_truncated, uncomp_tvb, uncomp_offset);
+				goto zrle_done;
+			}
 
 			proto_tree_add_item(zrle_subencoding_tree,
 					    hf_vnc_zrle_palette, uncomp_tvb,
@@ -3426,6 +3523,7 @@ vnc_zrle_encoding(tvbuff_t *tvb, packet_info *pinfo _U_, unsigned *offset,
 	} else {
 		proto_tree_add_expert(tree, pinfo, &ei_vnc_zrle_failed, tvb, *offset, data_len);
 	}
+zrle_done:
 #endif /* HAVE_ZLIB */
 
 	*offset += data_len;
@@ -3500,7 +3598,8 @@ process_tight_rect_filter_palette(tvbuff_t *tvb, packet_info *pinfo, unsigned *o
 				  proto_tree *tree, int *bits_per_pixel)
 {
 	vnc_packet_t *per_packet_info;
-	uint8_t num_colors;
+	uint8_t num_colors_field;
+	unsigned num_colors;
 	unsigned palette_bytes;
 
 	/* See TightVNC's vnc_unixsrc/vncviewer/tight.c:InitFilterPaletteBPP() */
@@ -3510,10 +3609,11 @@ process_tight_rect_filter_palette(tvbuff_t *tvb, packet_info *pinfo, unsigned *o
 	DISSECTOR_ASSERT(per_packet_info != NULL);
 
 	VNC_BYTES_NEEDED(1);
-	proto_tree_add_item_ret_uint8(tree, hf_vnc_tight_palette_num_colors, tvb, *offset, 1, ENC_BIG_ENDIAN, &num_colors);
+	proto_tree_add_item_ret_uint8(tree, hf_vnc_tight_palette_num_colors, tvb, *offset, 1, ENC_BIG_ENDIAN, &num_colors_field);
 	*offset += 1;
 
-	num_colors++;
+	/* The field holds the number of colors minus one: 256 colors is 255 */
+	num_colors = (unsigned)num_colors_field + 1;
 	if (num_colors < 2)
 		return 0;
 
@@ -3729,9 +3829,9 @@ vnc_server_set_colormap_entries(tvbuff_t *tvb, packet_info *pinfo, unsigned *off
 
 	col_append_sep_str(pinfo->cinfo, COL_INFO, "; ", "Server set colormap entries");
 
+	/* padding, first color and the number of colors */
+	VNC_BYTES_NEEDED(5);
 	number_of_colors = tvb_get_ntohs(tvb, *offset + 3);
-
-	VNC_BYTES_NEEDED(3);
 	proto_tree_add_item(tree, hf_vnc_padding, tvb, *offset, 1, ENC_NA);
 	*offset += 1; /* Skip over 1 byte of padding */
 
@@ -5348,6 +5448,8 @@ proto_register_vnc(void)
 		{ &ei_vnc_too_many_colors, { "vnc.too_many_colors", PI_MALFORMED, PI_ERROR, "Too many colors, aborting dissection", EXPFILL }},
 		{ &ei_vnc_too_many_cut_text, { "vnc.too_many_cut_text", PI_MALFORMED, PI_ERROR, "Too much cut text, aborting dissection", EXPFILL }},
 		{ &ei_vnc_zrle_failed, { "vnc.zrle_failed", PI_UNDECODED, PI_ERROR, "Decompression of ZRLE data failed", EXPFILL }},
+		{ &ei_vnc_zrle_truncated, { "vnc.zrle_truncated", PI_MALFORMED, PI_ERROR, "ZRLE subencoding data is longer than the decompressed data", EXPFILL }},
+		{ &ei_vnc_inflate_limit, { "vnc.inflate_limit", PI_UNDECODED, PI_WARN, "Decompression failed or the decompressed size limit was reached", EXPFILL }},
 		{ &ei_vnc_unknown_tight, { "vnc.unknown_tight_packet", PI_UNDECODED, PI_WARN, "Unknown packet (TightVNC)", EXPFILL }},
 		{ &ei_vnc_reassemble, { "vnc.reassemble", PI_REASSEMBLE, PI_CHAT, "See further on for dissection of the complete (reassembled) PDU", EXPFILL }},
 	};

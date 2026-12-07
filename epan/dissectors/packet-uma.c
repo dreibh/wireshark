@@ -191,6 +191,14 @@ static	uint32_t		unc_ipv4_address;
 static	uint32_t		rtcp_ipv4_address;
 static	uint32_t		GPRS_user_data_ipv4_address;
 
+static void
+uma_cleanup(void)
+{
+	unc_ipv4_address = 0;
+	rtcp_ipv4_address = 0;
+	GPRS_user_data_ipv4_address = 0;
+}
+
 /*
  * Protocol Discriminator (PD)
  */
@@ -904,7 +912,11 @@ dissect_uma_IE(tvbuff_t *tvb, packet_info *pinfo, proto_tree *tree, unsigned off
 		octet = tvb_get_uint8(tvb,ie_offset);
 		if (( octet & 0xf) == 0){ /* IEEE MAC-address format */
 			ie_offset++;
-			proto_tree_add_item(urr_ie_tree, hf_uma_urr_radio_id, tvb, ie_offset, ie_len-1, ENC_NA);
+			if (ie_len > 1) {
+				proto_tree_add_item(urr_ie_tree, hf_uma_urr_radio_id, tvb, ie_offset, ie_len-1, ENC_NA);
+			} else {
+				proto_tree_add_expert(urr_ie_tree, pinfo, &ei_uma_unknown_format, tvb, ie_offset, 0);
+			}
 		}else{
 			proto_tree_add_expert(urr_ie_tree, pinfo, &ei_uma_unknown_format, tvb, ie_offset, ie_len);
 		}
@@ -1258,7 +1270,11 @@ dissect_uma_IE(tvbuff_t *tvb, packet_info *pinfo, proto_tree *tree, unsigned off
 		 * 3629 [50]. This means that the 1st octet of the UTF-8 string is coded in octet 4 and the
 		 * last octet of the UTF-8 string is coded in the last octet of this IE (octet n).
 		 */
-		proto_tree_add_item(urr_ie_tree, hf_uma_urr_ap_Service_name_value, tvb, ie_offset, ie_len -1, ENC_ASCII);
+		if (ie_len > 1) {
+			proto_tree_add_item(urr_ie_tree, hf_uma_urr_ap_Service_name_value, tvb, ie_offset, ie_len - 1, ENC_ASCII);
+		} else {
+			proto_tree_add_expert(urr_ie_tree, pinfo, &ei_uma_unknown_format, tvb, ie_offset, 0);
+		}
 		break;
 	case 62:
 		/* 11.2.62 GAN Service Zone Information
@@ -1402,7 +1418,11 @@ dissect_uma_IE(tvbuff_t *tvb, packet_info *pinfo, proto_tree *tree, unsigned off
 		octet = tvb_get_uint8(tvb,ie_offset);
 		if (( octet & 0xf) == 0){ /* IEEE MAC-address format */
 			ie_offset++;
-			proto_tree_add_item(urr_ie_tree, hf_uma_urr_ms_radio_id, tvb, ie_offset, ie_len-1, ENC_NA);
+			if (ie_len > 1) {
+				proto_tree_add_item(urr_ie_tree, hf_uma_urr_ms_radio_id, tvb, ie_offset, ie_len-1, ENC_NA);
+			} else {
+				proto_tree_add_expert(urr_ie_tree, pinfo, &ei_uma_unknown_format, tvb, ie_offset, 0);
+			}
 		}else{
 			proto_tree_add_expert(urr_ie_tree, pinfo, &ei_uma_unknown_format, tvb, ie_offset, ie_len);
 		}
@@ -1414,10 +1434,12 @@ dissect_uma_IE(tvbuff_t *tvb, packet_info *pinfo, proto_tree *tree, unsigned off
 		 */
 		octet = tvb_get_uint8(tvb,ie_offset);
 		proto_tree_add_item(urr_ie_tree, hf_uma_urr_IP_Address_type, tvb, ie_offset, 1, ENC_BIG_ENDIAN);
-		if (ie_len > 4 )
 		ie_offset++;
 		if ( octet == 0x57 ){ /* IPv6 */
 
+		}else if (ie_len <= 4) {
+			/* Type octet plus a 4 octet IPv4 address do not fit */
+			proto_tree_add_expert(urr_ie_tree, pinfo, &ei_uma_unknown_format, tvb, ie_offset, ie_len > 1 ? ie_len - 1 : 0);
 		}else{ /* All other values shall be interpreted as Ipv4 address in this version of the protocol.*/
 			unc_ipv4_address = tvb_get_ipv4(tvb, ie_offset);
 			proto_tree_add_ipv4(urr_ie_tree, hf_uma_urr_unc_ipv4, tvb, ie_offset, 4, unc_ipv4_address);
@@ -2273,6 +2295,8 @@ proto_register_uma(void)
 	/* subdissector code */
 	uma_tcp_handle = register_dissector("umatcp", dissect_uma_tcp, proto_uma);
 	uma_udp_handle = register_dissector("umaudp", dissect_uma_urlc_udp, proto_uma);
+
+	register_cleanup_routine(uma_cleanup);
 
 
 /* Required function calls to register the header fields and subtrees used */

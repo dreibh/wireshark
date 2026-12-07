@@ -4671,6 +4671,9 @@
    "epan/dissectors/packet-netmon.c",
    "wiretap/netmon.c"
   ],
+  "TestDissectNetrom": [
+   "epan/dissectors/packet-netrom.c"
+  ],
   "TestDissectNfapi": [
    "epan/dissectors/packet-nfapi.c"
   ],
@@ -5842,6 +5845,9 @@
   "TestDissectRpc": [
    "epan/dissectors/packet-nfs.c",
    "epan/dissectors/packet-portmap.c",
+   "epan/dissectors/packet-rpc.c"
+  ],
+  "TestDissectRpcGss3": [
    "epan/dissectors/packet-rpc.c"
   ],
   "TestDissectRpcap": [
@@ -7033,7 +7039,8 @@
   ],
   "TestDissectUmtsMac": [
    "epan/dissectors/packet-bmc.c",
-   "epan/dissectors/packet-umts_mac.c"
+   "epan/dissectors/packet-umts_mac.c",
+   "epan/dissectors/packet-umts_rlc.c"
   ],
   "TestDissectUmtsPcap": [
    "epan/dissectors/packet-e212.c"
@@ -7053,6 +7060,7 @@
    "epan/dissectors/packet-bluetooth.c",
    "epan/dissectors/packet-bthci_evt.c",
    "epan/dissectors/packet-hci_usb.c",
+   "epan/dissectors/packet-usb-ccid.c",
    "epan/dissectors/packet-usb-com.c",
    "epan/dissectors/packet-usb-dfu.c",
    "epan/dissectors/packet-usb-hid.c",
@@ -7082,7 +7090,8 @@
    "epan/dissectors/packet-usb.c"
   ],
   "TestDissectUsbHidCoverage": [
-   "epan/dissectors/packet-usb-hid.c"
+   "epan/dissectors/packet-usb-hid.c",
+   "epan/dissectors/packet-usb.c"
   ],
   "TestDissectUsbHub": [
    "epan/dissectors/packet-usb-hub.c"
@@ -7100,7 +7109,8 @@
    "epan/dissectors/packet-usb-ptp.c"
   ],
   "TestDissectUsbVideo": [
-   "epan/dissectors/packet-usb-video.c"
+   "epan/dissectors/packet-usb-video.c",
+   "epan/dissectors/packet-usb.c"
   ],
   "TestDissectUsbdump": [
    "epan/dissectors/packet-usb.c",
@@ -7116,9 +7126,11 @@
   ],
   "TestDissectUsbmsBot": [
    "epan/dissectors/packet-scsi.c",
+   "epan/dissectors/packet-usb-com.c",
    "epan/dissectors/packet-usbms-bot.c"
   ],
   "TestDissectUsbmsUasp": [
+   "epan/dissectors/packet-usb-com.c",
    "epan/dissectors/packet-usbms-bot.c",
    "epan/dissectors/packet-usbms-uasp.c"
   ],
@@ -7168,6 +7180,7 @@
    "epan/dissectors/packet-v5ua.c"
   ],
   "TestDissectVcdu": [
+   "epan/dissectors/packet-ccsds-sp.c",
    "epan/dissectors/packet-vcdu.c"
   ],
   "TestDissectVicp": [
@@ -7257,6 +7270,7 @@
    "epan/dissectors/packet-wap.c"
   ],
   "TestDissectWassp": [
+   "epan/dissectors/packet-snmp.c",
    "epan/dissectors/packet-wassp.c"
   ],
   "TestDissectWaveagent": [
@@ -7422,6 +7436,7 @@
    "epan/dissectors/packet-x2ap.c"
   ],
   "TestDissectX509af": [
+   "epan/dissectors/packet-kerberos.c",
    "epan/dissectors/packet-pkixalgs.c",
    "epan/dissectors/packet-x509af.c",
    "epan/dissectors/packet-x509ce.c",

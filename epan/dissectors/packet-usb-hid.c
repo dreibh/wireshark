@@ -16,6 +16,7 @@
 
 #include <epan/packet.h>
 #include <epan/expert.h>
+#include <epan/exceptions.h>
 #include "wsutil/sign_ext.h"
 #include "wsutil/pint.h"
 #include "packet-usb.h"
@@ -274,6 +275,10 @@ struct _report_descriptor {
     bool                    uses_report_id;
     wmem_array_t           *fields_in;
     wmem_array_t           *fields_out;
+    /* Fields per report ID: report ID -> wmem_array_t of hid_field_t *
+     * (the key is 0 if the descriptor does not use report IDs) */
+    wmem_map_t             *fields_in_by_id;
+    wmem_map_t             *fields_out_by_id;
     /* TODO: features */
 
     report_descriptor_t    *next;
@@ -323,6 +328,7 @@ static const value_string usb_hid_item_bSize_vals[] = {
 #define USBHID_ITEMTYPE_GLOBAL  1
 #define USBHID_ITEMTYPE_LOCAL   2
 #define USBHID_ITEMTYPE_LONG    3
+#define USBHID_LONG_ITEM_PREFIX 0xFE
 static const value_string usb_hid_item_bType_vals[] = {
     {USBHID_ITEMTYPE_MAIN,   "Main"},
     {USBHID_ITEMTYPE_GLOBAL, "Global"},
@@ -3714,7 +3720,7 @@ hid_unpack_value(uint8_t *data, unsigned int idx, unsigned int size)
     uint32_t value = 0;
 
     for(unsigned int i = 1; i <= size; i++)
-        value |= data[idx + i] << (8 * (i - 1));
+        value |= (uint32_t)data[idx + i] << (8 * (i - 1));
 
     return value;
 }
@@ -3741,6 +3747,27 @@ hid_unpack_signed(uint8_t *data, unsigned int idx, unsigned int size, int32_t *v
 #define HID_MAX_FIELD_BITS (65535 * 8)
 /* Deepest nesting of Collection items shown in a report descriptor */
 #define HID_MAX_COLLECTION_DEPTH 32
+/* Group the fields by report ID, keeping their order. The array must not
+ * change afterwards, the result points into it. */
+static wmem_map_t *
+hid_index_fields_by_id(wmem_allocator_t *scope, wmem_array_t *fields)
+{
+    wmem_map_t *map = wmem_map_new(scope, g_direct_hash, g_direct_equal);
+
+    for (unsigned j = 0; j < wmem_array_get_count(fields); j++) {
+        hid_field_t *field = (hid_field_t*) wmem_array_index(fields, j);
+        void *key = GUINT_TO_POINTER(field->report_id);
+        wmem_array_t *list = (wmem_array_t*) wmem_map_lookup(map, key);
+
+        if (list == NULL) {
+            list = wmem_array_new(scope, sizeof(hid_field_t*));
+            wmem_map_insert(map, key, list);
+        }
+        wmem_array_append_one(list, field);
+    }
+    return map;
+}
+
 static bool
 parse_report_descriptor(report_descriptor_t *rdesc)
 {
@@ -3769,6 +3796,10 @@ parse_report_descriptor(report_descriptor_t *rdesc)
         if (size == 3)  /* HID spec: 6.2.2.2 - Short Items */
             size = 4;
 
+        /* The item data must be inside the descriptor */
+        if (size >= (unsigned)rdesc->desc_length - (unsigned)i)
+            goto err;
+
         switch (type)
         {
             case USBHID_ITEMTYPE_MAIN:
@@ -3785,10 +3816,14 @@ parse_report_descriptor(report_descriptor_t *rdesc)
                             (uint64_t)field.report_size * field.report_count > HID_MAX_FIELD_BITS)
                             goto err;
 
-                        /* new field */
-                        wmem_array_append_one(rdesc->fields_in, field);
-
-                        field.usages = wmem_array_new(scope, sizeof(uint32_t));
+                        /* new field, unless it holds no data */
+                        if (field.report_size != 0 && field.report_count != 0) {
+                            wmem_array_append_one(rdesc->fields_in, field);
+                            field.usages = wmem_array_new(scope, sizeof(uint32_t));
+                        } else {
+                            wmem_free(scope, field.usages);
+                            field.usages = wmem_array_new(scope, sizeof(uint32_t));
+                        }
                         first_item = false;
 
                         /* only keep the global items */
@@ -3806,10 +3841,14 @@ parse_report_descriptor(report_descriptor_t *rdesc)
                             (uint64_t)field.report_size * field.report_count > HID_MAX_FIELD_BITS)
                             goto err;
 
-                        /* new field */
-                        wmem_array_append_one(rdesc->fields_out, field);
-
-                        field.usages = wmem_array_new(scope, sizeof(uint32_t));
+                        /* new field, unless it holds no data */
+                        if (field.report_size != 0 && field.report_count != 0) {
+                            wmem_array_append_one(rdesc->fields_out, field);
+                            field.usages = wmem_array_new(scope, sizeof(uint32_t));
+                        } else {
+                            wmem_free(scope, field.usages);
+                            field.usages = wmem_array_new(scope, sizeof(uint32_t));
+                        }
                         first_item = false;
 
                         defined &= HID_GLOBAL_MASK;
@@ -3976,6 +4015,8 @@ parse_report_descriptor(report_descriptor_t *rdesc)
         i += size + 1;
     }
 
+    rdesc->fields_in_by_id = hid_index_fields_by_id(scope, rdesc->fields_in);
+    rdesc->fields_out_by_id = hid_index_fields_by_id(scope, rdesc->fields_out);
     return true;
 
 err:
@@ -4422,6 +4463,28 @@ dissect_usb_hid_report_localitem_data(packet_info *pinfo, proto_tree *tree, tvbu
     return offset;
 }
 
+static int dissect_usb_hid_report_item(packet_info *pinfo, proto_tree *parent_tree, tvbuff_t *tvb, int offset, urb_info_t *urb, const struct usb_hid_global_state *global, unsigned nesting);
+
+/* Dissect the items of a Collection, restoring the dissection depth even
+ * if a nested item throws. */
+static int
+// NOLINTNEXTLINE(misc-no-recursion)
+dissect_usb_hid_report_collection(packet_info *pinfo, proto_tree *parent_tree, tvbuff_t *tvb, int offset, urb_info_t *urb, const struct usb_hid_global_state *global, unsigned nesting)
+{
+    volatile int ret = offset;
+
+    increment_dissection_depth(pinfo);
+    TRY {
+        ret = dissect_usb_hid_report_item(pinfo, parent_tree, tvb, offset, urb, global, nesting);
+    }
+    FINALLY {
+        decrement_dissection_depth(pinfo);
+    }
+    ENDTRY;
+
+    return ret;
+}
+
 /* Dissector for individual HID report items.  Recursive. */
 static int
 // NOLINTNEXTLINE(misc-no-recursion)
@@ -4473,7 +4536,7 @@ dissect_usb_hid_report_item(packet_info *pinfo _U_, proto_tree *parent_tree, tvb
         proto_tree_add_item(tree, hf_usb_hid_item_bType, tvb, offset,   1, ENC_LITTLE_ENDIAN);
         proto_tree_add_item(tree, hf_usb_hid_curitem_bTag, tvb, offset, 1, ENC_LITTLE_ENDIAN);
         offset++;
-        if ((bType == 3) && (bTag == 16)) {
+        if (tmp == USBHID_LONG_ITEM_PREFIX) {
             /* Long item */
             proto_tree_add_item_ret_uint(subtree, hf_usb_hid_item_bDataSize, tvb, offset, 1, ENC_LITTLE_ENDIAN, &bSize);
             offset++;
@@ -4507,9 +4570,7 @@ dissect_usb_hid_report_item(packet_info *pinfo _U_, proto_tree *parent_tree, tvb
                     expert_add_info(pinfo, subitem, &ei_usb_hid_collection_depth);
                     return (int)tvb_reported_length(tvb);
                 }
-                increment_dissection_depth(pinfo);
-                offset = dissect_usb_hid_report_item(pinfo, subtree, tvb, offset, urb, &cur_global, nesting + 1);
-                decrement_dissection_depth(pinfo);
+                offset = dissect_usb_hid_report_collection(pinfo, subtree, tvb, offset, urb, &cur_global, nesting + 1);
                 proto_item_set_len(subitem, offset-old_offset);
             } else if (bTag == USBHID_MAINITEM_TAG_ENDCOLLECTION) {
                 /* End collection, break out to parent tree item */
@@ -5454,21 +5515,22 @@ dissect_usb_hid_data(tvbuff_t *tvb, packet_info *pinfo, proto_tree *tree, void *
             }
 
             if (usb_data->direction == P2P_DIR_RECV)
-                fields = rdesc->fields_in;
+                fields = (wmem_array_t*) wmem_map_lookup(rdesc->fields_in_by_id,
+                    GUINT_TO_POINTER(rdesc->uses_report_id ? report_id : 0));
             else
-                fields = rdesc->fields_out;
+                fields = (wmem_array_t*) wmem_map_lookup(rdesc->fields_out_by_id,
+                    GUINT_TO_POINTER(rdesc->uses_report_id ? report_id : 0));
 
-            for(unsigned int i = 0; i < wmem_array_get_count(fields); i++) {
-                hid_field_t *field = (hid_field_t*) wmem_array_index(fields, i);
+            for(unsigned int i = 0; fields && i < wmem_array_get_count(fields); i++) {
+                hid_field_t *field = *(hid_field_t**) wmem_array_index(fields, i);
                 unsigned int data_size = field->report_size * field->report_count;
 
-                /* skip items with invalid report IDs */
-                if (rdesc->uses_report_id && field->report_id != report_id)
-                    continue;
+                /* the rest of the descriptor describes data past the end of the report */
+                if ((uint64_t)hid_bit_offset >= (uint64_t)remaining * 8)
+                    break;
 
-                /* skip items with a report size of 0 (no data and won't
-                 * advance offset) */
-                if (field->report_size == 0) {
+                /* skip items without data (the parser does not store them) */
+                if (field->report_size == 0 || field->report_count == 0) {
                     continue;
                 }
 
