@@ -216,7 +216,7 @@ Dot11DecryptFtDerivePtk(
     const uint8_t mdid[2],
     const uint8_t *snonce,
     const uint8_t *r0kh_id, size_t r0kh_id_len,
-    const uint8_t *r1kh_id, size_t r1kh_id_len _U_,
+    const uint8_t *r1kh_id, size_t r1kh_id_len,
     int akm, int cipher,
     uint8_t *ptk, size_t *ptk_len);
 
@@ -416,6 +416,12 @@ Dot11DecryptDecryptKeyData(PDOT11DECRYPT_CONTEXT ctx,
     if (key_version == DOT11DECRYPT_WPA_KEY_VER_NOT_CCMP){
         /* TKIP */
         key_bytes_len = eapol_parsed->key_len;
+
+        /* The key data buffer only holds Key Data Length bytes. */
+        if (eapol_parsed->key_data == NULL ||
+            key_bytes_len > eapol_parsed->key_data_len) {
+            return DOT11DECRYPT_RET_UNSUCCESS;
+        }
     }else if (key_version == DOT11DECRYPT_WPA_KEY_VER_AES_CCMP){
         /* AES */
         key_bytes_len = eapol_parsed->key_data_len;
@@ -512,6 +518,8 @@ Dot11DecryptGetSa(
     return (DOT11DECRYPT_SEC_ASSOCIATION *)g_hash_table_lookup(ctx->sa_hash, id);
 }
 
+static void Dot11DecryptCleanSA(void *first_sa);
+
 static PDOT11DECRYPT_SEC_ASSOCIATION
 Dot11DecryptNewSa(const DOT11DECRYPT_SEC_ASSOCIATION_ID *id)
 {
@@ -548,6 +556,8 @@ Dot11DecryptPrependSa(
     return existing_sa;
 }
 
+#define DOT11DECRYPT_MAX_SAS_PER_ID 8
+
 /* Add SA, keep existing (if any). Return pointer to newly inserted (first) SA */
 static PDOT11DECRYPT_SEC_ASSOCIATION
 Dot11DecryptAddSa(
@@ -557,7 +567,18 @@ Dot11DecryptAddSa(
 {
     DOT11DECRYPT_SEC_ASSOCIATION *existing_sa = Dot11DecryptGetSa(ctx, id);
     if (existing_sa != NULL) {
+        unsigned count = 1;
         sa = Dot11DecryptPrependSa(existing_sa, sa);
+        /* Keep at most DOT11DECRYPT_MAX_SAS_PER_ID SAs per ID: every protected
+         * frame that is not decrypted by the first ones walks the whole list.
+         * Free the oldest (the tail). */
+        for (DOT11DECRYPT_SEC_ASSOCIATION *iter = sa; iter != NULL; iter = iter->next) {
+            if (count++ >= DOT11DECRYPT_MAX_SAS_PER_ID && iter->next != NULL) {
+                Dot11DecryptCleanSA(iter->next);
+                iter->next = NULL;
+                break;
+            }
+        }
     } else {
         void *key = g_memdup2(id, sizeof(DOT11DECRYPT_SEC_ASSOCIATION_ID));
         g_hash_table_insert(ctx->sa_hash, key, sa);
@@ -660,8 +681,8 @@ int Dot11DecryptScanTdlsForKeys(
         return DOT11DECRYPT_RET_NO_VALID_HANDSHAKE;
     }
 
-    /* skip Token + capabilities */
-    offset += 5;
+    /* skip Token + capabilities (the Setup Confirm has no capability field) */
+    offset += (action == 1) ? 5 : 3;
 
     /* search for RSN, Fast BSS Transition, Link Identifier and Timeout Interval IEs */
 
@@ -796,6 +817,18 @@ Dot11DecryptCopyBroadcastKey(
     memset(broadcast_sa->wpa.ptk, 0, sizeof(broadcast_sa->wpa.ptk));
     memcpy(DOT11DECRYPT_GET_TK(broadcast_sa->wpa.ptk, broadcast_sa->wpa.akm,
                                broadcast_sa->wpa.pmk_len * 8), gtk, gtk_len);
+    /* Do not add another SA if the newest broadcast SA already holds this GTK:
+     * the same GTK is sent again in every group key handshake. */
+    DOT11DECRYPT_SEC_ASSOCIATION *newest = Dot11DecryptGetSa(ctx, &broadcast_id);
+    if (newest != NULL && newest->validKey &&
+        newest->wpa.key_ver == broadcast_sa->wpa.key_ver &&
+        newest->wpa.akm == broadcast_sa->wpa.akm &&
+        newest->wpa.cipher == broadcast_sa->wpa.cipher &&
+        newest->wpa.ptk_len == broadcast_sa->wpa.ptk_len &&
+        memcmp(newest->wpa.ptk, broadcast_sa->wpa.ptk, sizeof(newest->wpa.ptk)) == 0) {
+        g_free(broadcast_sa);
+        return DOT11DECRYPT_RET_SUCCESS_HANDSHAKE;
+    }
     Dot11DecryptAddSa(ctx, &broadcast_id, broadcast_sa);
     return DOT11DECRYPT_RET_SUCCESS_HANDSHAKE;
 }
@@ -1205,6 +1238,7 @@ int Dot11DecryptInitContext(
     Dot11DecryptCleanSecAssoc(ctx);
 
     ctx->pkt_ssid_len = 0;
+    memset(ctx->wildcard_psk_cache, 0, sizeof(ctx->wildcard_psk_cache));
     ctx->sa_hash = g_hash_table_new_full(Dot11DecryptSaHash, Dot11DecryptIsSaIdEqual,
                                          g_free, Dot11DecryptCleanSA);
     if (ctx->sa_hash == NULL) {
@@ -1369,8 +1403,11 @@ Dot11DecryptRsnaMng(
 
     /* We should have decrypted at least 1 byte successfully and
        subtracted security trailer.  */
-    ws_assert(*decrypt_len > mac_header_len + DOT11DECRYPT_RSNA_HEADER &&
-              *decrypt_len < try_data_len);
+    if (*decrypt_len <= mac_header_len + DOT11DECRYPT_RSNA_HEADER ||
+        *decrypt_len >= try_data_len) {
+        g_free(try_data);
+        return DOT11DECRYPT_RET_UNSUCCESS;
+    }
 
     /* remove protection bit */
     decrypt_data[1]&=0xBF;
@@ -1604,6 +1641,55 @@ Dot11DecryptIsPwdWildcardSsid(const PDOT11DECRYPT_CONTEXT ctx,
     return false;
 }
 
+/* Fill pkt_key with the wildcard-SSID passphrase key tmp_key and the PSK derived
+ * with the SSID of the current packet. The PBKDF2 derivation is expensive, so the
+ * PSK is cached per key together with the SSID it was derived for. */
+static void
+Dot11DecryptWildcardPktKey(PDOT11DECRYPT_CONTEXT ctx,
+                           const DOT11DECRYPT_KEY_ITEM *tmp_key,
+                           DOT11DECRYPT_KEY_ITEM *pkt_key)
+{
+    size_t idx;
+
+    memcpy(pkt_key, tmp_key, sizeof(*pkt_key));
+    memcpy(&pkt_key->UserPwd.Ssid, ctx->pkt_ssid, ctx->pkt_ssid_len);
+    pkt_key->UserPwd.SsidLen = ctx->pkt_ssid_len;
+
+    /* tmp_key may be a copy cached in a SA: find the configured key */
+    for (idx = 0; idx < ctx->keys_nr; idx++) {
+        const DOT11DECRYPT_KEY_ITEM *k = &ctx->keys[idx];
+        if (k->KeyType == DOT11DECRYPT_KEY_TYPE_WPA_PWD &&
+            k->UserPwd.SsidLen == 0 &&
+            k->UserPwd.PassphraseLen == tmp_key->UserPwd.PassphraseLen &&
+            memcmp(k->UserPwd.Passphrase, tmp_key->UserPwd.Passphrase,
+                   tmp_key->UserPwd.PassphraseLen) == 0) {
+            break;
+        }
+    }
+
+    if (idx < ctx->keys_nr) {
+        if (ctx->wildcard_psk_cache[idx].valid &&
+            ctx->wildcard_psk_cache[idx].ssid_len == ctx->pkt_ssid_len &&
+            memcmp(ctx->wildcard_psk_cache[idx].ssid, ctx->pkt_ssid, ctx->pkt_ssid_len) == 0) {
+            memcpy(pkt_key->KeyData.Wpa.Psk, ctx->wildcard_psk_cache[idx].psk,
+                   DOT11DECRYPT_WPA_PWD_PSK_LEN);
+            pkt_key->KeyData.Wpa.PskLen = DOT11DECRYPT_WPA_PWD_PSK_LEN;
+            return;
+        }
+    }
+
+    Dot11DecryptRsnaPwd2Psk(&pkt_key->UserPwd, pkt_key->KeyData.Wpa.Psk);
+    pkt_key->KeyData.Wpa.PskLen = DOT11DECRYPT_WPA_PWD_PSK_LEN;
+
+    if (idx < ctx->keys_nr) {
+        ctx->wildcard_psk_cache[idx].valid = true;
+        ctx->wildcard_psk_cache[idx].ssid_len = ctx->pkt_ssid_len;
+        memcpy(ctx->wildcard_psk_cache[idx].ssid, ctx->pkt_ssid, ctx->pkt_ssid_len);
+        memcpy(ctx->wildcard_psk_cache[idx].psk, pkt_key->KeyData.Wpa.Psk,
+               DOT11DECRYPT_WPA_PWD_PSK_LEN);
+    }
+}
+
 /* Refer to IEEE 802.11i-2004, 8.5.3, pag. 85 */
 static int
 Dot11DecryptRsna4WHandshake(
@@ -1653,8 +1739,10 @@ Dot11DecryptRsna4WHandshake(
         }
 
         sa = Dot11DecryptGetSa(ctx, id);
-        if (sa == NULL || sa->handshake >= 2) {
-            /* Either no SA exists or one exists but we're reauthenticating */
+        if (sa == NULL || sa->handshake >= 2 || sa->validKey) {
+            /* Either no SA exists or one exists but we're reauthenticating,
+               or the SA already holds a valid key (TDLS, FT, user TK,
+               group key) which message 1 must not turn into a pairwise SA. */
             sa = Dot11DecryptNewSa(id);
             if (sa == NULL) {
                 ws_warning("Failed to alloc broadcast sa");
@@ -1746,11 +1834,7 @@ Dot11DecryptRsna4WHandshake(
             if (Dot11DecryptIsPwdWildcardSsid(ctx, tmp_key))
             {
                 /* We have a "wildcard" SSID.  Use the one from the packet. */
-                memcpy(&pkt_key, tmp_key, sizeof(pkt_key));
-                memcpy(&pkt_key.UserPwd.Ssid, ctx->pkt_ssid, ctx->pkt_ssid_len);
-                pkt_key.UserPwd.SsidLen = ctx->pkt_ssid_len;
-                Dot11DecryptRsnaPwd2Psk(&pkt_key.UserPwd, pkt_key.KeyData.Wpa.Psk);
-                pkt_key.KeyData.Wpa.PskLen = DOT11DECRYPT_WPA_PWD_PSK_LEN;
+                Dot11DecryptWildcardPktKey(ctx, tmp_key, &pkt_key);
                 tmp_pkt_key = &pkt_key;
             } else {
                 tmp_pkt_key = tmp_key;
@@ -2001,11 +2085,7 @@ Dot11DecryptScanFtAssocForKeys(
         if (Dot11DecryptIsPwdWildcardSsid(ctx, tmp_key))
         {
             /* We have a "wildcard" SSID.  Use the one from the packet. */
-            memcpy(&pkt_key, tmp_key, sizeof(pkt_key));
-            memcpy(&pkt_key.UserPwd.Ssid, ctx->pkt_ssid, ctx->pkt_ssid_len);
-            pkt_key.UserPwd.SsidLen = ctx->pkt_ssid_len;
-            Dot11DecryptRsnaPwd2Psk(&pkt_key.UserPwd, pkt_key.KeyData.Wpa.Psk);
-            pkt_key.KeyData.Wpa.PskLen = DOT11DECRYPT_WPA_PWD_PSK_LEN;
+            Dot11DecryptWildcardPktKey(ctx, tmp_key, &pkt_key);
             tmp_pkt_key = &pkt_key;
         } else {
             tmp_pkt_key = tmp_key;
@@ -2778,7 +2858,7 @@ Dot11DecryptFtDerivePtk(
     const uint8_t mdid[2],
     const uint8_t *snonce,
     const uint8_t *r0kh_id, size_t r0kh_id_len,
-    const uint8_t *r1kh_id, size_t r1kh_id_len _U_,
+    const uint8_t *r1kh_id, size_t r1kh_id_len,
     int akm, int cipher,
     uint8_t *ptk, size_t *ptk_len)
 {
@@ -2796,6 +2876,12 @@ Dot11DecryptFtDerivePtk(
 
     if (!sa || !key || !mdid || !snonce || !r0kh_id || !r1kh_id || !ptk || !ptk_len) {
         ws_warning("Invalid input for FT PTK derivation");
+        return DOT11DECRYPT_RET_NO_VALID_HANDSHAKE;
+    }
+
+    /* The R1KH-ID is a MAC address; the key derivation reads 6 bytes. */
+    if (r1kh_id_len != DOT11DECRYPT_MAC_LEN) {
+        ws_debug("Invalid R1KH-ID length");
         return DOT11DECRYPT_RET_NO_VALID_HANDSHAKE;
     }
 

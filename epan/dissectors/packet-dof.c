@@ -484,6 +484,8 @@ typedef struct _dof_secure_session_data
      * for a secure packet and caches it.
      */
     struct _dof_secure_session_data *next;
+    /* Next secure session of the same parent with the same SSID (see secure_sessions_by_ssid). */
+    struct _dof_secure_session_data *next_same_ssid;
     struct _dof_session_data *parent;
     uint32_t original_session_id;
     bool is_2_node;
@@ -522,6 +524,13 @@ typedef struct _dof_session_data
      * of the list must be distinguished.
      */
     dof_secure_session_data *secure_sessions;
+
+    /**
+     * Index of the secure sessions by SSID. The value is the most recently
+     * added secure session with that SSID, the others follow through
+     * next_same_ssid.
+     */
+    wmem_map_t *secure_sessions_by_ssid;
 
     /**
      * Protocol-specific data.
@@ -673,6 +682,7 @@ typedef struct _dof_packet_data
     dof_session_key_exchange_data *security_session;
     void *security_packet;
     uint8_t *decrypted_buffer;
+    unsigned decrypted_length;
     tvbuff_t *decrypted_tvb;
     uint16_t decrypted_offset;
     char *decrypted_buffer_error;
@@ -5886,6 +5896,47 @@ static dof_packet_data* create_packet_data(packet_info *pinfo)
     return packet;
 }
 
+/**
+ * Find a secure session of a DOF session by SSID. If domain is not NULL it
+ * must match too. The lookup uses an index, so the cost does not depend on the
+ * number of secure sessions.
+ */
+static dof_secure_session_data *dof_session_find_secure(dof_session_data *session, uint32_t ssid, unsigned domain_length, const uint8_t *domain)
+{
+    dof_secure_session_data *search;
+
+    if (!session->secure_sessions_by_ssid)
+        return NULL;
+
+    search = (dof_secure_session_data *)wmem_map_lookup(session->secure_sessions_by_ssid, GUINT_TO_POINTER(ssid));
+    while (search)
+    {
+        if (!domain ||
+            (search->domain_length == domain_length &&
+             (domain_length == 0 || memcmp(search->domain, domain, domain_length) == 0)))
+            break;
+
+        search = search->next_same_ssid;
+    }
+
+    return search;
+}
+
+/**
+ * Add a secure session to the front of the list of a DOF session and to its SSID index.
+ */
+static void dof_session_add_secure(dof_session_data *session, dof_secure_session_data *secure)
+{
+    if (!session->secure_sessions_by_ssid)
+        session->secure_sessions_by_ssid = wmem_map_new(wmem_file_scope(), g_direct_hash, g_direct_equal);
+
+    secure->next = session->secure_sessions;
+    session->secure_sessions = secure;
+
+    secure->next_same_ssid = (dof_secure_session_data *)wmem_map_lookup(session->secure_sessions_by_ssid, GUINT_TO_POINTER(secure->ssid));
+    wmem_map_insert(session->secure_sessions_by_ssid, GUINT_TO_POINTER(secure->ssid), secure);
+}
+
 /* Dissectors for Transports (UDP/TCP) */
 
 /**
@@ -5897,7 +5948,7 @@ static dof_packet_data* create_packet_data(packet_info *pinfo)
  */
 static int dissect_dof_udp(tvbuff_t *tvb, packet_info *pinfo, proto_tree *tree, void *data _U_)
 {
-    dof_api_data *api_data = (dof_api_data *)p_get_proto_data(wmem_file_scope(), pinfo, proto_2008_1_dof_udp, 0);
+    dof_api_data *api_data = (dof_api_data *)p_get_proto_data(wmem_file_scope(), pinfo, proto_2008_1_dof_udp, pinfo->curr_layer_num);
     if (api_data == NULL)
     {
         conversation_t *conversation;
@@ -5958,7 +6009,7 @@ static int dissect_dof_udp(tvbuff_t *tvb, packet_info *pinfo, proto_tree *tree, 
 
         api_data->transport_session = &transport_session->common;
         api_data->transport_packet = transport_packet;
-        p_add_proto_data(wmem_file_scope(), pinfo, proto_2008_1_dof_udp, 0, api_data);
+        p_add_proto_data(wmem_file_scope(), pinfo, proto_2008_1_dof_udp, pinfo->curr_layer_num, api_data);
     }
 
     return dissect_dof_common(tvb, pinfo, tree, api_data);
@@ -6958,6 +7009,10 @@ static int dissect_dpp_2(tvbuff_t *tvb, packet_info *pinfo, proto_tree *tree, vo
         return 0;
     }
 
+    /* The decrypted tvb is only valid within the dissection that created it. */
+    packet_data->decrypted_tvb = NULL;
+    packet_data->decrypted_offset = 0;
+
     /* We should have everything required for determining the SID ID. */
     assign_sid_id(api_data);
 
@@ -7333,14 +7388,7 @@ static int dissect_dpp_2(tvbuff_t *tvb, packet_info *pinfo, proto_tree *tree, vo
 
                 if (api_data->session && !api_data->secure_session)
                 {
-                    dof_secure_session_data *search = api_data->session->secure_sessions;
-                    while (search)
-                    {
-                        if (ssid == search->ssid)
-                            break;
-
-                        search = search->next;
-                    }
+                    dof_secure_session_data *search = dof_session_find_secure(api_data->session, ssid, 0, NULL);
 
                     if (search)
                     {
@@ -8024,7 +8072,10 @@ static int dissect_ccm(tvbuff_t *tvb, packet_info *pinfo, proto_tree *tree, void
 
                 app = tvb_new_subset_length(tvb, offset, plain_len);
                 if (!dof_packet->decrypted_buffer && plain_len > 0)
+                {
                     dof_packet->decrypted_buffer = (uint8_t *)tvb_memdup(wmem_file_scope(), app, 0, plain_len);
+                    dof_packet->decrypted_length = plain_len;
+                }
                 dof_packet->decrypted_tvb = app;
                 dof_packet->decrypted_offset = 0;
             }
@@ -8032,7 +8083,12 @@ static int dissect_ccm(tvbuff_t *tvb, packet_info *pinfo, proto_tree *tree, void
             {
                 unsigned plain_len = e_len - session->mac_len;
 
-                if (dof_packet->decrypted_buffer)
+                if (dof_packet->decrypted_buffer && dof_packet->decrypted_length != plain_len)
+                {
+                    /* The cached plaintext belongs to a different length. */
+                    dof_packet->decrypted_buffer_error = "[Encrypted packet - decryption failure]";
+                }
+                else if (dof_packet->decrypted_buffer)
                 {
                     /* No need to decrypt, but still need to create buffer. */
                     app = tvb_new_real_data((const uint8_t *)dof_packet->decrypted_buffer, plain_len, plain_len);
@@ -8052,6 +8108,7 @@ static int dissect_ccm(tvbuff_t *tvb, packet_info *pinfo, proto_tree *tree, void
                         tvb_set_child_real_data_tvbuff(tvb, app);
                         add_new_data_source(pinfo, app, "Decrypted DOF");
                         dof_packet->decrypted_buffer = cache;
+                        dof_packet->decrypted_length = plain_len;
                         dof_packet->decrypted_offset = 0;
                         dof_packet->decrypted_tvb = app;
                     }
@@ -9724,7 +9781,7 @@ static int dissect_tep(tvbuff_t *tvb, packet_info *pinfo, proto_tree *tree, void
         * add it to the list of secure sessions for the unsecure session, and EPP will do the
         * rest.
         */
-        if (packet->decrypted_buffer == NULL && api_data->session != NULL)
+        if (packet->decrypted_buffer == NULL && api_data->session != NULL && !packet->processed)
         {
             /* This triggers the creation of the corresponding secure DPS session if it is not already
             * created. This allows information to be stored in that session even though no packets
@@ -9734,19 +9791,10 @@ static int dissect_tep(tvbuff_t *tvb, packet_info *pinfo, proto_tree *tree, void
             {
                 dof_session_data *dof_session = api_data->session;
 
-                dof_secure_session = dof_session->secure_sessions;
-                while (dof_secure_session != NULL)
-                {
-                    /* Determine matching session. The session list already is scoped by transport and DPS
-                    * session, so the only thing remaining is the domain and secure session ID.
-                    */
-                    if ((dof_secure_session->ssid == ssid) &&
-                        (dof_secure_session->domain_length == rekey_data->domain_length) &&
-                        (memcmp(dof_secure_session->domain, rekey_data->domain, rekey_data->domain_length) == 0))
-                        break;
-
-                    dof_secure_session = dof_secure_session->next;
-                }
+                /* Determine matching session. The session list already is scoped by transport and DPS
+                * session, so the only thing remaining is the domain and secure session ID.
+                */
+                dof_secure_session = dof_session_find_secure(dof_session, ssid, rekey_data->domain_length, rekey_data->domain);
 
                 if (!dof_secure_session)
                 {
@@ -9761,13 +9809,25 @@ static int dissect_tep(tvbuff_t *tvb, packet_info *pinfo, proto_tree *tree, void
                     dof_secure_session->original_session_id = api_data->session->session_id;
                     dof_secure_session->parent = dof_session;
                     dof_secure_session->is_2_node = true;
-                    dof_secure_session->next = api_data->session->secure_sessions;
-                    api_data->session->secure_sessions = dof_secure_session;
+                    dof_session_add_secure(api_data->session, dof_secure_session);
 
-                    if (!dof_secure_session->session_security_data_last)
+                    dof_secure_session->session_security_data = rekey_data->key_data;
+                    dof_secure_session->session_security_data_last = rekey_data->key_data;
+                }
+                else if (rekey_data->key_data && rekey_data->key_data != dof_secure_session->session_security_data_last &&
+                         !rekey_data->key_data->next)
+                {
+                    /* A rekey of an existing secure session: the new key follows the old ones. */
+                    dof_session_key_exchange_data *last = dof_secure_session->session_security_data_last;
+
+                    if (!last)
                         dof_secure_session->session_security_data = rekey_data->key_data;
                     else
-                        dof_secure_session->session_security_data_last->next = rekey_data->key_data;
+                    {
+                        while (last->next)
+                            last = last->next;
+                        last->next = rekey_data->key_data;
+                    }
 
                     dof_secure_session->session_security_data_last = rekey_data->key_data;
                 }
@@ -9778,7 +9838,7 @@ static int dissect_tep(tvbuff_t *tvb, packet_info *pinfo, proto_tree *tree, void
         * sent will be encrypted with these settings. This means that we must determine
         * the security settings and set them in the session.
         */
-        if (!packet->processed && rekey_data->is_rekey)
+        if (!packet->processed && rekey_data->is_rekey && rekey_data->key_data && !rekey_data->key_data->session_key)
         {
             int i;
             uint8_t *session_key = NULL;
@@ -9801,7 +9861,7 @@ static int dissect_tep(tvbuff_t *tvb, packet_info *pinfo, proto_tree *tree, void
             for (i = 0; session_key == NULL && i < globals.global_security->session_key_count; i++)
             {
                 if (validate_session_key(rekey_data, S_length, S, confirmation, globals.global_security->session_key[i].session_key))
-                    session_key = globals.global_security->session_key[i].session_key;
+                    session_key = (uint8_t *)wmem_memdup(wmem_file_scope(), globals.global_security->session_key[i].session_key, 32);
             }
 
 
@@ -10703,6 +10763,13 @@ static void dof_reset(void)
     {
         secmode_field_t *list = secmode_list;
         unsigned i;
+
+        for (i = 0; i < global_security.group_data_count; i++) {
+            g_free(global_security.group_data[i].domain);
+            g_free(global_security.group_data[i].identity);
+            g_free(global_security.group_data[i].kek);
+        }
+        g_free(global_security.group_data);
 
         global_security.group_data = g_new0(dof_group_data, num_secmode_list);
         global_security.group_data_count = num_secmode_list;
@@ -12547,6 +12614,15 @@ dof_shutdown_routine(void)
         g_free(global_security.group_data[i].identity);
         g_free(global_security.group_data[i].kek);
     }
+    g_free(global_security.group_data);
+    global_security.group_data = NULL;
+    global_security.group_data_count = 0;
+
+    for (i = 0; i < global_security.session_key_count; i++)
+        g_free(global_security.session_key[i].session_key);
+    g_free(global_security.session_key);
+    global_security.session_key = NULL;
+    global_security.session_key_count = 0;
 
     if (addr_port_to_id)
         g_hash_table_destroy(addr_port_to_id);

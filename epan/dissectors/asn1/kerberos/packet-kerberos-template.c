@@ -155,6 +155,9 @@ typedef struct {
 #ifdef HAVE_KERBEROS
 	enc_key_t *last_decryption_key;
 	enc_key_t *last_added_key;
+	bool last_added_key_kept;
+	unsigned learnt_key_tries;
+	bool key_tries_reported;
 	enc_key_t *current_ticket_key;
 	tvbuff_t *last_ticket_enc_part_tvb;
 #endif
@@ -419,6 +422,7 @@ static expert_field ei_krb_gssapi_bndlen;
 static expert_field ei_kerberos_pac_buffer;
 static expert_field ei_kerberos_nesting;
 static expert_field ei_kerberos_key_limit;
+static expert_field ei_kerberos_key_tries;
 static expert_field ei_krb_gssapi_dlglen;
 static expert_field ei_krb_gssapi_extlen;
 
@@ -913,6 +917,15 @@ kerberos_dsb_insert_cb(void *data, void *user_data)
 	keytab_file_key_map_insert((wmem_map_t *)user_data, (enc_key_t *)data);
 }
 
+/*
+ * The numbers of long-term and key log keys that were last put into
+ * the key map. Keys learnt from the capture are in the same map, so its
+ * size says nothing about whether the other keys are there.
+ */
+static bool kerberos_longterm_inserted;
+static unsigned kerberos_longterm_inserted_count;
+static unsigned kerberos_dsb_inserted_count;
+
 static void insert_longterm_keys_into_key_map(wmem_map_t *key_map)
 {
 	unsigned longterm_count = wmem_map_size(keytab_get_file_longterm_keys());
@@ -932,7 +945,9 @@ static void insert_longterm_keys_into_key_map(wmem_map_t *key_map)
 	if (kerberos_dsb_keys != NULL) {
 		dsb_count = wmem_list_count(kerberos_dsb_keys);
 	}
-	if (wmem_map_size(key_map) < longterm_count + dsb_count) {
+	if (!kerberos_longterm_inserted ||
+	    kerberos_longterm_inserted_count != longterm_count ||
+	    kerberos_dsb_inserted_count != dsb_count) {
 		struct insert_longterm_keys_into_key_map_state state = {
 			.key_map = key_map,
 		};
@@ -947,6 +962,9 @@ static void insert_longterm_keys_into_key_map(wmem_map_t *key_map)
 					  kerberos_dsb_insert_cb,
 					  key_map);
 		}
+		kerberos_longterm_inserted = true;
+		kerberos_longterm_inserted_count = longterm_count;
+		kerberos_dsb_inserted_count = dsb_count;
 	}
 }
 
@@ -958,6 +976,37 @@ static void insert_longterm_keys_into_key_map(wmem_map_t *key_map)
  */
 #define KERBEROS_MAX_LEARNT_KEYS 10000
 #define KERBEROS_PROTO_DATA_KEY_LIMIT 1
+
+/*
+ * Every decryption and every PAC signature check tries all the keys
+ * learnt from the capture. Don't try more than this many of them for
+ * one packet, in total. Keys from a keytab or a key log are not
+ * counted.
+ */
+#define KERBEROS_MAX_LEARNT_KEY_TRIES 20000
+
+static bool
+kerberos_learnt_key_try_allowed(kerberos_private_data_t *private_data, const enc_key_t *ek)
+{
+	if (ek->fd_num == -1) {
+		return true;
+	}
+	if (private_data->learnt_key_tries >= KERBEROS_MAX_LEARNT_KEY_TRIES) {
+		return false;
+	}
+	private_data->learnt_key_tries++;
+	return true;
+}
+
+static void
+kerberos_report_key_tries(packet_info *pinfo, proto_tree *tree, tvbuff_t *tvb, kerberos_private_data_t *private_data)
+{
+	if (private_data->learnt_key_tries >= KERBEROS_MAX_LEARNT_KEY_TRIES &&
+	    !private_data->key_tries_reported) {
+		private_data->key_tries_reported = true;
+		proto_tree_add_expert(tree, pinfo, &ei_kerberos_key_tries, tvb, 0, 0);
+	}
+}
 static unsigned kerberos_learnt_key_count;
 
 static void
@@ -992,6 +1041,7 @@ add_encryption_key(packet_info *pinfo,
 	proto_item *item = NULL;
 
 	private_data->last_added_key = NULL;
+	private_data->last_added_key_kept = false;
 
 	if (src1 != NULL && src2 != NULL) {
 		methodl = "derived";
@@ -1085,8 +1135,10 @@ add_encryption_key(packet_info *pinfo,
 				       key_to_hexstr_maxfour(sek->keyvalue, sek->keylength));
 	}
 
-	kerberos_key_list_append(private_data->learnt_keys, new_key);
+	/* A new key is never in the list yet, don't walk it. */
+	wmem_list_append(private_data->learnt_keys, new_key);
 	private_data->last_added_key = new_key;
+	private_data->last_added_key_kept = keep_key;
 }
 
 static void
@@ -1186,7 +1238,13 @@ save_EncAPRepPart_subkey(tvbuff_t *tvb, int offset, int length,
 		ak->pac_names = tk->pac_names;
 	}
 
-	keytab_file_key_map_insert(keytab_get_file_session_keys(), private_data->last_added_key);
+	/*
+	 * The session keys map lives as long as the file; a key that
+	 * was not kept is allocated on the packet pool.
+	 */
+	if (private_data->last_added_key_kept) {
+		keytab_file_key_map_insert(keytab_get_file_session_keys(), private_data->last_added_key);
+	}
 }
 
 static void
@@ -1212,7 +1270,7 @@ save_EncTicketPart_key(tvbuff_t *tvb, int offset, int length,
 		return;
 	}
 
-	if (private_data->last_added_key == NULL) {
+	if (private_data->last_added_key == NULL || !private_data->last_added_key_kept) {
 		return;
 	}
 
@@ -1325,7 +1383,8 @@ static void missing_encryption_key_ex(proto_tree *tree, packet_info *pinfo,
 			       keymap_size,
 			       decryption_count);
 
-	kerberos_key_list_append(private_data->missing_keys, mek);
+	/* A new key is never in the list yet, don't walk it. */
+	wmem_list_append(private_data->missing_keys, mek);
 }
 
 static void missing_encryption_key(proto_tree *tree, packet_info *pinfo,
@@ -1422,7 +1481,8 @@ static void missing_signing_key(proto_tree *tree, packet_info *pinfo,
 			       keymap_size,
 			       verify_count);
 
-	kerberos_key_list_append(private_data->missing_keys, mek);
+	/* A new key is never in the list yet, don't walk it. */
+	wmem_list_append(private_data->missing_keys, mek);
 }
 
 #endif /* HAVE_KRB5_PAC_VERIFY */
@@ -1541,6 +1601,10 @@ decrypt_krb5_with_cb_try_key(void *__key _U_, void *value, void *userdata)
 		/*
 		 * Don't use it in an earlier frame (on the second pass).
 		 */
+		return;
+	}
+
+	if (!kerberos_learnt_key_try_allowed(state->private_data, ek)) {
 		return;
 	}
 
@@ -1783,6 +1847,7 @@ decrypt_krb5_with_cb(proto_tree *tree,
 	}
 
 	wmem_map_foreach(key_map, decrypt_krb5_with_cb_try_key, &state);
+	kerberos_report_key_tries(pinfo, tree, cryptotvb, private_data);
 	if (state.ek != NULL) {
 		used_encryption_key(tree, pinfo, private_data,
 				    state.ek, usage, cryptotvb,
@@ -2161,6 +2226,7 @@ keytype_for_cksumtype(krb5_cksumtype checksum)
 
 struct verify_krb5_pac_state {
 	const packet_info *pinfo;
+	kerberos_private_data_t *private_data;
 	int pacbuffer_length;
 	const uint8_t *pacbuffer;
 	krb5_pac pac;
@@ -2203,6 +2269,10 @@ verify_krb5_pac_try_server_key(void *__key _U_, void *value, void *userdata)
 	}
 
 	if (kerberos_key_from_later_frame(ek, state->pinfo)) {
+		return;
+	}
+
+	if (!kerberos_learnt_key_try_allowed(state->private_data, ek)) {
 		return;
 	}
 
@@ -2760,6 +2830,7 @@ verify_krb5_pac(proto_tree *tree _U_, asn1_ctx_t *actx, tvbuff_t *pactvb)
 	unsigned dsb_count;
 	struct verify_krb5_pac_state state = {
 		.pinfo = actx->pinfo,
+		.private_data = private_data,
 		.kdc_checksum = 0,
 	};
 
@@ -2831,6 +2902,7 @@ verify_krb5_pac(proto_tree *tree _U_, asn1_ctx_t *actx, tvbuff_t *pactvb)
 	wmem_map_foreach(keytab_get_file_all_keys(),
 			 verify_krb5_pac_try_server_key,
 			 &state);
+	kerberos_report_key_tries(actx->pinfo, tree, pactvb, private_data);
 	if (state.server_ek != NULL) {
 		used_signing_key(tree, actx->pinfo, private_data,
 				 state.server_ek, pactvb,
@@ -5737,6 +5809,7 @@ kerberos_secrets_cleanup(void)
 	enc_key_t *ek;
 
 	kerberos_learnt_key_count = 0;
+	kerberos_longterm_inserted = false;
 
 	if (kerberos_dsb_keys == NULL) {
 		kerberos_dsb_decrypt = false;
@@ -6262,6 +6335,7 @@ void proto_register_kerberos(void) {
 		{ &ei_kerberos_decrypted_keytype, { "kerberos.decrypted_keytype", PI_SECURITY, PI_CHAT, "Decrypted keytype", EXPFILL }},
 		{ &ei_kerberos_learnt_keytype, { "kerberos.learnt_keytype", PI_SECURITY, PI_CHAT, "Learnt keytype", EXPFILL }},
 		{ &ei_kerberos_address, { "kerberos.address.unknown", PI_UNDECODED, PI_WARN, "KRB Address: I don't know how to parse this type of address yet", EXPFILL }},
+		{ &ei_kerberos_key_tries, { "kerberos.key_tries", PI_DECRYPTION, PI_WARN, "Too many learnt keys tried for this packet, not trying more", EXPFILL }},
 		{ &ei_kerberos_key_limit, { "kerberos.key_limit", PI_DECRYPTION, PI_WARN, "Too many learnt keys, not remembering this key", EXPFILL }},
 		{ &ei_kerberos_nesting, { "kerberos.nesting_too_deep", PI_MALFORMED, PI_ERROR, "Kerberos messages nested too deeply", EXPFILL }},
 		{ &ei_kerberos_pac_buffer, { "kerberos.pac_buffer.invalid", PI_MALFORMED, PI_ERROR, "Invalid PAC_INFO_BUFFER", EXPFILL }},

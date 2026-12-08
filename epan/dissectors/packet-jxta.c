@@ -1163,6 +1163,7 @@ static int dissect_jxta_message(tvbuff_t * tvb, packet_info * pinfo, proto_tree 
     int complete_messages = 0;
     unsigned offset = 0;
     unsigned tree_offset = 0;
+    unsigned complete_offset = 0;
     unsigned available;
     int needed = 0;
     wmem_strbuf_t* src_addr;
@@ -1248,6 +1249,10 @@ static int dissect_jxta_message(tvbuff_t * tvb, packet_info * pinfo, proto_tree 
 
                 offset += (int)sizeof(name_len) + name_len;
             }
+
+            if (needed > 0) {
+                break;
+            }
         }
 
         /* parse element count */
@@ -1293,6 +1298,10 @@ static int dissect_jxta_message(tvbuff_t * tvb, packet_info * pinfo, proto_tree 
 
                 offset += processed;
             }
+
+            if (needed > 0) {
+                break;
+            }
         }
 
         if ((uri_address_type == pinfo->src.type) && (uri_address_type == pinfo->dst.type)) {
@@ -1306,6 +1315,7 @@ static int dissect_jxta_message(tvbuff_t * tvb, packet_info * pinfo, proto_tree 
         }
 
         complete_messages++;
+        complete_offset = offset;
 
         /* ws_message( "%d Scanned message #%d: ", pinfo->num, complete_messages ); */
     }
@@ -1315,6 +1325,12 @@ static int dissect_jxta_message(tvbuff_t * tvb, packet_info * pinfo, proto_tree 
         pinfo->desegment_offset = 0;
         pinfo->desegment_len = needed;
         return -needed;
+    }
+
+    if (complete_messages > 0) {
+        /* Ignore a trailing partial message that cannot be reassembled:
+         * only the complete messages are dissected below. */
+        offset = complete_offset;
     }
 
     src_addr = wmem_strbuf_create(pinfo->pool);
@@ -1450,11 +1466,6 @@ static int dissect_jxta_message(tvbuff_t * tvb, packet_info * pinfo, proto_tree 
        proto_item_set_end(jxta_msg_tree_item, tvb, tree_offset);
 
        complete_messages--;
-    }
-
-    if( tree ) {
-        /* ws_message( "%d tvb offset : %d  tree offset : %d", pinfo->num, offset, tree_offset ); */
-        DISSECTOR_ASSERT(tree_offset == offset);
     }
 
     return offset;

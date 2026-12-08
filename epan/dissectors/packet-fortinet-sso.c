@@ -19,6 +19,9 @@
  * as a logoff, and keeps a "tsagent syncid" for each TS Agent to detect a
  * restart.
  *
+ * With "Secure Communication" set on an agent the same messages are sent in a
+ * TLS 1.3 connection (TCP, port 8003 by default) that uses a preshared key.
+ *
  * The Collector Agent to FortiGate connection (TCP, port 8000 by default) is a
  * different format: nested fields, each made of a 4 byte length that counts
  * itself, a 1 byte ID, a 1 byte data type and the value. A message is a
@@ -26,7 +29,11 @@
  * are the ones the Collector Agent (5.0.0335) logs when it sends or processes
  * them ("send LOGON_EVENT", "packet seq:%d", "option:%08x ref point:%08x",
  * "monitorType:%d", "port range:%d-%d", ...). Fields it does not log are shown
- * by data type only.
+ * by data type only. With SSL enabled on the FortiGate the same messages are
+ * sent in a TLS connection (TCP, port 8001 by default).
+ *
+ * Both TLS forms are decoded when the TLS dissector has the secrets of the
+ * session.
  */
 
 #include "config.h"
@@ -39,6 +46,8 @@
 #include "packet-tcp.h"
 
 #define UDP_FSSO        8002
+#define TLS_FSSO        8003
+#define TLS_FSSO_FGT    8001
 
 void proto_register_fortinet_sso(void);
 void proto_reg_handoff_fortinet_sso(void);
@@ -57,6 +66,7 @@ static int hf_fsso_host;
 static int hf_fsso_version;
 static int hf_fsso_message_kind;
 static int hf_fsso_additional_ip;
+static int hf_fsso_additional_ipv6;
 static int hf_fsso_tsagent_sync_id;
 static int hf_fsso_tsagent_event_type;
 static int hf_fsso_tsagent_length;
@@ -99,6 +109,7 @@ static int hf_fsso_fgt_logon_info_ref_point;
 static int hf_fsso_fgt_record;
 static int hf_fsso_fgt_record_logon;
 static int hf_fsso_fgt_record_ip;
+static int hf_fsso_fgt_record_ipv6;
 static int hf_fsso_fgt_record_workstation;
 static int hf_fsso_fgt_record_domain;
 static int hf_fsso_fgt_record_user;
@@ -119,6 +130,7 @@ static expert_field ei_fsso_fgt_auth_refused;
 static expert_field ei_fsso_fgt_message_type_unknown;
 
 static dissector_handle_t fortinet_sso_handle;
+static dissector_handle_t fortinet_sso_tls_handle;
 static dissector_handle_t fortinet_sso_fortigate_handle;
 
 #define FSSO_KIND_DC_LOGON          1
@@ -181,7 +193,7 @@ dissect_fortinet_sso(tvbuff_t *tvb, packet_info *pinfo, proto_tree *tree, void* 
     uint32_t payload_length, client_ip;
     uint32_t event_type, session_id;
     unsigned kind, i;
-    unsigned string_length;
+    unsigned string_length, ipv6_length = 0;
     const char *string;
     unsigned offset = 0;
 
@@ -207,6 +219,13 @@ dissect_fortinet_sso(tvbuff_t *tvb, packet_info *pinfo, proto_tree *tree, void* 
     proto_tree_add_item_ret_string_and_length(fsso_tree, hf_fsso_string, tvb, offset, -1, ENC_ASCII, pinfo->pool, (const uint8_t**)&string, &string_length);
     col_add_str(pinfo->cinfo, COL_INFO, string);
 
+    /* An agent on a machine with IPv6 addresses puts them after the string,
+     * 16 bytes each. The Payload Length then counts the string, its NUL and
+     * those addresses; without them it stops at the string. */
+    if (payload_length > string_length && (payload_length - string_length) % 16 == 0) {
+        ipv6_length = payload_length - string_length;
+    }
+
     if(client_ip == 0xFFFFFFFF) { //if client_ip equal 255.255.255.255 (0xFFFFFFFF) is KeepAlive packet
         /* Host / "KEEPALIVE" / Version. The host is the name of the Domain
          * Controller (DC Agent) or the address of the terminal server (TS Agent),
@@ -223,6 +242,15 @@ dissect_fortinet_sso(tvbuff_t *tvb, packet_info *pinfo, proto_tree *tree, void* 
         fsso_add_field(fsso_tree, hf_fsso_host, tvb, &offset, &string_length);
         fsso_add_field(fsso_tree, hf_fsso_domain, tvb, &offset, &string_length);
         fsso_add_field(fsso_tree, hf_fsso_user, tvb, &offset, &string_length);
+    }
+
+    if (ipv6_length > 0) {
+        for (size_t n = 0; n < ipv6_length; n += 16) {
+            proto_tree_add_item(fsso_tree, hf_fsso_additional_ipv6, tvb, offset, 16, ENC_NA);
+            offset += 16;
+        }
+        /* One more NUL closes the payload */
+        offset += 1;
     }
 
     if(tvb_reported_length_remaining(tvb, offset) == 4) {
@@ -283,7 +311,8 @@ dissect_fortinet_sso(tvbuff_t *tvb, packet_info *pinfo, proto_tree *tree, void* 
                     kind = FSSO_KIND_TS_EVENT;
                 }
 
-                /* Not set by the TS Agent: zero in a logon, any value in a logoff */
+                /* Not set by the TS Agent: seen with any value, in a logon
+                 * and in a logoff */
                 proto_tree_add_item(fsso_tree, hf_fsso_unknown, tvb, offset, 1, ENC_NA);
                 offset += 1;
 
@@ -390,6 +419,7 @@ static const value_string fsso_fgt_message_type_vals[] = {
 #define FSSO_FGT_ID_RECORD_MONITOR_TYPE     0x59
 #define FSSO_FGT_ID_RECORD_PORT_RANGE       0x5c
 #define FSSO_FGT_ID_RECORD_SESSION_ID       0x5d
+#define FSSO_FGT_ID_RECORD_IPV6             0x5e
 #define FSSO_FGT_ID_LOGON_INFO_FLAG         0x60
 #define FSSO_FGT_ID_LOGON_INFO_REF          0x61
 #define FSSO_FGT_ID_LOGON_EVENT_FLAG        0x70
@@ -692,6 +722,19 @@ dissect_fsso_fgt_fields(tvbuff_t *tvb, packet_info *pinfo, proto_tree *tree, uns
                     col_append_fstr(pinfo->cinfo, COL_INFO, "/%s", text);
                 }
                 break;
+            case FSSO_FGT_ID_RECORD_IPV6:
+                /* Takes the place of the IP Address for a user on IPv6 */
+                if (value_length == 16) {
+                    item = proto_tree_add_item(tree, hf_fsso_fgt_record_ipv6, tvb, value_offset, 16, ENC_NA);
+                    text = tvb_ip6_to_str(pinfo->pool, tvb, value_offset);
+                    proto_item_append_text(record_item, ", %s", text);
+                    if (logon_event) {
+                        col_append_fstr(pinfo->cinfo, COL_INFO, ", %s", text);
+                    }
+                } else {
+                    item = proto_tree_add_item(tree, hf_fsso_fgt_field_bytes, tvb, value_offset, value_length, ENC_NA);
+                }
+                break;
             case FSSO_FGT_ID_RECORD_GROUPS:
                 item = proto_tree_add_item(tree, hf_fsso_fgt_record_groups, tvb, value_offset, value_length, ENC_ASCII);
                 field_tree = fsso_fgt_add_field_header(item, tvb, offset);
@@ -848,6 +891,22 @@ dissect_fortinet_fsso_heur(tvbuff_t *tvb, packet_info *pinfo, proto_tree *tree, 
     return true;
 }
 
+/* In the TLS connection of an agent the messages follow one another, each
+ * with its own length. The TLS ports are preferences and not heuristics: the
+ * messages have no fixed bytes to tell them from other decrypted data. */
+static unsigned
+get_fortinet_sso_message_len(packet_info *pinfo _U_, tvbuff_t *tvb, int offset, void *data _U_)
+{
+    return tvb_get_ntohs(tvb, offset);
+}
+
+static int
+dissect_fortinet_sso_tls(tvbuff_t *tvb, packet_info *pinfo, proto_tree *tree, void* data)
+{
+    tcp_dissect_pdus(tvb, pinfo, tree, true, 2, get_fortinet_sso_message_len, dissect_fortinet_sso, data);
+    return tvb_reported_length(tvb);
+}
+
 void
 proto_register_fortinet_sso(void)
 {
@@ -895,6 +954,10 @@ proto_register_fortinet_sso(void)
         { &hf_fsso_additional_ip,
         { "Additional IP", "fortinet_sso.additional_ip", FT_IPv4, BASE_NONE, NULL, 0x0,
         "Another IPv4 address of the client, 0.0.0.0 when unused", HFILL}},
+
+        { &hf_fsso_additional_ipv6,
+        { "Additional IPv6", "fortinet_sso.additional_ipv6", FT_IPv6, BASE_NONE, NULL, 0x0,
+        "An IPv6 address of the client", HFILL}},
 
         { &hf_fsso_tsagent_sync_id,
         { "Sync ID", "fortinet_sso.tsagent.sync_id", FT_UINT32, BASE_HEX, NULL, 0x0,
@@ -1051,6 +1114,10 @@ proto_register_fortinet_sso(void)
         { "IP Address", "fortinet_sso_fortigate.record.ip", FT_IPv4, BASE_NONE, NULL, 0x0,
         "Address the user is logged on from", HFILL}},
 
+        { &hf_fsso_fgt_record_ipv6,
+        { "IPv6 Address", "fortinet_sso_fortigate.record.ipv6", FT_IPv6, BASE_NONE, NULL, 0x0,
+        "Address the user is logged on from, in place of the IP Address", HFILL}},
+
         { &hf_fsso_fgt_record_workstation,
         { "Workstation", "fortinet_sso_fortigate.record.workstation", FT_STRING, BASE_NONE, NULL, 0x0,
         "For a TS Agent user, the terminal server address, domain and session ID joined with '!'", HFILL}},
@@ -1120,6 +1187,7 @@ proto_register_fortinet_sso(void)
 
     proto_fortinet_sso = proto_register_protocol("Fortinet Single Sign On", "fortinet_sso", "fortinet_sso");
     fortinet_sso_handle = register_dissector("fortinet_sso", dissect_fortinet_sso, proto_fortinet_sso);
+    fortinet_sso_tls_handle = register_dissector("fortinet_sso.tls", dissect_fortinet_sso_tls, proto_fortinet_sso);
 
     proto_register_field_array(proto_fortinet_sso, hf, array_length(hf));
     proto_register_subtree_array(ett, array_length(ett));
@@ -1141,9 +1209,11 @@ proto_reg_handoff_fortinet_sso(void)
 {
     dissector_add_uint_with_preference("udp.port", 0, fortinet_sso_handle);
     heur_dissector_add("udp", dissect_fortinet_fsso_heur, "Fortinet SSO over UDP", "fortinet_sso", proto_fortinet_sso, HEURISTIC_ENABLE);
+    dissector_add_uint_with_preference("tls.port", TLS_FSSO, fortinet_sso_tls_handle);
 
     dissector_add_for_decode_as_with_preference("tcp.port", fortinet_sso_fortigate_handle);
     heur_dissector_add("tcp", dissect_fortinet_fsso_fgt_heur, "Fortinet SSO FortiGate over TCP", "fortinet_sso_fortigate_tcp", proto_fortinet_sso_fortigate, HEURISTIC_ENABLE);
+    dissector_add_uint_with_preference("tls.port", TLS_FSSO_FGT, fortinet_sso_fortigate_handle);
 }
 
 /*

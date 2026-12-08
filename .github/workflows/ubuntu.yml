@@ -8,8 +8,10 @@ jobs:
     runs-on: ubuntu-22.04
     steps:
       - name: Checkout
-        uses: actions/checkout@v6
+        uses: actions/checkout@v7
         with:
+          # make-version.py --set-release needs the version tags.
+          fetch-depth: 0
           persist-credentials: false
       - name: Install deps
         run: sudo tools/os_setup/debian-setup.sh --install-all python3-pip -y
@@ -25,7 +27,7 @@ jobs:
         run: ninja test-programs
         working-directory: build
       - name: Set up Python 3.10
-        uses: actions/setup-python@v6
+        uses: actions/setup-python@v7
         with:
           python-version: "3.10"
       - name: Install pytest
@@ -48,7 +50,7 @@ jobs:
           mkdir deb
           mv ../*.deb deb
       - name: Upload deb packages
-        uses: actions/upload-artifact@v6
+        uses: actions/upload-artifact@v7
         with:
           name: packages
           path: deb
