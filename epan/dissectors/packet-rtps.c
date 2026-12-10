@@ -4247,7 +4247,8 @@ static void rtps_util_dissect_parameter_header(tvbuff_t * tvb, int * offset,
   *member_length = tvb_get_uint16(tvb, *offset, encoding);
   *offset += 2;
 
-  if (*member_id == PID_EXTENDED) {
+  /* Accept PID_EXTENDED with or without the XCDR1 must-understand flag. */
+  if ((*member_id & ~0x4000u) == PID_EXTENDED) {
     /* get extended member id and length */
     *member_id = tvb_get_uint32(tvb, *offset, encoding);
     *offset += 4;
@@ -9736,9 +9737,9 @@ static void rtps_util_dissect_type_lookup_reply(proto_tree* tree,
   offset = rtps_util_add_xcdr2_delimited_header(type_lookup_reply_data_tree, tvb, offset);
 
   /* reply header - reply type GET_TYPES or GET_TYPE_DEPENDENCIES */
-  const uint32_t reply_discriminator = tvb_get_uint32(tvb, offset, ENC_LITTLE_ENDIAN);
-  proto_tree_add_item(type_lookup_reply_data_tree,
-    hf_rtps_type_lookup_reply_discriminator, tvb, offset, 4, ENC_LITTLE_ENDIAN);
+  uint32_t reply_discriminator;
+  proto_tree_add_item_ret_uint(type_lookup_reply_data_tree,
+    hf_rtps_type_lookup_reply_discriminator, tvb, offset, 4, ENC_LITTLE_ENDIAN, &reply_discriminator);
   offset += 4;
 
   if (reply_discriminator == GET_TYPE_DEPENDENCIES)

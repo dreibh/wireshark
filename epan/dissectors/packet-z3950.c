@@ -8678,6 +8678,9 @@ dissect_z3950(tvbuff_t *tvb, packet_info *pinfo, proto_tree *tree, void *data _U
     asn1_ctx_t asn1_ctx;
     asn1_ctx_init(&asn1_ctx, ASN1_ENC_BER, true, pinfo);
 
+    /* An exception in an earlier PDU of this frame can leave the nesting
+     * counter raised. */
+    p_set_proto_depth(pinfo, proto_z3950, 0);
 
     /* make entry in the Protocol column on summary display */
     col_set_str(pinfo->cinfo, COL_PROTOCOL, "Z39.50");
@@ -12871,6 +12874,14 @@ dissect_marc_record(tvbuff_t *tvb, packet_info *pinfo, proto_tree *tree, void * 
      * Don't bother displaying or checking it. */
     offset += 1;
 
+    /* The directory and the fields must lie within the record. */
+    if (data_offset < offset || data_offset > record_length || data_offset > len) {
+        expert_add_info_format(pinfo, leader_item, &ei_marc_invalid_length,
+            "MARC data offset %u is outside the record (length %u)",
+            data_offset, record_length);
+        return len;
+    }
+
     /* Process the directory */
 
     directory_entry_len = 3 + length_of_field_size
@@ -12889,6 +12900,12 @@ dissect_marc_record(tvbuff_t *tvb, packet_info *pinfo, proto_tree *tree, void * 
         proto_item *length_item;
         proto_item *directory_entry_item;
         proto_tree *directory_entry_tree;
+
+        if (directory_entry_len > (data_offset - 1) - offset) {
+            expert_add_info_format(pinfo, directory_item, &ei_marc_invalid_length,
+                "MARC directory entry %u does not fit in the directory", dir_index);
+            break;
+        }
 
         directory_entry_item = proto_tree_add_item(directory_tree, hf_marc_directory_entry,
                                    tvb, offset, directory_entry_len, ENC_NA);
@@ -12966,6 +12983,13 @@ dissect_marc_record(tvbuff_t *tvb, packet_info *pinfo, proto_tree *tree, void * 
         tvb, offset, 1, ENC_ASCII);
     offset += 1;
 
+    if (offset > record_length) {
+        expert_add_info_format(pinfo, directory_item, &ei_marc_invalid_length,
+            "MARC directory ends at %u, outside the record (length %u)",
+            offset, record_length);
+        return len;
+    }
+
     fields_item = proto_tree_add_item(marc_tree, hf_marc_fields,
                          tvb, offset, record_length - offset, ENC_NA);
     fields_tree = proto_item_add_subtree(fields_item, ett_marc_fields);
@@ -12974,6 +12998,18 @@ dissect_marc_record(tvbuff_t *tvb, packet_info *pinfo, proto_tree *tree, void * 
         const char *tag_str;
         proto_item *field_item;
         proto_tree *field_tree;
+
+        /* A control field holds at least its terminator, a data field
+         * two indicators, one subfield and its terminator. Stop at a
+         * field that is too short or reaches past the record. */
+        if (marc_directory[dir_index].length < (marc_directory[dir_index].tag < 10 ? 1U : 5U) ||
+            offset > len ||
+            marc_directory[dir_index].length > len - offset) {
+            expert_add_info_format(pinfo, fields_item, &ei_marc_invalid_length,
+                "MARC field %u length %u is invalid",
+                dir_index, marc_directory[dir_index].length);
+            return len;
+        }
 
         field_item = proto_tree_add_item(fields_tree, hf_marc_field,
                          tvb, offset, marc_directory[dir_index].length, ENC_NA);

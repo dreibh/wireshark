@@ -920,6 +920,7 @@ set(DISSECTOR_SRC
 	${CMAKE_CURRENT_SOURCE_DIR}/packet-gmr1_rr.c
 	${CMAKE_CURRENT_SOURCE_DIR}/packet-gmrp.c
 	${CMAKE_CURRENT_SOURCE_DIR}/packet-gnutella.c
+	${CMAKE_CURRENT_SOURCE_DIR}/packet-gob.c
 	${CMAKE_CURRENT_SOURCE_DIR}/packet-gopher.c
 	${CMAKE_CURRENT_SOURCE_DIR}/packet-gpef.c
 	${CMAKE_CURRENT_SOURCE_DIR}/packet-gprs-llc.c
@@ -1766,6 +1767,7 @@ set(DISSECTOR_SRC
 	${CMAKE_CURRENT_SOURCE_DIR}/packet-tls.c
 	${CMAKE_CURRENT_SOURCE_DIR}/packet-tn3270.c
 	${CMAKE_CURRENT_SOURCE_DIR}/packet-tn5250.c
+	${CMAKE_CURRENT_SOURCE_DIR}/packet-tnc2.c
 	${CMAKE_CURRENT_SOURCE_DIR}/packet-tnef.c
 	${CMAKE_CURRENT_SOURCE_DIR}/packet-tns.c
 	${CMAKE_CURRENT_SOURCE_DIR}/packet-tpkt.c

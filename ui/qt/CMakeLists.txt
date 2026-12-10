@@ -45,6 +45,7 @@ set(WIRESHARK_WIDGET_HEADERS
 	widgets/interface_toolbar_lineedit.h
 	widgets/json_data_source_view.h
 	widgets/label_stack.h
+	widgets/match_count_label.h
 	widgets/info_banner_widget.h
 	widgets/learn_card_widget.h
 	widgets/overlay_scroll_bar.h
@@ -72,6 +73,7 @@ set(WIRESHARK_WIDGET_HEADERS
 	widgets/shark_swim_widget.h
 	widgets/splash_overlay.h
 	widgets/syntax_line_edit.h
+	widgets/text_finder.h
 	widgets/tabnav_tree_view.h
 	widgets/theme_code_view.h
 	widgets/theme_color_editor.h
@@ -120,6 +122,7 @@ set(WIRESHARK_UTILS_HEADERS
 	utils/software_update.h
 	utils/software_update_backend.h
 	utils/stat_table_exporter.h
+	utils/text_match_count.h
 	utils/theme_manager.h
 	utils/zoom_scaling.h
 	utils/theme_styler.h
@@ -298,6 +301,8 @@ set(WIRESHARK_QT_HEADERS
 	mtp3_summary_dialog.h
 	mka_ca_dialog.h
 	multicast_statistics_dialog.h
+	oran_power_statistics_dialog.h
+	oran_stat_statistics_dialog.h
 	packet_comment_dialog.h
 	packet_diagram.h
 	packet_dialog.h
@@ -417,6 +422,7 @@ set(WIRESHARK_WIDGET_SRCS
 	widgets/interface_toolbar_lineedit.cpp
 	widgets/json_data_source_view.cpp
 	widgets/label_stack.cpp
+	widgets/match_count_label.cpp
 	widgets/info_banner_widget.cpp
 	widgets/learn_card_widget.cpp
 	widgets/overlay_scroll_bar.cpp
@@ -443,6 +449,7 @@ set(WIRESHARK_WIDGET_SRCS
 	widgets/shark_swim_widget.cpp
 	widgets/splash_overlay.cpp
 	widgets/syntax_line_edit.cpp
+	widgets/text_finder.cpp
 	widgets/tabnav_tree_view.cpp
 	widgets/theme_code_view.cpp
 	widgets/theme_color_editor.cpp
@@ -523,6 +530,7 @@ set(WIRESHARK_UTILS_SRCS
 	utils/software_update.cpp
 	${WIRESHARK_SOFTWARE_UPDATE_PLATFORM_SRC}
 	utils/stat_table_exporter.cpp
+	utils/text_match_count.cpp
 	utils/theme_manager.cpp
 	utils/zoom_scaling.cpp
 	utils/zoom_scaling_widgets.cpp
@@ -689,6 +697,8 @@ set(WIRESHARK_QT_SRC
 	manage_interfaces_dialog.cpp
 	manuf_dialog.cpp
 	module_preferences_scroll_area.cpp
+	oran_power_statistics_dialog.cpp
+	oran_stat_statistics_dialog.cpp
 	packet_comment_dialog.cpp
 	packet_diagram.cpp
 	packet_dialog.cpp
@@ -784,6 +794,8 @@ set(WIRESHARK_QT_TAP_SRC
 	${CMAKE_CURRENT_SOURCE_DIR}/mtp3_summary_dialog.cpp
 	${CMAKE_CURRENT_SOURCE_DIR}/mka_ca_dialog.cpp
 	${CMAKE_CURRENT_SOURCE_DIR}/multicast_statistics_dialog.cpp
+	${CMAKE_CURRENT_SOURCE_DIR}/oran_power_statistics_dialog.cpp
+	${CMAKE_CURRENT_SOURCE_DIR}/oran_stat_statistics_dialog.cpp
 	${CMAKE_CURRENT_SOURCE_DIR}/plot.cpp
 	${CMAKE_CURRENT_SOURCE_DIR}/plot_dialog.cpp
 	${CMAKE_CURRENT_SOURCE_DIR}/rtp_stream_dialog.cpp

@@ -14546,6 +14546,13 @@ This will restart all Lua scripts and may affect capture analysis.</source>
         <source>Search using a regular expression in the current packet details tree (e.g. &apos;d&apos;).</source>
         <translation type="unfinished"></translation>
     </message>
+    <message numerus="yes">
+        <source>%n match(es)</source>
+        <translation>
+            <numerusform>%n match</numerusform>
+            <numerusform>%n matches</numerusform>
+        </translation>
+    </message>
 </context>
 <context>
     <name>SequenceDialog</name>
@@ -16204,6 +16211,16 @@ Preferences → Protocols → TCP to use this table.</source>
     <message>
         <source>Stream:</source>
         <translation type="unfinished"></translation>
+    </message>
+</context>
+<context>
+    <name>TextMatchCount</name>
+    <message numerus="yes">
+        <source>%n match(es)</source>
+        <translation>
+            <numerusform>%n match</numerusform>
+            <numerusform>%n matches</numerusform>
+        </translation>
     </message>
 </context>
 <context>

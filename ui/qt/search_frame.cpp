@@ -13,6 +13,7 @@
 #include "file.h"
 #include "ui/recent.h"
 
+#include <epan/frame_data_sequence.h>
 #include <epan/proto.h>
 #include <epan/strutil.h>
 
@@ -20,16 +21,20 @@
 #include <wsutil/regex.h>
 #include "main_window.h"
 #include "main_application.h"
-#include "main_status_bar.h"
 #include "utils/qt_ui_utils.h"
 #include <ui/qt/utils/zoom_scaling.h>
 
 #include <QKeyEvent>
 #include <QCheckBox>
 #include <QApplication>
+#include <QScopedValueRollback>
 #include <QSignalBlocker>
 #include <QCompleter>
+#include "capture_file.h"
 #include "in_packet_search.h"
+#include "widgets/match_count_label.h"
+
+#include <algorithm>
 
 enum {
     in_packet_list_,
@@ -57,12 +62,20 @@ SearchFrame::SearchFrame(QWidget *parent) :
     sf_ui_(new Ui::SearchFrame),
     cap_file_(nullptr),
     regex_(nullptr),
+    searching_(false),
     packet_selected_(false),
     selected_frame_(-1),
     last_searched_frame_(-1),
-    saved_full_search_type_(-1)
+    saved_full_search_type_(-1),
+    match_count_label_(nullptr),
+    count_timer_(new QTimer(this)),
+    count_frame_(0),
+    count_done_(false),
+    count_dfp_(nullptr),
+    count_regex_(nullptr)
 {
     sf_ui_->setupUi(this);
+    match_count_label_ = new MatchCountLabel(sf_ui_->searchLineEdit);
     ZoomScaling::scaleSizeLimits(sf_ui_->findButton);
     ZoomScaling::scaleSizeLimits(sf_ui_->cancelButton);
     sf_ui_->searchLineEdit->setSyntaxState(SyntaxLineEdit::Invalid);
@@ -109,11 +122,18 @@ SearchFrame::SearchFrame(QWidget *parent) :
     connect(in_packet_debounce_timer_, &QTimer::timeout,
             this, &SearchFrame::executeInPacketSearch);
 
+    connect(count_timer_, &QTimer::timeout, this, &SearchFrame::countMatches);
+    mainApp->whenInitialized(this, [this]() {
+        connect(mainApp->mainWindow()->captureFile(), &CaptureFile::captureEvent,
+                this, &SearchFrame::captureEvent);
+    });
+
     updateWidgets();
 }
 
 SearchFrame::~SearchFrame()
 {
+    stopMatchCount();
     if (regex_) {
         ws_regex_free(regex_);
     }
@@ -280,6 +300,7 @@ void SearchFrame::setFocus()
 
 void SearchFrame::setCaptureFile(capture_file *cf)
 {
+    stopMatchCount();
     cap_file_ = cf;
     if (!cf && isVisible()) {
         animatedHide();
@@ -329,7 +350,9 @@ void SearchFrame::keyPressEvent(QKeyEvent *event)
     if (event->modifiers() == Qt::NoModifier) {
         if (event->key() == Qt::Key_Escape) {
             cancelSearch();
-        } else if (event->key() == Qt::Key_Enter || event->key() == Qt::Key_Return) {
+        } else if ((event->key() == Qt::Key_Enter || event->key() == Qt::Key_Return)
+                && !sf_ui_->searchLineEdit->hasFocus()) {
+            // The search field searches on returnPressed.
             executeSearch();
         }
     }
@@ -342,9 +365,6 @@ bool SearchFrame::regexCompile()
     unsigned flags = 0;
     if (!sf_ui_->caseCheckBox->isChecked()) {
         flags |= WS_REGEX_CASELESS;
-    }
-    if (sf_ui_->dirCheckBox->isChecked()) {
-        flags |= WS_REGEX_ANCHORED;
     }
 
     if (regex_) {
@@ -502,6 +522,11 @@ void SearchFrame::updateWidgets()
         setEnabled(false);
         return;
     }
+
+    if (!count_key_.isEmpty() && count_key_ != matchCountKey()) {
+        stopMatchCount();
+    }
+    updateMatchCount();
 
     int search_type = searchTypeIndex();
     sf_ui_->searchInComboBox->setEnabled(search_type == string_search_ || search_type == regex_search_);
@@ -721,11 +746,20 @@ void SearchFrame::executeSearch()
         return;
     }
 
+    // The search handles events while it runs. Don't start another one.
+    if (searching_) {
+        return;
+    }
+    QScopedValueRollback<bool> searching(searching_, true);
+
     uint8_t *bytes = nullptr;
     size_t nbytes = 0;
     char *string = nullptr;
     dfilter_t *dfp = nullptr;
+    ws_regex_t *regex = nullptr;
     bool found_packet = false;
+    bool searched = false;
+    QByteArray count_input;
     QString err_string;
 
     cap_file_->hex = false;
@@ -759,6 +793,7 @@ void SearchFrame::executeSearch()
             goto search_done;
         }
         cap_file_->hex = true;
+        count_input = QByteArray(reinterpret_cast<const char *>(bytes), static_cast<qsizetype>(nbytes));
         break;
     case string_search_:
     case regex_search_:
@@ -768,7 +803,17 @@ void SearchFrame::executeSearch()
         }
         cap_file_->string = true;
         cap_file_->case_type = sf_ui_->caseCheckBox->isChecked() ? false : true;
-        cap_file_->regex = (search_type == regex_search_ ? regex_ : nullptr);
+        if (search_type == regex_search_) {
+            // Take the regex, as regex_ is compiled again when the
+            // widgets are updated during the search.
+            if (!regexCompile()) {
+                err_string = regex_error_;
+                goto search_done;
+            }
+            regex = regex_;
+            regex_ = nullptr;
+            cap_file_->regex = regex;
+        }
         switch (sf_ui_->charEncodingComboBox->currentIndex()) {
         case narrow_and_wide_chars_:
             cap_file_->scs_type = SCS_NARROW_AND_WIDE;
@@ -784,6 +829,7 @@ void SearchFrame::executeSearch()
             goto search_done;
         }
         string = convert_string_case(sf_ui_->searchLineEdit->text().toUtf8().constData(), cap_file_->case_type);
+        count_input = QByteArray(string);
         break;
     default:
         err_string = tr("No valid search type selected. Please report this to the development team.");
@@ -809,6 +855,7 @@ void SearchFrame::executeSearch()
     cap_file_->sfilter = qstring_strdup(sf_ui_->searchLineEdit->text());
     mainApp->popStatus(MainApplication::FileStatus);
     mainApp->pushStatus(MainApplication::FileStatus, tr("Searching for %1…").arg(sf_ui_->searchLineEdit->text()));
+    searched = true;
 
     if (cap_file_->hex) {
         /* Hex value in packet data */
@@ -820,10 +867,6 @@ void SearchFrame::executeSearch()
             goto search_done;
         }
     } else if (cap_file_->string) {
-        if (search_type == regex_search_ && !cap_file_->regex) {
-            err_string = regex_error_;
-            goto search_done;
-        }
         if (cap_file_->summary_data) {
             /* String in the Info column of the summary line */
             found_packet = cf_find_packet_summary_line(cap_file_, string, cap_file_->dir);
@@ -864,6 +907,162 @@ void SearchFrame::executeSearch()
     mainApp->popStatus(MainApplication::FileStatus);
     if (!err_string.isEmpty()) {
         mainApp->pushStatus(MainApplication::FilterSyntax, err_string);
+    }
+    if (searched) {
+        startMatchCount(count_input);
+    }
+    if (regex) {
+        cap_file_->regex = nullptr;
+        ws_regex_free(regex);
+    }
+}
+
+QString SearchFrame::matchCountKey() const
+{
+    return QStringLiteral("%1\n%2\n%3\n%4\n%5")
+            .arg(searchTypeIndex())
+            .arg(sf_ui_->searchInComboBox->currentIndex())
+            .arg(sf_ui_->charEncodingComboBox->currentIndex())
+            .arg(sf_ui_->caseCheckBox->isChecked())
+            .arg(sf_ui_->searchLineEdit->text());
+}
+
+void SearchFrame::startMatchCount(const QByteArray &string)
+{
+    const QString key = matchCountKey();
+    if (key == count_key_) {
+        updateMatchCount();
+        return;
+    }
+    stopMatchCount();
+
+    if (searchTypeIndex() == df_search_) {
+        if (!dfilter_compile(sf_ui_->searchLineEdit->text().toUtf8().constData(), &count_dfp_, nullptr) || !count_dfp_) {
+            return;
+        }
+    } else if (cap_file_->regex) {
+        char *errmsg = nullptr;
+        count_regex_ = ws_regex_compile_ex(sf_ui_->searchLineEdit->text().toUtf8().constData(), -1,
+                &errmsg, sf_ui_->caseCheckBox->isChecked() ? 0 : WS_REGEX_CASELESS);
+        g_free(errmsg);
+        if (!count_regex_) {
+            return;
+        }
+    }
+
+    count_key_ = key;
+    count_string_ = string;
+    count_frame_ = 1;
+    count_update_.start();
+    count_timer_->start(0);
+    updateMatchCount();
+}
+
+void SearchFrame::stopMatchCount()
+{
+    count_timer_->stop();
+    count_key_.clear();
+    count_matches_.clear();
+    count_done_ = false;
+    count_string_.clear();
+    if (count_dfp_) {
+        dfilter_free(count_dfp_);
+        count_dfp_ = nullptr;
+    }
+    if (count_regex_) {
+        ws_regex_free(count_regex_);
+        count_regex_ = nullptr;
+    }
+    match_count_label_->setCountText(QString());
+}
+
+void SearchFrame::countMatches()
+{
+    if (!cap_file_ || cap_file_->read_lock || cap_file_->redissecting) {
+        stopMatchCount();
+        return;
+    }
+
+    QElapsedTimer slice;
+    slice.start();
+    ws_regex_t *regex = cap_file_->regex;
+    cap_file_->regex = count_regex_;
+    while (count_frame_ <= cap_file_->count && slice.elapsed() < 20) {
+        frame_data *fdata = frame_data_sequence_find(cap_file_->provider.frames, count_frame_);
+        if (fdata && fdata->passed_dfilter
+                && cf_packet_matches_search(cap_file_, fdata, count_dfp_,
+                        reinterpret_cast<const uint8_t *>(count_string_.constData()),
+                        static_cast<size_t>(count_string_.size()))) {
+            count_matches_.append(count_frame_);
+        }
+        count_frame_++;
+    }
+    cap_file_->regex = regex;
+
+    if (count_frame_ > cap_file_->count) {
+        count_done_ = true;
+        count_timer_->stop();
+    }
+    if (count_done_ || count_update_.elapsed() >= 1000) {
+        count_update_.start();
+        updateMatchCount();
+    }
+}
+
+void SearchFrame::updateMatchCount()
+{
+    if (sf_ui_->inPacketCheckBox->isChecked()) {
+        return;
+    }
+    if (count_key_.isEmpty()) {
+        match_count_label_->setCountText(QString());
+        return;
+    }
+
+    const QString more = count_done_ ? QString() : QStringLiteral(UTF8_HORIZONTAL_ELLIPSIS);
+    const qsizetype total = count_matches_.size();
+    QString text;
+    if (total == 0 && count_done_) {
+        text = tr("Not found");
+    } else {
+        const uint32_t frame = selected_frame_ > 0 ? static_cast<uint32_t>(selected_frame_) : 0;
+        auto it = std::lower_bound(count_matches_.cbegin(), count_matches_.cend(), frame);
+        if (it != count_matches_.cend() && *it == frame) {
+            text = tr("%1 of %2").arg(it - count_matches_.cbegin() + 1).arg(total) + more;
+        } else {
+            text = tr("%n match(es)", "", static_cast<int>(total)) + more;
+        }
+    }
+    match_count_label_->setCountText(text);
+}
+
+void SearchFrame::captureEvent(CaptureEvent e)
+{
+    if (count_key_.isEmpty()) {
+        return;
+    }
+
+    switch (e.captureContext()) {
+    case CaptureEvent::Retap:
+        if (e.eventType() == CaptureEvent::Started) {
+            count_timer_->stop();
+        } else if (e.eventType() == CaptureEvent::Finished && !count_done_) {
+            count_timer_->start(0);
+        }
+        break;
+    case CaptureEvent::Reload:
+    case CaptureEvent::Rescan:
+        if (e.eventType() == CaptureEvent::Started) {
+            stopMatchCount();
+        }
+        break;
+    case CaptureEvent::File:
+        if (e.eventType() == CaptureEvent::Closing) {
+            stopMatchCount();
+        }
+        break;
+    default:
+        break;
     }
 }
 
@@ -987,52 +1186,25 @@ void SearchFrame::updateInPacketSearchSyntax()
 
 void SearchFrame::updateInPacketFindCounter()
 {
-    MainWindow *mw = mainApp->mainWindow();
-    if (!mw) {
-        return;
-    }
-    MainStatusBar *status_bar = mw->statusBar();
-    if (!status_bar) {
-        return;
-    }
-
-    auto clearFieldStatusSupplement = [status_bar]() {
-        status_bar->setFieldStatusSupplement(QString());
-        mainApp->popStatus(MainApplication::FilterSyntax);
-    };
-
-    if (!sf_ui_->inPacketCheckBox->isChecked() || !in_packet_search_) {
-        clearFieldStatusSupplement();
-        return;
-    }
-
-    const QString pattern = sf_ui_->searchLineEdit->text();
-    if (pattern.isEmpty()) {
-        clearFieldStatusSupplement();
-        return;
-    }
-
-    const int search_type = searchTypeIndex();
-    if (search_type == regex_search_ && !regexCompile()) {
-        clearFieldStatusSupplement();
-        return;
-    }
-
     mainApp->popStatus(MainApplication::FilterSyntax);
-
-    if (in_packet_search_->isRegexInvalid()) {
-        status_bar->setFieldStatusSupplement(QString());
-    } else if (in_packet_search_->matchCount() == 0) {
-        const QString search_type_name = (search_type == regex_search_)
-                ? tr("Regular Expression") : tr("String");
-        status_bar->setFieldStatusSupplement(
-                tr("[no matches] %1").arg(tr("No %1 found.").arg(search_type_name)),
-                false);
-    } else {
-        status_bar->setFieldStatusSupplement(tr("[%1 of %2]")
-                .arg(in_packet_search_->currentMatchIndex() + 1)
-                .arg(in_packet_search_->matchCount()));
+    if (!sf_ui_->inPacketCheckBox->isChecked()) {
+        return;
     }
+
+    QString text;
+    const QString pattern = sf_ui_->searchLineEdit->text();
+    if (!in_packet_search_ || pattern.isEmpty()
+            || (searchTypeIndex() == regex_search_ && !regexCompile())
+            || in_packet_search_->isRegexInvalid()) {
+        // No count for an empty or invalid search.
+    } else if (in_packet_search_->matchCount() == 0) {
+        text = tr("Not found");
+    } else {
+        text = tr("%1 of %2")
+                .arg(in_packet_search_->currentMatchIndex() + 1)
+                .arg(in_packet_search_->matchCount());
+    }
+    match_count_label_->setCountText(text);
 }
 
 void SearchFrame::onApplicationFocusChanged(QWidget *old, QWidget *now)
@@ -1045,6 +1217,7 @@ void SearchFrame::onApplicationFocusChanged(QWidget *old, QWidget *now)
 
 void SearchFrame::cancelSearch()
 {
+    stopMatchCount();
     in_packet_debounce_timer_->stop();
     if (in_packet_search_) {
         in_packet_search_->setHighlightEnabled(false);

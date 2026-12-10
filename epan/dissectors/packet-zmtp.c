@@ -24,6 +24,7 @@
 #include <epan/exceptions.h>
 #include <epan/prefs.h>
 #include <epan/proto_data.h>
+#include <epan/show_exception.h>
 #include <epan/uat.h>
 #include <epan/tfs.h>
 #include <wsutil/array.h>
@@ -79,6 +80,7 @@ static int ett_zmtp_curvezmq_version;
 /* Expert info */
 static expert_field ei_zmtp_unknown_flags_value;
 static expert_field ei_zmtp_unsupported_version;
+static expert_field ei_zmtp_metadata_length;
 
 static dissector_handle_t zmtp_handle;
 
@@ -247,7 +249,8 @@ get_zmtp_message_len(packet_info *pinfo _U_, tvbuff_t *tvb, int offset, void *da
             return (unsigned)length + 9;
     }
 
-    return 0;
+    /* Unknown flags: take the rest of the segment, the dissector shows an expert info */
+    return (unsigned)tvb_reported_length_remaining(tvb, offset);
 }
 
 /* Dissect the payload of a data message */
@@ -295,13 +298,16 @@ static void dissect_zmtp_data(tvbuff_t *tvb, int offset, packet_info *pinfo, pro
     if (protocol) {
         dissector_handle_t protocol_handle = find_dissector(protocol);
         if (protocol_handle) {
+            unsigned saved_depth = pinfo->dissection_depth;
             TRY {
                 col_set_writable(pinfo->cinfo, COL_INFO, false);
                 call_dissector_only(protocol_handle, data_tvb, pinfo, tree, NULL);
                 col_set_writable(pinfo->cinfo, COL_INFO, true);
             }
-            CATCH_ALL {
+            CATCH_NONFATAL_ERRORS {
                 col_set_writable(pinfo->cinfo, COL_INFO, true);
+                pinfo->dissection_depth = saved_depth;
+                show_exception(data_tvb, pinfo, tree, EXCEPT_CODE, GET_MESSAGE);
             }
             ENDTRY
 
@@ -340,6 +346,10 @@ static void dissect_zmtp_metadata(tvbuff_t *tvb, int offset, packet_info *pinfo,
         /* Data */
         length = tvb_get_ntohl(tvb, offset);
         offset += 4;
+        if (length > (unsigned)tvb_reported_length_remaining(tvb, offset)) {
+            expert_add_info(pinfo, tree, &ei_zmtp_metadata_length);
+            break;
+        }
         if (length) {
             const unsigned char *value;
             proto_tree_add_item_ret_string(tree, hf_zmtp_metadata_value, tvb, offset, length, ENC_ASCII, pinfo->pool, &value);
@@ -835,6 +845,7 @@ proto_register_zmtp(void)
 
     static ei_register_info ei[] = {
         { &ei_zmtp_unknown_flags_value, { "zmtp.unknown_flags_value", PI_UNDECODED, PI_WARN, "Unsupported Flags value", EXPFILL }},
+        { &ei_zmtp_metadata_length, { "zmtp.metadata_length_bad", PI_MALFORMED, PI_ERROR, "Metadata value length extends beyond the PDU", EXPFILL }},
         { &ei_zmtp_unsupported_version, { "zmtp.unsupported_version", PI_PROTOCOL, PI_WARN, "Unsupported Version", EXPFILL }},
     };
 

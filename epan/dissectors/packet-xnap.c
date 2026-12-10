@@ -24,6 +24,8 @@
 #include <epan/asn1.h>
 #include <epan/prefs.h>
 #include <epan/proto_data.h>
+#include <epan/expert.h>
+#include <epan/exceptions.h>
 #include <epan/conversation.h>
 #include <epan/tfs.h>
 #include <epan/unit_strings.h>
@@ -3173,6 +3175,8 @@ static int hf_xnap_T_e_utra_IntegrityProtectionAlgorithms_eia1_128;
 static int hf_xnap_T_e_utra_IntegrityProtectionAlgorithms_eia2_128;
 static int hf_xnap_T_e_utra_IntegrityProtectionAlgorithms_eia3_128;
 
+static expert_field ei_xnap_ie_too_deep;
+
 /* Initialize the subtree pointers */
 static int ett_xnap;
 static int ett_xnap_RRC_Context;
@@ -4528,11 +4532,15 @@ typedef enum {
 struct xnap_conv_info {
   address addr_a;
   uint32_t port_a;
-  GlobalNG_RANNode_ID_enum ranmode_id_a;
+  wmem_tree_t *ranmode_id_a;  /* frame number -> node type + 1, set on the first pass */
   address addr_b;
   uint32_t port_b;
-  GlobalNG_RANNode_ID_enum ranmode_id_b;
+  wmem_tree_t *ranmode_id_b;
 };
+
+/* IEs inside IEs (a ProtocolIE-Single-Container can carry the same IE id
+ * again) are limited per packet, well before the dissection depth limit. */
+#define XNAP_MAX_IE_NESTING 8
 
 struct xnap_private_data {
   struct xnap_conv_info *xnap_conv;
@@ -4540,6 +4548,7 @@ struct xnap_private_data {
   uint32_t procedure_code;
   uint32_t protocol_ie_id;
   e212_number_type_t number_type;
+  unsigned ie_nesting;
 };
 
 static struct xnap_private_data*
@@ -4554,6 +4563,13 @@ xnap_get_private_data(packet_info *pinfo)
 }
 
 static GlobalNG_RANNode_ID_enum
+xnap_lookup_ranmode_id(wmem_tree_t *tree, packet_info *pinfo)
+{
+  void *v = wmem_tree_lookup32_le(tree, pinfo->num);
+  return v ? (GlobalNG_RANNode_ID_enum)(GPOINTER_TO_INT(v) - 1) : (GlobalNG_RANNode_ID_enum)-1;
+}
+
+static GlobalNG_RANNode_ID_enum
 xnap_get_ranmode_id(address *addr, uint32_t port, packet_info *pinfo)
 {
   struct xnap_private_data *xnap_data = xnap_get_private_data(pinfo);
@@ -4561,9 +4577,9 @@ xnap_get_ranmode_id(address *addr, uint32_t port, packet_info *pinfo)
 
   if (xnap_data->xnap_conv) {
     if (addresses_equal(addr, &xnap_data->xnap_conv->addr_a) && port == xnap_data->xnap_conv->port_a) {
-      ranmode_id = xnap_data->xnap_conv->ranmode_id_a;
+      ranmode_id = xnap_lookup_ranmode_id(xnap_data->xnap_conv->ranmode_id_a, pinfo);
     } else if (addresses_equal(addr, &xnap_data->xnap_conv->addr_b) && port == xnap_data->xnap_conv->port_b) {
-      ranmode_id = xnap_data->xnap_conv->ranmode_id_b;
+      ranmode_id = xnap_lookup_ranmode_id(xnap_data->xnap_conv->ranmode_id_b, pinfo);
     }
   }
   return ranmode_id;
@@ -5718,13 +5734,13 @@ dissect_xnap_GlobalNG_RANNode_ID(tvbuff_t *tvb _U_, uint32_t offset _U_, asn1_ct
                                  ett_xnap_GlobalNG_RANNode_ID, GlobalNG_RANNode_ID_choice,
                                  &value);
 
-  if (xnap_data->xnap_conv && xnap_data->procedure_code == id_xnSetup) {
+  if (xnap_data->xnap_conv && xnap_data->procedure_code == id_xnSetup && !PINFO_FD_VISITED(actx->pinfo)) {
     if (addresses_equal(&actx->pinfo->src, &xnap_data->xnap_conv->addr_a) &&
         actx->pinfo->srcport == xnap_data->xnap_conv->port_a) {
-      xnap_data->xnap_conv->ranmode_id_a = (GlobalNG_RANNode_ID_enum)value;
+      wmem_tree_insert32(xnap_data->xnap_conv->ranmode_id_a, actx->pinfo->num, GINT_TO_POINTER(value + 1));
     } else if (addresses_equal(&actx->pinfo->src, &xnap_data->xnap_conv->addr_b) &&
                actx->pinfo->srcport == xnap_data->xnap_conv->port_b) {
-      xnap_data->xnap_conv->ranmode_id_b = (GlobalNG_RANNode_ID_enum)value;
+      wmem_tree_insert32(xnap_data->xnap_conv->ranmode_id_b, actx->pinfo->num, GINT_TO_POINTER(value + 1));
     }
   }
 
@@ -38452,20 +38468,35 @@ static int dissect_XnAP_PDU_PDU(tvbuff_t *tvb _U_, packet_info *pinfo _U_, proto
 }
 
 
-static int dissect_ProtocolIEFieldValue(tvbuff_t *tvb, packet_info *pinfo, proto_tree *tree, void *data _U_)
+static int dissect_ie_value(dissector_table_t table, bool extension, tvbuff_t *tvb, packet_info *pinfo, proto_tree *tree)
 {
   struct xnap_private_data *xnap_data = xnap_get_private_data(pinfo);
+  int ret;
 
-  return (dissector_try_uint_with_data(xnap_ies_dissector_table, xnap_data->protocol_ie_id, tvb, pinfo, tree, false, NULL)) ? tvb_captured_length(tvb) : 0;
+  if (xnap_data->ie_nesting >= XNAP_MAX_IE_NESTING ||
+      wmem_list_count(pinfo->layers) + 16 >= prefs.gui_max_tree_depth ||
+      pinfo->dissection_depth + 32 >= prefs.gui_max_tree_depth) {
+    proto_tree_add_expert_remaining(tree, pinfo, &ei_xnap_ie_too_deep, tvb, 0);
+    return tvb_captured_length(tvb);
+  }
+  xnap_data->ie_nesting++;
+  ret = (dissector_try_uint_with_data(table, xnap_data->protocol_ie_id, tvb, pinfo, tree, false, NULL)) ? tvb_captured_length(tvb) : 0;
+  xnap_data->ie_nesting--;
+  if (extension && ret == 0) {
+    proto_tree_add_item(tree, hf_xnap_extensionValue_data, tvb, 0, -1, ENC_NA);
+    ret = tvb_captured_length(tvb);
+  }
+  return ret;
+}
+
+static int dissect_ProtocolIEFieldValue(tvbuff_t *tvb, packet_info *pinfo, proto_tree *tree, void *data _U_)
+{
+  return dissect_ie_value(xnap_ies_dissector_table, false, tvb, pinfo, tree);
 }
 
 static int dissect_ProtocolExtensionFieldExtensionValue(tvbuff_t *tvb, packet_info *pinfo, proto_tree *tree, void *data _U_)
 {
-  struct xnap_private_data *xnap_data = xnap_get_private_data(pinfo);
-
-  if (!dissector_try_uint_with_data(xnap_extension_dissector_table, xnap_data->protocol_ie_id, tvb, pinfo, tree, false, NULL))
-    proto_tree_add_item(tree, hf_xnap_extensionValue_data, tvb, 0, -1, ENC_NA);
-  return tvb_captured_length(tvb);
+  return dissect_ie_value(xnap_extension_dissector_table, true, tvb, pinfo, tree);
 }
 
 static int dissect_InitiatingMessageValue(tvbuff_t *tvb, packet_info *pinfo, proto_tree *tree, void *data _U_)
@@ -38496,6 +38527,9 @@ dissect_xnap(tvbuff_t *tvb, packet_info *pinfo, proto_tree *tree, void *data)
   proto_tree *xnap_tree;
   conversation_t *conversation;
   struct xnap_private_data* xnap_data;
+  unsigned saved_dissection_depth;
+  unsigned saved_ie_nesting;
+  volatile int ret = 0;
 
   col_set_str(pinfo->cinfo, COL_PROTOCOL, "XnAP");
   col_clear_fence(pinfo->cinfo, COL_INFO);
@@ -38511,14 +38545,27 @@ dissect_xnap(tvbuff_t *tvb, packet_info *pinfo, proto_tree *tree, void *data)
     xnap_data->xnap_conv = wmem_new0(wmem_file_scope(), struct xnap_conv_info);
     copy_address_wmem(wmem_file_scope(), &xnap_data->xnap_conv->addr_a, &pinfo->src);
     xnap_data->xnap_conv->port_a = pinfo->srcport;
-    xnap_data->xnap_conv->ranmode_id_a = (GlobalNG_RANNode_ID_enum)-1;
+    xnap_data->xnap_conv->ranmode_id_a = wmem_tree_new(wmem_file_scope());
     copy_address_wmem(wmem_file_scope(), &xnap_data->xnap_conv->addr_b, &pinfo->dst);
     xnap_data->xnap_conv->port_b = pinfo->destport;
-    xnap_data->xnap_conv->ranmode_id_b = (GlobalNG_RANNode_ID_enum)-1;
+    xnap_data->xnap_conv->ranmode_id_b = wmem_tree_new(wmem_file_scope());
     conversation_add_proto_data(conversation, proto_xnap, xnap_data->xnap_conv);
   }
 
-  return dissect_XnAP_PDU_PDU(tvb, pinfo, xnap_tree, data);
+  /* The asn2wrs depth guards and the nesting counter do not unwind when an
+   * exception is thrown: restore them when this PDU is done. */
+  saved_dissection_depth = pinfo->dissection_depth;
+  saved_ie_nesting = xnap_data->ie_nesting;
+  TRY {
+    ret = dissect_XnAP_PDU_PDU(tvb, pinfo, xnap_tree, data);
+  }
+  FINALLY {
+    pinfo->dissection_depth = saved_dissection_depth;
+    xnap_data->ie_nesting = saved_ie_nesting;
+    xnap_data->number_type = E212_NONE;
+  }
+  ENDTRY;
+  return ret;
 }
 
 void proto_register_xnap(void) {
@@ -49130,11 +49177,18 @@ void proto_register_xnap(void) {
     &ett_xnap_UnsuccessfulOutcome,
   };
 
+  static ei_register_info ei[] = {
+    { &ei_xnap_ie_too_deep, { "xnap.ie_too_deep", PI_MALFORMED, PI_ERROR, "IE nesting too deep", EXPFILL }},
+  };
+
+  expert_module_t *expert_xnap;
   module_t *xnap_module;
 
   proto_xnap = proto_register_protocol("NG-RAN Xn Application Protocol (XnAP)", "XnAP", "xnap");
   proto_register_field_array(proto_xnap, hf, array_length(hf));
   proto_register_subtree_array(ett, array_length(ett));
+  expert_xnap = expert_register_protocol(proto_xnap);
+  expert_register_field_array(expert_xnap, ei, array_length(ei));
 
   xnap_handle = register_dissector("xnap", dissect_xnap, proto_xnap);
 

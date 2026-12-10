@@ -1288,9 +1288,19 @@ quic_connection_find(packet_info *pinfo, uint8_t long_packet_type,
     quic_info_data_t *conn = NULL;
 
     if (long_packet_type == QUIC_LPT_0RTT && dcid->len > 0) {
-        // The 0-RTT packet always matches the SCID/DCID of the Client Initial
+        // A 0-RTT packet carries the DCID of the first Client Initial until the
+        // client has received the server's first Initial; after that it must use
+        // the SCID the server chose (RFC 9000, Section 7.2).
         conn = (quic_info_data_t *) wmem_map_lookup(quic_initial_connections, dcid);
         *from_server = false;
+        if (!conn) {
+            conn = quic_connection_find_dcid(pinfo, dcid, from_server);
+            if (conn && *from_server) {
+                // 0-RTT is only ever sent by the client.
+                conn = NULL;
+                *from_server = false;
+            }
+        }
     } else {
         // Find a connection for Handshake, Version Negotiation and Server Initial packets by
         // matching their DCID against the SCIDs of the original Initial packets
@@ -4899,8 +4909,12 @@ dissect_quic_long_header(tvbuff_t *tvb, packet_info *pinfo, proto_tree *quic_tre
                          conn, quic_packet, from_server, &ciphers->pp_cipher, first_byte, quic_packet->pkn_len);
 
     if (!PINFO_FD_VISITED(pinfo) && !quic_packet->decryption.error) {
-        // Packet number is verified to be valid, remember it.
-        *quic_max_packet_number(conn, dgram_info->path_id, from_server, first_byte) = quic_packet->packet_number;
+        // Packet number is verified to be valid, remember it if it is the
+        // largest so far (RFC 9000, Appendix A.3).
+        uint64_t *max_pn = quic_max_packet_number(conn, dgram_info->path_id, from_server, first_byte);
+        if (quic_packet->packet_number > *max_pn) {
+            *max_pn = quic_packet->packet_number;
+        }
 
         // To be able to understand 0-RTT data sent we need to grab the ALPN the client wanted.
         if (long_packet_type == QUIC_LPT_INITIAL) {
@@ -5039,8 +5053,12 @@ dissect_quic_short_header(tvbuff_t *tvb, packet_info *pinfo, proto_tree *quic_tr
                          first_byte, quic_packet->pkn_len);
     if (!PINFO_FD_VISITED(pinfo)) {
         if (!quic_packet->decryption.error) {
-            // Packet number is verified to be valid, remember it.
-            *quic_max_packet_number(conn, dgram_info->path_id, from_server, first_byte) = quic_packet->packet_number;
+            // Packet number is verified to be valid, remember it if it is the
+            // largest so far (RFC 9000, Appendix A.3).
+            uint64_t *max_pn = quic_max_packet_number(conn, dgram_info->path_id, from_server, first_byte);
+            if (quic_packet->packet_number > *max_pn) {
+                *max_pn = quic_packet->packet_number;
+            }
             // pp cipher is verified to be valid, remember if it new.
             quic_set_pp_cipher(&pp_cipher, key_phase, conn, from_server, quic_packet->packet_number);
         } else if (phase_change) {

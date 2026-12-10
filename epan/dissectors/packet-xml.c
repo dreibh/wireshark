@@ -61,6 +61,7 @@ static int hf_cdatasection;
 static expert_field ei_xml_closing_unopened_tag;
 static expert_field ei_xml_closing_unopened_xmpli_tag;
 static expert_field ei_xml_unrecognized_text;
+static expert_field ei_xml_nesting_too_deep;
 
 /* dissector handles */
 static dissector_handle_t xml_handle;
@@ -411,6 +412,8 @@ dissect_xml(tvbuff_t *tvb, packet_info *pinfo, proto_tree *tree, void* data _U_)
     tt = tvbparse_init(pinfo->pool, decoded, 0, -1, stack, want_ignore);
     current_frame->start_offset = 0;
     current_frame->length = tvb_captured_length(decoded);
+    /* Callers that use the offsets of the XML structure need the tvb they refer to. */
+    current_frame->value = decoded;
 
     current_frame->decryption_keys = wmem_map_new(pinfo->pool, g_str_hash, g_str_equal);
 
@@ -440,7 +443,7 @@ dissect_xml(tvbuff_t *tvb, packet_info *pinfo, proto_tree *tree, void* data _U_)
     while(tvbparse_get(tt, want)) ;
 
     /* Save XML structure in case it is useful for the caller */
-    p_add_proto_data(pinfo->pool, pinfo, xml_ns.hf_tag, 0, current_frame);
+    p_set_proto_data(pinfo->pool, pinfo, xml_ns.hf_tag, 0, current_frame);
 
     return tvb_captured_length(tvb);
 }
@@ -505,8 +508,10 @@ xml_frame_t *xml_get_attrib(xml_frame_t *frame, const char *name)
 
     xml_frame_t *xml_item = frame->first_child;
     while (xml_item) {
-        if ((xml_item->type == XML_FRAME_ATTRIB) &&
-            xml_item->name_orig_case && !strcmp(xml_item->name_orig_case, name)) {
+        /* Attributes are the first children, before any content. */
+        if (xml_item->type != XML_FRAME_ATTRIB)
+            break;
+        if (xml_item->name_orig_case && !strcmp(xml_item->name_orig_case, name)) {
             attr = xml_item;
             break;
         }
@@ -595,6 +600,20 @@ static void after_token(void *tvbparse_data, const void *wanted_data _U_, tvbpar
     }
 }
 
+/* Tree levels (and so stack entries) with their own subtree; elements nested
+ * deeper are added at the current level. */
+#define XML_MAX_NESTING 100
+
+static proto_tree *xml_add_nested_subtree(GPtrArray *stack, xml_frame_t *current_frame, proto_item *pi, int ett_idx)
+{
+    if (stack->len > XML_MAX_NESTING) {
+        if (stack->len == XML_MAX_NESTING + 1)
+            expert_add_info(current_frame->pinfo, pi, &ei_xml_nesting_too_deep);
+        return current_frame->tree;
+    }
+    return proto_item_add_subtree(pi, ett_idx);
+}
+
 static void before_xmpli(void *tvbparse_data, const void *wanted_data _U_, tvbparse_elem_t *tok)
 {
     GPtrArray       *stack         = (GPtrArray *)tvbparse_data;
@@ -622,7 +641,7 @@ static void before_xmpli(void *tvbparse_data, const void *wanted_data _U_, tvbpa
 
     proto_item_set_text(pi, "%s", tvb_format_text(current_frame->pinfo->pool, tok->tvb, tok->offset, (name_tok->offset - tok->offset) + name_tok->len));
 
-    pt = proto_item_add_subtree(pi, ett);
+    pt = xml_add_nested_subtree(stack, current_frame, pi, ett);
 
     new_frame                 = wmem_new(current_frame->pinfo->pool, xml_frame_t);
     new_frame->type           = XML_FRAME_XMPLI;
@@ -712,7 +731,7 @@ static void before_tag(void *tvbparse_data, const void *wanted_data _U_, tvbpars
                                                   tok->offset,
                                                   (name_tok->offset - tok->offset) + name_tok->len));
 
-    pt = proto_item_add_subtree(pi, ns->ett);
+    pt = xml_add_nested_subtree(stack, current_frame, pi, ns->ett);
 
     new_frame = wmem_new(current_frame->pinfo->pool, xml_frame_t);
     new_frame->type           = XML_FRAME_TAG;
@@ -875,7 +894,9 @@ static void after_untag(void *tvbparse_data, const void *wanted_data _U_, tvbpar
         tvbuff_t *crypt_tvb = NULL;
         tvbuff_t *plain_tvb = NULL;
 
-        if (encrypted_frame != NULL) {
+        /* Without keys there is nothing to look up (and no need to walk
+         * all the siblings of the encrypted element). */
+        if (encrypted_frame != NULL && wmem_map_size(top_frame->decryption_keys) != 0) {
             key_info_frame = xml_get_tag(encrypted_frame, "KeyInfo");
         }
         if (key_info_frame != NULL) {
@@ -947,7 +968,7 @@ static void before_dtd_doctype(void *tvbparse_data, const void *wanted_data _U_,
     insert_xml_frame(current_frame, new_frame);
     new_frame->item           = dtd_item;
     new_frame->last_item      = dtd_item;
-    new_frame->tree           = proto_item_add_subtree(dtd_item, ett_dtd);
+    new_frame->tree           = xml_add_nested_subtree(stack, current_frame, dtd_item, ett_dtd);
     new_frame->start_offset   = tok->offset;
     new_frame->length         = tok->len;
     new_frame->ns             = NULL;
@@ -2053,6 +2074,7 @@ proto_register_xml(void)
     static ei_register_info ei[] = {
         { &ei_xml_closing_unopened_tag, { "xml.closing_unopened_tag", PI_MALFORMED, PI_ERROR, "Closing an unopened tag", EXPFILL }},
         { &ei_xml_closing_unopened_xmpli_tag, { "xml.closing_unopened_xmpli_tag", PI_MALFORMED, PI_ERROR, "Closing an unopened xmpli tag", EXPFILL }},
+        { &ei_xml_nesting_too_deep, { "xml.nesting_too_deep", PI_PROTOCOL, PI_WARN, "Elements nested too deeply, not indenting further", EXPFILL }},
         { &ei_xml_unrecognized_text, { "xml.unrecognized_text", PI_PROTOCOL, PI_WARN, "Unrecognized text", EXPFILL }},
     };
 

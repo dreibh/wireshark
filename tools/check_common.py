@@ -183,7 +183,7 @@ class HFEntriesParser:
                     start += found + 1
 
                 # Eliminate quotes and space/newlines between 1st and 2nd
-                name = name[0:positions[0]-1] + name[positions[1]+1:]
+                name = name[0:positions[0]] + name[positions[1]+1:]
 
             # Blurb might be extended across several lines, each with double quotes
             if blurb.find('\\"') == -1:
@@ -197,10 +197,22 @@ class HFEntriesParser:
                         start += found + 1
 
                     # Eliminate quotes and space/newlines between 2nd and 3rd
-                    blurb = blurb[0:positions[1]-1] + blurb[positions[2]+1:]
+                    blurb = blurb[0:positions[1]] + blurb[positions[2]+1:]
 
             self.items.append((hf, name, abbrev, ft, display, convert, bitmask, blurb))
 
+
+# Retrieve line number of match m among contents
+def GetLineNumberFromMatch(contents, m):
+    return contents[0:m.start()].count('\n')+1
+
+# Count number of lines in file prior to first match of given string
+def GetLineNumberFromString(string, contents):
+    idx = contents.find(string)
+    if idx != -1:
+        return contents[0:idx+1].count('\n') + 1
+    else:
+        return 0
 
 class OutputType(Enum):
     NOTE = 1
@@ -210,7 +222,8 @@ class OutputType(Enum):
 
 # A type to return from future executions.
 class Result:
-    def __init__(self):
+    def __init__(self, filename):
+        self.filename = filename
         self.out = io.StringIO()
         self.warnings = 0
         self.errors = 0
@@ -222,6 +235,7 @@ class Result:
         self.should_exit = False
         self.api_counts = {}
 
+    # Used by check_apis.py
     def output(self, level, *args):
         if level == OutputType.NOTE:
             self.note(*args)
@@ -230,21 +244,20 @@ class Result:
         elif level == OutputType.ERR:
             self.error(*args)
 
-    def warn(self, *args):
-        print(bcolors.WARNING + 'Warning: ' + " ".join(map(str, args)) + bcolors.ENDC, file=self.out)
+    def warn(self, out, line_number=0):
+        print(bcolors.WARNING +  f'Warning: {self.filename}:{line_number} {out}{bcolors.ENDC}', file=self.out)
         self.warnings += 1
 
-    def error(self, *args):
-        # TODO: make red
-        print(bcolors.FAIL + 'Error: ' + " ".join(map(str, args)) + bcolors.ENDC, file=self.out)
+    def error(self, out, line_number=0):
+        print(bcolors.FAIL + f'Error: {self.filename}:{line_number} {out}{bcolors.ENDC}', file=self.out)
         self.errors += 1
 
-    def note(self, *args):
-        print('Note: ' + " ".join(map(str, args)), file=self.out)
+    def note(self, out, line_number=0):
+        print(f'Note: {self.filename}:{line_number} {out}{bcolors.ENDC}', file=self.out)
         self.notes += 1
 
-    def issue(self, *args):
-        print(" ".join(map(str, args)), file=self.out)
+    def issue(self, out, line_number=0):
+        print(out, file=self.out)
         # Just use notes..
         self.notes += 1
 

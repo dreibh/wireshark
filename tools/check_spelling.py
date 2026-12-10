@@ -17,6 +17,7 @@ from collections import Counter
 from html.parser import HTMLParser
 
 from check_common import (
+    GetLineNumberFromString,
     Result,
     bcolors,
     getFilesFromCommits,
@@ -102,8 +103,9 @@ replacements = str.maketrans({'.': ' ',
 
 # A File object contains all of the strings to be checked for a given file.
 class File:
-    def __init__(self, file):
+    def __init__(self, file, contents):
         self.file = file
+        self.contents = contents
         self.values = []
 
         _, extension = os.path.splitext(file)
@@ -216,16 +218,13 @@ class File:
 
                 # Is it a known bad (wikipedia) word?
                 if word in wiki_db:
-                    result.issue(bcolors.BOLD,
-                                 self.file, value_index, '/', num_values, '"' + original + '"', bcolors.FAIL + word + bcolors.ENDC,
-                                 "(wikipedia-flags => " + wiki_db[word] + ")",
-                                 '-> ', '?')
+                    # Highlight words that appeared in Wikipedia list.
+                    result.issue(f'{self.file}:{GetLineNumberFromString(original, self.contents)} {bcolors.BOLD} {value_index} / {num_values} "{original}"{bcolors.FAIL} {word}{bcolors.ENDC}' +
+                                 f'(wikipedia-flags => "{wiki_db[word]}") -> ?')
                     result.local_missing_words.append(word)
 
                 elif len(word) > 4 and spell.unknown([word]) and not self.checkMultiWords(word) and not self.wordBeforeId(word):
-                    # Highlight words that appeared in Wikipedia list.
-                    result.issue(self.file, value_index, '/', num_values, '"' + original + '"', bcolors.FAIL + word + bcolors.ENDC,
-                                 '-> ', '?')
+                    result.issue(f'{self.file}:{GetLineNumberFromString(original, self.contents)} {value_index} / {num_values} "{original}"{bcolors.FAIL} {word} {bcolors.ENDC} -> ?')
 
                     # TODO: this can be interesting, but takes too long!
                     # bcolors.OKGREEN + spell.correction(word) + bcolors.ENDC
@@ -304,6 +303,7 @@ def removeHexSpecifiers(code_string):
 def findStrings(filename, check_comments=False):
     with open(filename, 'r', encoding="utf8") as f:
         contents = f.read()
+        original_contents = str(contents)
 
         # Remove comments & embedded quotes so as not to trip up RE.
         contents = removeContractions(contents)
@@ -313,7 +313,7 @@ def findStrings(filename, check_comments=False):
         contents = removeURLs(contents)
 
         # Create file object.
-        file = File(filename)
+        file = File(filename, original_contents)
 
         # What we check depends upon file type.
         if file.code_file:
@@ -381,7 +381,7 @@ def findFilesInFolder(folder, recursive=True):
 
 # Check the given file.
 def checkFile(filename, check_comments=False):
-    result = Result()
+    result = Result(filename)
 
     # Check file exists - e.g. may have been deleted in a recent commit.
     if not os.path.exists(filename):

@@ -34,6 +34,7 @@
 #include <wsutil/array.h>
 #include <epan/packet.h>
 #include <epan/expert.h>
+#include <epan/exceptions.h>
 #include <epan/proto_data.h>
 #include <epan/tfs.h>
 #include "packet-tcp.h"
@@ -309,8 +310,12 @@ static int * const receipt_info_fields[] = {
 
 static expert_field ei_invalid_apdu_len;
 static expert_field ei_zvt_tlv_too_deep;
+static expert_field ei_zvt_tlv_len_invalid;
 
 #define ZVT_MAX_SUBSEQ_DEPTH 8
+
+/* Per-frame proto data key: the transaction a response in this frame answers */
+#define ZVT_PD_RESPONSE 1
 
 static const value_string serial_char[] = {
     { STX, "Start of text (STX)" },
@@ -525,7 +530,7 @@ static inline int dissect_zvt_tlv_subseq(
 {
     proto_tree *subseq_tree;
     unsigned    depth;
-    int         ret;
+    volatile int ret = 0;
 
     subseq_tree = proto_tree_add_subtree(tree,
             tvb, offset, len, ett_zvt_tlv_subseq, NULL,
@@ -538,8 +543,15 @@ static inline int dissect_zvt_tlv_subseq(
         return len;
     }
     p_set_proto_depth(pinfo, proto_zvt, depth + 1);
-    ret = dissect_zvt_tlv_seq(tvb, offset, len, pinfo, subseq_tree, seq_info);
-    p_set_proto_depth(pinfo, proto_zvt, depth);
+    /* Restore the depth even if the nested dissection throws, the next APDU
+       in the same frame must not start at the leaked depth. */
+    TRY {
+        ret = dissect_zvt_tlv_seq(tvb, offset, len, pinfo, subseq_tree, seq_info);
+    }
+    FINALLY {
+        p_set_proto_depth(pinfo, proto_zvt, depth);
+    }
+    ENDTRY;
     return ret;
 }
 
@@ -710,6 +722,13 @@ dissect_zvt_tlv_seq(tvbuff_t *tvb, int offset, uint16_t seq_max_len,
         if (data_len_bytes <= 0)
             break;
         offset += data_len_bytes;
+
+        /* the object must fit into the sequence that contains it, otherwise
+           nested sequences overlap and are dissected again and again */
+        if ((unsigned)(offset - offset_start) + data_len > seq_max_len) {
+            expert_add_info(pinfo, dat_obj_it, &ei_zvt_tlv_len_invalid);
+            break;
+        }
 
         /* set the sequence length now that we know it
            this way, we don't have to put the whole switch statement
@@ -1131,11 +1150,23 @@ dissect_zvt_apdu(tvbuff_t *tvb, int offset, packet_info *pinfo, proto_tree *tree
         proto_tree_add_item(apdu_tree, hf_zvt_aprc, tvb, offset, 1, ENC_BIG_ENDIAN);
         offset++;
 
-        zvt_trans = (zvt_transaction_t *)wmem_tree_lookup32_le(
-                transactions, pinfo->num);
-        if (zvt_trans && zvt_trans->resp_frame==0) {
-            /* there's a pending request, this packet is the response */
-            zvt_trans->resp_frame = pinfo->num;
+        if (!PINFO_FD_VISITED(pinfo)) {
+            zvt_trans = (zvt_transaction_t *)wmem_tree_lookup32_le(
+                    transactions, pinfo->num);
+            if (zvt_trans && zvt_trans->resp_frame==0) {
+                /* there's a pending request, this packet is the response */
+                zvt_trans->resp_frame = pinfo->num;
+            }
+            if (zvt_trans && !p_get_proto_data(wmem_file_scope(), pinfo,
+                        proto_zvt, ZVT_PD_RESPONSE)) {
+                p_add_proto_data(wmem_file_scope(), pinfo, proto_zvt,
+                        ZVT_PD_RESPONSE, zvt_trans);
+            }
+        }
+        else {
+            /* later passes must not see requests that came after this frame */
+            zvt_trans = (zvt_transaction_t *)p_get_proto_data(
+                    wmem_file_scope(), pinfo, proto_zvt, ZVT_PD_RESPONSE);
         }
 
         if (zvt_trans && zvt_trans->resp_frame == pinfo->num) {
@@ -1506,7 +1537,10 @@ proto_register_zvt(void)
                 EXPFILL }},
         { &ei_zvt_tlv_too_deep,
             { "zvt.tlv.too_deep", PI_MALFORMED, PI_ERROR,
-                "TLV subsequences nested too deeply", EXPFILL }}
+                "TLV subsequences nested too deeply", EXPFILL }},
+        { &ei_zvt_tlv_len_invalid,
+            { "zvt.tlv.len_invalid", PI_MALFORMED, PI_ERROR,
+                "TLV length exceeds the enclosing sequence", EXPFILL }}
     };
 
     apdu_table = g_hash_table_new(g_direct_hash, g_direct_equal);
