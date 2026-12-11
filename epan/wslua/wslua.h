@@ -158,11 +158,11 @@ struct _wslua_tvbrange {
 };
 
 /**
- * @brief Wraps a funnel text window for use in the Lua scripting environment, tracking expiry and close callback state.
+ * @brief Wraps a funnel text window for use in the Lua scripting environment, tracking whether it is closed and its close callback state.
  */
 struct _wslua_tw {
-    funnel_text_window_t* ws_tw;        /**< The underlying funnel text window exposed to Lua. */
-    bool                  expired;      /**< True if the text window has been closed and is no longer valid. */
+    funnel_text_window_t* ws_tw;        /**< The underlying funnel text window exposed to Lua, or NULL once it is closed. */
+    bool                  closed;       /**< True if the text window has been closed and is no longer valid. */
     void*                 close_cb_data; /**< User-supplied data passed to the close callback when the window is closed. */
     char*                 title;        /**< Title string of the text window. */
 };
@@ -376,7 +376,7 @@ struct _wslua_tap {
 struct _wslua_file {
     FILE_T       file;    /**< The wtap FILE_T handle used during read operations; invalid during write operations. */
     wtap_dumper* wdh;     /**< The wtap_dumper used during write operations; NULL during read operations. */
-    bool         expired; /**< True if this file object is no longer valid. */
+    uint64_t     generation; /**< The wslua_filehandler_generation in which this was created; see WSLUA_FILEHANDLER_EXPIRED(). */
 };
 
 /**
@@ -388,7 +388,7 @@ struct _wslua_file {
 struct _wslua_captureinfo {
     wtap*        wth;     /**< The wtap read handle providing access to capture file metadata; NULL during write operations. */
     wtap_dumper* wdh;     /**< The wtap_dumper providing access to output file metadata; NULL during read operations. */
-    bool         expired; /**< True if this capture info object is no longer valid. */
+    uint64_t     generation; /**< The wslua_filehandler_generation in which this was created; see WSLUA_FILEHANDLER_EXPIRED(). */
 };
 
 /**
@@ -396,7 +396,7 @@ struct _wslua_captureinfo {
  */
 struct _wslua_rec {
     wtap_rec* rec;     /**< The mutable wtap record containing per-packet metadata for the current packet. */
-    bool      expired; /**< True if the record is no longer valid after the current read operation completes. */
+    uint64_t  generation; /**< The wslua_filehandler_generation in which this was created; see WSLUA_FILEHANDLER_EXPIRED(). */
 };
 
 /**
@@ -405,7 +405,7 @@ struct _wslua_rec {
 struct _wslua_const_rec {
     const wtap_rec*  rec;     /**< The read-only wtap record containing per-packet metadata. */
     const uint8_t*   pd;      /**< Pointer to the raw packet data bytes accompanying the record. */
-    bool             expired; /**< True if the record is no longer valid after the current operation completes. */
+    uint64_t         generation; /**< The wslua_filehandler_generation in which this was created; see WSLUA_FILEHANDLER_EXPIRED(). */
 };
 
 /**
@@ -670,6 +670,15 @@ extern uint64_t wslua_file_generation;
 
 /** True if an object referring to file scoped memory was created before wmem_file_scope() was last freed. */
 #define WSLUA_FILE_EXPIRED(obj) ((obj)->generation != wslua_file_generation)
+
+/**
+ * @brief Incremented after each call of a Lua FileHandler routine, expiring
+ * the File, CaptureInfo and FrameInfo objects that were passed to it.
+ */
+extern uint64_t wslua_filehandler_generation;
+
+/** True if a File, CaptureInfo or FrameInfo object was passed to an earlier FileHandler routine call. */
+#define WSLUA_FILEHANDLER_EXPIRED(obj) ((obj)->generation != wslua_filehandler_generation)
 
 /**
  * @brief Incremented whenever a new Lua state is created (e.g., when Lua
@@ -984,6 +993,9 @@ extern int wslua_reg_attributes(lua_State *L, const wslua_attribute_table *t, bo
 
 /* For classes defined with WSLUA_CLASS_DEFINE_INLINE */
 #define FAIL_ON_EXPIRED(s) if (WSLUA_EXPIRED(p)) luaL_argerror(L,idx,"expired " s)
+
+/* For the File, CaptureInfo and FrameInfo classes */
+#define FAIL_ON_FILEHANDLER_EXPIRED(s) if (WSLUA_FILEHANDLER_EXPIRED(p)) luaL_argerror(L,idx,"expired " s)
 
 #define WSLUA_CLASS_DECLARE(C) \
 extern C to##C(lua_State* L, int idx); \
@@ -1622,6 +1634,13 @@ extern int wslua_deregister_filehandlers(lua_State* L);
  * by Wireshark's Lua scripting interface.
  */
 extern void wslua_deregister_menus(void);
+
+/**
+ * @brief Closes all open TextWindows, running their close callbacks.
+ *
+ * @param L The Lua state.
+ */
+extern void wslua_close_text_windows(lua_State* L);
 
 /**
  * @brief Initialize Wireshark Lua file types.

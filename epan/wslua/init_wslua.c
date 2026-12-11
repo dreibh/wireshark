@@ -169,6 +169,8 @@ void wslua_expire_packet_objects(void)
 
 uint64_t wslua_file_generation;
 
+uint64_t wslua_filehandler_generation;
+
 uint64_t wslua_state_generation;
 
 /* The pinfo->pool on which lua_pinfo_end() is currently registered, so that
@@ -2195,6 +2197,7 @@ bool wslua_reload_plugins (register_cb cb, void *client_data, const char* app_en
 
     if (ops && ops->close_dialogs)
         ops->close_dialogs();
+    wslua_close_text_windows(L);
 
     wslua_deregister_heur_dissectors(L);
     wslua_deregister_protocols(L);
