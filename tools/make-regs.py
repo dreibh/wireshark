@@ -97,7 +97,7 @@ const unsigned long dissector_reg_group_count = {len(groups)};
     with open(outfile, "w") as f:
         f.write(output)
 
-    print(f"Found {len(protos)} registrations,{len(handoffs)} handoffs. and {len(groups)} groups.")
+    print(f"Found {len(protos)} registrations, {len(handoffs)} handoffs, and {len(groups)} groups.")
 
 def make_event_dissectors(outfile, infiles):
     protos = []

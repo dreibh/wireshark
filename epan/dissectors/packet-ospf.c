@@ -2559,7 +2559,7 @@ dissect_ospf_lsa_mpls(tvbuff_t *tvb, packet_info *pinfo, int offset, proto_tree 
                     for (i = 0 ; i < 32 ; i++) {
                         if ((stlv_admingrp & mask) != 0) {
                             proto_tree_add_uint_format(stlv_admingrp_tree, hf_ospf_ls_mpls_group, tvb, stlv_offset+4,
-                                                4, 1 << i, "Group %d", i);
+                                                4, 1U << i, "Group %d", i);
                         }
                         mask <<= 1;
                     }

@@ -104,6 +104,7 @@ void proto_register_tns(void);
 #define TNS_RCAP_TZ             1
 #define TNS_RCAP_LEN_TZ_FILE    7
 #define TNS_FV_10_2             4   /* older than any python-oracledb names */
+#define TNS_FV_11_1             5
 #define TNS_FV_11_2             6
 #define TNS_FV_12_1             7
 #define TNS_FV_12_2             8
@@ -890,6 +891,7 @@ static const value_string tns_command_types[] = {
 
 static const value_string tns_field_versions[] = {
 	{TNS_FV_10_2,       "10.2"},
+	{TNS_FV_11_1,       "11.1"},
 	{TNS_FV_11_2,       "11.2"},
 	{TNS_FV_12_1,       "12.1"},
 	{TNS_FV_12_2,       "12.2"},
@@ -3985,12 +3987,13 @@ static tns_call_t *tns_answered_call(packet_info *pinfo)
 	return call;
 }
 
-/* The form an Advanced Queuing call or reply is written in. A thin
- * client writes its integers and pointers as TTC's variable-width
- * fields. An OCI client writes them at fixed widths, little-endian, a
- * pointer as 8 bytes, and a string's bytes always behind a length byte;
- * to 11.2 its dequeue has five of its lengths as ub8s (wide). Measured
- * from OCI 11.2 with Oracle 10.2.0.5 and 11.2.0.2. */
+/* The form an Advanced Queuing or two-phase commit call or reply is
+ * written in. A thin client writes its integers and pointers as TTC's
+ * variable-width fields. An OCI client writes them at fixed widths,
+ * little-endian, a pointer as 8 bytes, and a string's bytes always behind
+ * a length byte; in the wide form some of its counts are ub8s: five of a
+ * dequeue's lengths to 11.2, and a two-phase commit call's operation.
+ * Measured from OCI 11.2 with Oracle 10.2.0.5 and 11.2.0.2. */
 typedef struct {
 	bool native;
 	bool wide;
@@ -4000,7 +4003,7 @@ static const tns_aq_form_t tns_aq_thin = { false, false };
 
 static bool tns_is_oci(packet_info *pinfo);
 
-/* Read an integer of an AQ call or reply: thin's variable-width one, or
+/* Read an integer of an AQ or two-phase commit call or reply: thin's variable-width one, or
  * the native form's little-endian one of size bytes. Advances *offset
  * and returns the value. */
 static int tns_aq_int(tvbuff_t *tvb, int *offset, const tns_aq_form_t *form, int size)
@@ -4022,14 +4025,14 @@ static int tns_aq_int(tvbuff_t *tvb, int *offset, const tns_aq_form_t *form, int
 	return v;
 }
 
-/* Read one of the lengths a dequeue writes as a ub8 in the wide form.
- * Advances *offset and returns the value. */
+/* Read one of the counts the wide form writes as a ub8. Advances *offset
+ * and returns the value. */
 static int tns_aq_len(tvbuff_t *tvb, int *offset, const tns_aq_form_t *form)
 {
 	return tns_aq_int(tvb, offset, form, form->wide ? 8 : 4);
 }
 
-/* Read a pointer of an AQ call: thin's byte, or the native form's 8
+/* Read a pointer of an AQ or two-phase commit call: thin's byte, or the native form's 8
  * bytes. Advances *offset and returns whether it is set. */
 static bool tns_aq_ptr(tvbuff_t *tvb, int *offset, const tns_aq_form_t *form)
 {
@@ -4654,67 +4657,99 @@ static int dissect_tns_aq_array_call(tvbuff_t *tvb, packet_info *pinfo, proto_tr
 	return offset;
 }
 
+/* Decode a name of a transaction switch: its bytes as they are, len of
+ * them, or behind their own length byte, as the native form and from
+ * 12.1 the thin one write it. Returns the new offset. */
+static int dissect_tns_tpc_name(tvbuff_t *tvb, packet_info *pinfo, proto_tree *tree, int offset, int hf,
+		int len, bool counted)
+{
+	const char *name = NULL;
+	int start = offset;
+
+	if ( !counted )
+	{
+		proto_tree_add_item(tree, hf, tvb, offset, len, ENC_UTF_8);
+		return offset + len;
+	}
+	offset += get_dalc_custom(tvb, pinfo, offset, &name);
+	proto_tree_add_string(tree, hf, tvb, start, offset - start, name);
+	return offset;
+}
+
 /* Decode a two-phase commit call: a transaction switch (103) - start,
  * detach - or a state change (104) - prepare, commit, abort, forget. The
  * header gives an operation, the lengths of a transaction context and of
  * the XID's parts, and for a switch the names; the context, the XID and
- * the rest follow. The XID is padded to 128 bytes. Returns the new
+ * the rest follow. The XID is padded to 128 bytes.
+ *
+ * An OCI client writes thin's fields at its own widths (tns_aq_form_t):
+ * the operation a ub8 in the wide form, which its switch always has and
+ * its state change from 11.2; 4 bytes no field is known for after the
+ * switch's timeout and the wide state change's state; the state change's
+ * flags as wide as the operation; and each name behind its own length,
+ * the length in the header three times the name's. Returns the new
  * offset. */
 static int dissect_tns_tpc_call(tvbuff_t *tvb, packet_info *pinfo, proto_tree *tree, int offset, uint32_t func)
 {
 	int v = 0, ctx_len = 0, gtrid_len = 0, bqual_len = 0, xid_len = 0;
 	int int_len = 0, ext_len = 0, start;
-	uint8_t ctx_ptr, xid_ptr, int_ptr = 0, ext_ptr = 0;
+	bool ctx_ptr, xid_ptr, int_ptr = false, ext_ptr = false;
+	unsigned fv = tns_field_version(pinfo);
+	tns_aq_form_t form = { tns_is_oci(pinfo), false };
 
+	form.wide = form.native && (func == TTI_TPC_TXN_SWITCH || fv == 0 || fv >= TNS_FV_11_2);
 	start = offset;
-	offset += get_sb4_custom(tvb, offset, &v);
+	v = tns_aq_len(tvb, &offset, &form);
 	proto_tree_add_uint(tree, func == TTI_TPC_TXN_SWITCH ? hf_tns_data_tpc_switch_op : hf_tns_data_tpc_change_op,
 		tvb, start, offset - start, v);
 	col_append_fstr(pinfo->cinfo, COL_INFO, " [%s]", val_to_str_const(v,
 		func == TTI_TPC_TXN_SWITCH ? tns_tpc_switch_ops : tns_tpc_change_ops, "unknown"));
-	ctx_ptr = tvb_get_uint8(tvb, offset);
-	offset += 1;
-	offset += get_sb4_custom(tvb, offset, &ctx_len);
+	ctx_ptr = tns_aq_ptr(tvb, &offset, &form);
+	ctx_len = tns_aq_int(tvb, &offset, &form, 4);
 	start = offset;
-	offset += get_sb4_custom(tvb, offset, &v);
+	v = tns_aq_int(tvb, &offset, &form, 4);
 	proto_tree_add_uint(tree, hf_tns_data_tpc_format_id, tvb, start, offset - start, v);
-	offset += get_sb4_custom(tvb, offset, &gtrid_len);
-	offset += get_sb4_custom(tvb, offset, &bqual_len);
-	xid_ptr = tvb_get_uint8(tvb, offset);
-	offset += 1;
-	offset += get_sb4_custom(tvb, offset, &xid_len);
+	gtrid_len = tns_aq_int(tvb, &offset, &form, 4);
+	bqual_len = tns_aq_int(tvb, &offset, &form, 4);
+	xid_ptr = tns_aq_ptr(tvb, &offset, &form);
+	xid_len = tns_aq_int(tvb, &offset, &form, 4);
 	if ( func == TTI_TPC_TXN_SWITCH )
 	{
 		start = offset;
-		offset += get_sb4_custom(tvb, offset, &v);
+		v = tns_aq_int(tvb, &offset, &form, 4);
 		proto_tree_add_uint(tree, hf_tns_data_tpc_flags, tvb, start, offset - start, v);
 		start = offset;
-		offset += get_sb4_custom(tvb, offset, &v);
+		v = tns_aq_int(tvb, &offset, &form, 4);
 		proto_tree_add_uint(tree, hf_tns_data_tpc_timeout, tvb, start, offset - start, v);
-		offset += 3; /* application value, return context and its length pointers */
-		/* the names came with 11g: a 10g switch has neither them nor
+		if ( form.native )
+			offset += 4;
+		/* application value, return context and its length pointers */
+		tns_aq_ptr(tvb, &offset, &form);
+		tns_aq_ptr(tvb, &offset, &form);
+		tns_aq_ptr(tvb, &offset, &form);
+		/* the names came with 11.1: a 10g switch has neither them nor
 		 * their pointers and lengths */
-		if ( tns_field_version(pinfo) == 0 || tns_field_version(pinfo) >= TNS_FV_11_2 )
+		if ( fv == 0 || fv >= TNS_FV_11_1 )
 		{
-			int_ptr = tvb_get_uint8(tvb, offset);
-			offset += 1;
-			offset += get_sb4_custom(tvb, offset, &int_len);
-			ext_ptr = tvb_get_uint8(tvb, offset);
-			offset += 1;
-			offset += get_sb4_custom(tvb, offset, &ext_len);
+			int_ptr = tns_aq_ptr(tvb, &offset, &form);
+			int_len = tns_aq_len(tvb, &offset, &form);
+			ext_ptr = tns_aq_ptr(tvb, &offset, &form);
+			ext_len = tns_aq_len(tvb, &offset, &form);
 		}
 	}
 	else
 	{
 		start = offset;
-		offset += get_sb4_custom(tvb, offset, &v);
+		v = tns_aq_int(tvb, &offset, &form, 4);
 		proto_tree_add_uint(tree, hf_tns_data_tpc_timeout, tvb, start, offset - start, v);
 		start = offset;
-		offset += get_sb4_custom(tvb, offset, &v);
+		v = tns_aq_int(tvb, &offset, &form, 4);
 		proto_tree_add_uint(tree, hf_tns_data_tpc_state, tvb, start, offset - start, v);
-		offset += 1; /* out state pointer */
+		if ( form.wide )
+			offset += 4;
+		tns_aq_ptr(tvb, &offset, &form);    /* out state pointer */
 		start = offset;
-		offset += get_sb4_custom(tvb, offset, &v);
+		v = tns_aq_len(tvb, &offset, &form);
 		proto_tree_add_uint(tree, hf_tns_data_tpc_flags, tvb, start, offset - start, v);
 	}
 	if ( ctx_ptr && ctx_len > 0 )
@@ -4733,19 +4768,32 @@ static int dissect_tns_tpc_call(tvbuff_t *tvb, packet_info *pinfo, proto_tree *t
 	}
 	if ( func == TTI_TPC_TXN_SWITCH )
 	{
+		bool counted = form.native;
+
 		start = offset;
-		offset += get_sb4_custom(tvb, offset, &v);
+		v = tns_aq_int(tvb, &offset, &form, 4);
 		proto_tree_add_uint(tree, hf_tns_data_tpc_app_value, tvb, start, offset - start, v);
+		/* A thin client sends the names' bytes as they are to 11g. From
+		 * 12.1 the server waits for each behind its length; python-oracledb
+		 * still sends them as they are, and the switch stalls. Both are
+		 * told by the bytes left: as they are, the names take their
+		 * lengths and no more. */
+		if ( !form.native && (fv == 0 || fv >= TNS_FV_12_1) )
+		{
+			int64_t raw = 0;
+
+			if ( int_ptr && int_len > 0 )
+				raw += int_len;
+			if ( ext_ptr && ext_len > 0 )
+				raw += ext_len;
+			counted = tvb_reported_length_remaining(tvb, offset) > raw;
+		}
 		if ( int_ptr && int_len > 0 )
-		{
-			proto_tree_add_item(tree, hf_tns_data_tpc_internal_name, tvb, offset, int_len, ENC_UTF_8);
-			offset += int_len;
-		}
+			offset = dissect_tns_tpc_name(tvb, pinfo, tree, offset, hf_tns_data_tpc_internal_name,
+				int_len, counted);
 		if ( ext_ptr && ext_len > 0 )
-		{
-			proto_tree_add_item(tree, hf_tns_data_tpc_external_name, tvb, offset, ext_len, ENC_UTF_8);
-			offset += ext_len;
-		}
+			offset = dissect_tns_tpc_name(tvb, pinfo, tree, offset, hf_tns_data_tpc_external_name,
+				ext_len, counted);
 	}
 	return offset;
 }
@@ -8104,11 +8152,13 @@ static int dissect_tns_message(tvbuff_t *tvb, int offset, packet_info *pinfo, pr
 				else if ( call && call->func == TTI_TPC_TXN_SWITCH )
 				{
 					/* the application value and the transaction context
-					 * (a ub2 length and the bytes) */
-					int v = 0, len = 0, start = offset;
-					offset += get_sb4_custom(tvb, offset, &v);
+					 * (a ub2 length and the bytes), at fixed widths in
+					 * the native form */
+					tns_aq_form_t form = { tns_is_oci(pinfo), false };
+					int v, len, start = offset;
+					v = tns_aq_int(tvb, &offset, &form, 4);
 					proto_tree_add_uint(data_tree, hf_tns_data_tpc_app_value, tvb, start, offset - start, v);
-					offset += get_sb4_custom(tvb, offset, &len);
+					len = tns_aq_int(tvb, &offset, &form, 2);
 					if ( len > 0 )
 					{
 						proto_tree_add_item(data_tree, hf_tns_data_tpc_context, tvb, offset, len, ENC_NA);
@@ -8118,8 +8168,9 @@ static int dissect_tns_message(tvbuff_t *tvb, int offset, packet_info *pinfo, pr
 				}
 				else if ( call && call->func == TTI_TPC_TXN_CHANGE_STATE )
 				{
-					int v = 0, start = offset;
-					offset += get_sb4_custom(tvb, offset, &v);
+					tns_aq_form_t form = { tns_is_oci(pinfo), false };
+					int v, start = offset;
+					v = tns_aq_int(tvb, &offset, &form, 4);
 					proto_tree_add_uint(data_tree, hf_tns_data_tpc_state, tvb, start, offset - start, v);
 					ctx->walk = true;
 				}

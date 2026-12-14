@@ -3172,8 +3172,8 @@ dissect_dcm_tag(tvbuff_t *tvb, packet_info *pinfo, proto_tree *tree,
             pdv->open_tag.vl_2 = vl_2;
         }
 
-        if (encoding == ENC_LITTLE_ENDIAN)   vl = (vl_2 << 16) + vl_1;
-        else                    vl = (vl_1 << 16) + vl_2;
+        if (encoding == ENC_LITTLE_ENDIAN)   vl = ((uint32_t)vl_2 << 16) + vl_1;
+        else                    vl = ((uint32_t)vl_1 << 16) + vl_2;
     }
     else {
         vl = vl_1;

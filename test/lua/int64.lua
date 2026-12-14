@@ -8,7 +8,7 @@
 
 local testlib = require("testlib")
 local OTHER = "other"
-testlib.init( { [OTHER] = 23 } )
+testlib.init( { [OTHER] = 39 } )
 
 -- you can't compare (use the '==') userdata objects with numbers, so this function does it instead.
 function checkeq(arg1,arg2)
@@ -356,5 +356,34 @@ testlib.test(OTHER,"error11", not pcall(modtest, Int64(10), UInt64(0)))
 testlib.test(OTHER,"error12", not pcall(modtest, UInt64(10), 0))
 testlib.test(OTHER,"error13", not pcall(modtest, UInt64(10), Int64(0)))
 testlib.test(OTHER,"error14", not pcall(modtest, UInt64(10), UInt64(0)))
+
+testlib.testing("negative powers")
+
+local function powtest(b, e)
+    return Int64(b) ^ Int64(e)
+end
+
+testlib.test(OTHER,"negpow1", powtest(2, -1) == Int64(0))
+testlib.test(OTHER,"negpow2", powtest(3, -2) == Int64(0))
+testlib.test(OTHER,"negpow3", powtest(-2, -1) == Int64(0))
+testlib.test(OTHER,"negpow4", powtest(1, -5) == Int64(1))
+testlib.test(OTHER,"negpow5", powtest(-1, -3) == Int64(-1))
+testlib.test(OTHER,"negpow6", powtest(-1, -4) == Int64(1))
+testlib.test(OTHER,"negpow7", not pcall(powtest, 0, -1))
+testlib.test(OTHER,"pow63", powtest(2, 63) == Int64.min())
+
+testlib.testing("division by -1")
+
+testlib.test(OTHER,"divneg1", Int64(7) / -1 == Int64(-7))
+testlib.test(OTHER,"divmin", Int64.min() / -1 == Int64.min())
+testlib.test(OTHER,"modmin", Int64.min() % -1 == Int64(0))
+
+testlib.testing("wrapping")
+
+testlib.test(OTHER,"wrapadd", Int64.max() + 1 == Int64.min())
+testlib.test(OTHER,"wrapsub", Int64.min() - 1 == Int64.max())
+testlib.test(OTHER,"wrapmul", Int64.max() * 2 == Int64(-2))
+testlib.test(OTHER,"wrappow", powtest(3, 41) == Int64.new("-420491770248316829"))
+testlib.test(OTHER,"wrapunm", -Int64.min() == Int64.min())
 
 testlib.getResults()

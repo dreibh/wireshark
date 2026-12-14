@@ -56,7 +56,7 @@ dissect_bp_address(tvbuff_t *tvb, unsigned offset, proto_tree *tree, int hfindex
 
 	switch(type){
 	case 1:
-		ipaddr = ((tvb_get_uint8(tvb, offset+3 )&0xff)<<24)
+		ipaddr = ((uint32_t)(tvb_get_uint8(tvb, offset+3 )&0xff)<<24)
 			|((tvb_get_uint8(tvb, offset+7 )&0xff)<<16)
 			|((tvb_get_uint8(tvb, offset+11)&0xff)<<8 )
 			|((tvb_get_uint8(tvb, offset+15)&0xff) );

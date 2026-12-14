@@ -40,6 +40,7 @@
 
 #include <wsutil/array.h>
 #include <wsutil/str_util.h>
+#include <wsutil/pint.h>
 #include <wsutil/wsgcrypt.h>
 
 #include "packet-tls.h"
@@ -2998,31 +2999,29 @@ static void dissect_sip_session_id_header(tvbuff_t *tvb, proto_tree *tree, unsig
                 tvb_get_string_bytes(tvb, equals_offset + 1, line_end_offset - equals_offset - 1,
                                      ENC_UTF_8|ENC_STR_HEX|ENC_SEP_NONE, uuid, NULL) &&
                 (uuid->len == 16)) {
-                /* Decode header as draft-ietf-insipid-session-id
+                /* Decode header as RFC 7989
                  *
                  * session-id          = "Session-ID" HCOLON session-id-value
                  * session-id-value    = local-uuid *(SEMI sess-id-param)
-                 * local-uuid          = sess-uuid / null
-                 * remote-uuid         = sess-uuid / null
+                 * local-uuid          = sess-uuid / nil
+                 * remote-uuid         = sess-uuid / nil
                  * sess-uuid           = 32(DIGIT / %x61-66)  ;32 chars of [0-9a-f]
                  * sess-id-param       = remote-param / generic-param
                  * remote-param        = "remote" EQUAL remote-uuid
-                 * null                = 32("0")
+                 * nil                 = 32("0")
                  */
                 e_guid_t guid;
 
                 proto_item_set_hidden(pi);
-                guid.data1 = (bytes->data[0] << 24) | (bytes->data[1] << 16) |
-                             (bytes->data[2] <<  8) |  bytes->data[3];
-                guid.data2 = (bytes->data[4] <<  8) |  bytes->data[5];
-                guid.data3 = (bytes->data[6] <<  8) |  bytes->data[7];
+                guid.data1 = pntohu32(bytes->data);
+                guid.data2 = pntohu16(&bytes->data[4]);
+                guid.data3 = pntohu16(&bytes->data[6]);
                 memcpy(guid.data4, &bytes->data[8], 8);
                 proto_tree_add_guid(tree, hf_sip_session_id_local_uuid, tvb,
                                     start_offset, semi_colon_offset - start_offset, &guid);
-                guid.data1 = (uuid->data[0] << 24) | (uuid->data[1] << 16) |
-                             (uuid->data[2] <<  8) |  uuid->data[3];
-                guid.data2 = (uuid->data[4] <<  8) |  uuid->data[5];
-                guid.data3 = (uuid->data[6] <<  8) |  uuid->data[7];
+                guid.data1 = pntohu32(uuid->data);
+                guid.data2 = pntohu16(&uuid->data[4]);
+                guid.data3 = pntohu16(&uuid->data[6]);
                 memcpy(guid.data4, &uuid->data[8], 8);
                 proto_tree_add_guid(tree, hf_sip_session_id_remote_uuid, tvb,
                                     equals_offset + 1, line_end_offset - equals_offset - 1, &guid);

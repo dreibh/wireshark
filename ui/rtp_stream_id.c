@@ -96,7 +96,7 @@ unsigned rtpstream_id_to_hash(const rtpstream_id_t *id)
 	/* SSRC */
 	/* SRC ADDR */
 	/* DST ADDR */
-	hash ^= id->src_port | id->dst_port << 16;
+	hash ^= id->src_port | (uint32_t)id->dst_port << 16;
 	hash ^= id->ssrc;
 	hash = add_address_to_hash(hash, &id->src_addr);
 	hash = add_address_to_hash(hash, &id->dst_addr);

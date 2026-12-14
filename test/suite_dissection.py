@@ -5881,6 +5881,70 @@ class TestDissectTns:
             ['', '0x00000003', '67747269642d31', '627175616c2d31', '', ''],
         ], rows
 
+    def test_tns_tpc_names(self, cmd_tshark, capture_file, test_env):
+        '''A thin transaction switch carries its names from 11.1, their
+        bytes as they are to 11g; from 12.1 each behind its length, or as
+        they are, as python-oracledb sends them.'''
+        stdout = subprocess.check_output((cmd_tshark,
+            '-r', capture_file('tns_tpc_names.pcap'),
+            '-d', 'tcp.port==1521,tns',
+            '-Y', 'tns.data_tpc.format_id',
+            '-T', 'fields',
+            '-e', 'frame.number',
+            '-e', 'tns.data_tpc.gtrid',
+            '-e', 'tns.data_tpc.app_value',
+            '-e', 'tns.data_tpc.internal_name',
+            '-e', 'tns.data_tpc.external_name',
+            '-e', '_ws.malformed',
+            '-e', '_ws.expert',
+        ), encoding='utf-8', env=test_env)
+        rows = [r.split('\t') for r in stdout.rstrip('\n').splitlines()]
+        assert rows == [
+            [n, '67747269642d31', '0', 'INTERNAL_1', 'EXTERNAL_1', '', ''] for n in ('2', '4', '6', '8')
+        ], rows
+
+    def test_tns_oci_tpc(self, cmd_tshark, capture_file, test_env):
+        '''An OCI client's two-phase commit calls and their replies are
+        read in the native form, on 10g and on 11g.'''
+        stdout = subprocess.check_output((cmd_tshark,
+            '-r', capture_file('tns_oci_tpc.pcap'),
+            '-d', 'tcp.port==1521,tns',
+            '-Y', 'tns.data_tpc.format_id || tns.data_tpc.app_value || tns.data_tpc.state',
+            '-T', 'fields',
+            '-e', 'frame.number',
+            '-e', 'tns.data_tpc.switch_op',
+            '-e', 'tns.data_tpc.change_op',
+            '-e', 'tns.data_tpc.format_id',
+            '-e', 'tns.data_tpc.gtrid',
+            '-e', 'tns.data_tpc.bqual',
+            '-e', 'tns.data_tpc.timeout',
+            '-e', 'tns.data_tpc.state',
+            '-e', 'tns.data_tpc.app_value',
+            '-e', 'tns.data_tpc.context',
+            '-e', 'tns.data_tpc.internal_name',
+            '-e', 'tns.data_tpc.external_name',
+            '-e', '_ws.malformed',
+            '-e', '_ws.expert',
+        ), encoding='utf-8', env=test_env)
+        rows = [r.split('\t') for r in stdout.rstrip('\n').splitlines()]
+        # each context is the 168 bytes 11g returned
+        for row in rows:
+            if row[9]:
+                assert len(row[9]) == 2 * 168, row
+                row[9] = 'ctx'
+        assert rows == [
+            ['5', '0x00000001', '', '1001', '317472', '62716c', '60', '', '0', '', '', '', '', ''],
+            ['6', '', '0x00000003', '1001', '317472', '62716c', '0', '0', '', 'ctx', '', '', '', ''],
+            ['11', '0x00000001', '', '1001', '317472', '62716c', '60', '', '0', '', '', '', '', ''],
+            ['12', '', '', '', '', '', '', '', '0', 'ctx', '', '', '', ''],
+            ['13', '0x00000002', '', '1003', '337472', '62716c', '0', '', '0', 'ctx', '', '', '', ''],
+            ['14', '', '0x00000003', '1001', '317472', '62716c', '0', '0', '', 'ctx', '', '', '', ''],
+            ['15', '', '', '', '', '', '', '1', '', '', '', '', '', ''],
+            ['16', '', '0x00000001', '1001', '317472', '62716c', '0', '2', '', 'ctx', '', '', '', ''],
+            ['17', '0x00000001', '', '1518', '7470636e616d65732d6774726964', '6271', '60', '', '0', '', 'INTNAME_I',
+             'EXTNAME_E', '', ''],
+        ], rows
+
     def test_tns_session_release(self, cmd_tshark, capture_file, test_env):
         '''A DRCP session release carries a tag and a release mode.'''
         stdout = subprocess.check_output((cmd_tshark,
@@ -58967,11 +59031,15 @@ class TestDissectEiss:
 
 
 class TestDissectElasticsearch:
+    '''Zen pings have no default UDP port; the tests decode port 54328
+    as Elasticsearch.'''
+    zen_ping_decode_as = ('-d', 'udp.port==54328,elasticsearch')
+
     def test_elasticsearch_protocols(self, cmd_tshark, capture_file, test_env):
         '''Zen pings over UDP and binary messages over TCP; no malformed
         packets and no warnings or errors in one and two passes except
         the warning for the frame that is not an Elasticsearch header.'''
-        stdout = subprocess.check_output((cmd_tshark,
+        stdout = subprocess.check_output((cmd_tshark, *self.zen_ping_decode_as,
                 '-r', capture_file('elasticsearch_coverage.pcap.gz'),
                 '-Tfields', '-e_ws.col.protocol',
             ), encoding='utf-8', env=test_env)
@@ -58981,6 +59049,7 @@ class TestDissectElasticsearch:
         assert protocols.count('TCP') == 3
         for passes in ((), ('-2',)):
             stdout = subprocess.check_output((cmd_tshark, *passes,
+                    *self.zen_ping_decode_as,
                     '-r', capture_file('elasticsearch_coverage.pcap.gz'),
                     '-Y', '_ws.malformed || _ws.expert.severity >= warning',
                     '-Tfields', '-eframe.number', '-e_ws.expert.message',
@@ -58992,7 +59061,7 @@ class TestDissectElasticsearch:
     def test_elasticsearch_zen_ping(self, cmd_tshark, capture_file, test_env):
         '''The discovery node of every Zen ping with IPv4, IPv6 (with a
         scope ID) and host name transport addresses.'''
-        stdout = subprocess.check_output((cmd_tshark,
+        stdout = subprocess.check_output((cmd_tshark, *self.zen_ping_decode_as,
                 '-r', capture_file('elasticsearch_coverage.pcap.gz'),
                 '-Y', 'udp',
                 '-Tfields', '-e_ws.col.info', '-eelasticsearch.node_id',
@@ -59009,6 +59078,16 @@ class TestDissectElasticsearch:
             'Zen Ping: cluster=c, name=n4, version=7.10.2\tnodeid-n4\tn4.example\t192.0.2.31\t\t\t\t9300\t0',
             'Zen Ping: cluster=c, name=n5, version=1.7.0\tnodeid-n5\tn5.example\t\t\t\tnode1.example\t9302\t130',
         ]
+
+    def test_elasticsearch_zen_ping_no_default_port(self, cmd_tshark, capture_file, test_env):
+        '''Without Decode As, the Zen pings to port 54328 are not
+        dissected as Elasticsearch.'''
+        stdout = subprocess.check_output((cmd_tshark,
+                '-r', capture_file('elasticsearch_coverage.pcap.gz'),
+                '-Y', 'udp',
+                '-Tfields', '-e_ws.col.protocol',
+            ), encoding='utf-8', env=test_env)
+        assert stdout.splitlines() == ['UDP'] * 5
 
     def test_elasticsearch_binary(self, cmd_tshark, capture_file, test_env):
         '''Requests and responses of every version range: thread context
@@ -59065,6 +59144,24 @@ class TestDissectElasticsearch:
                 '-e_ws.malformed',
             ), encoding='utf-8', env=test_env)
         assert stdout.splitlines() == ['\tafter/negative\t1\t']
+
+    def test_elasticsearch_quic_on_zen_ping_port(self, cmd_tshark, capture_file, test_env):
+        '''quic_on_port_54328.pcapng.gz (generated with a Python script, the
+        TLS secrets are in the capture): HTTP/3 from client port 54328 is
+        QUIC, not a Zen ping, in one and two passes, also when port 54328
+        is decoded as Elasticsearch (datagrams without the Zen ping header
+        are rejected).'''
+        for passes in ((), ('-2',), self.zen_ping_decode_as,
+                       ('-2', *self.zen_ping_decode_as)):
+            stdout = subprocess.check_output((cmd_tshark, *passes,
+                    '-r', capture_file('quic_on_port_54328.pcapng.gz'),
+                    '-Tfields', '-e_ws.col.protocol', '-ehttp3.headers.method',
+                    '-ehttp3.headers.status',
+                ), encoding='utf-8', env=test_env)
+            assert stdout.splitlines() == [
+                'QUIC\t\t', 'QUIC\t\t', 'QUIC\t\t',
+                'HTTP3\t\t', 'HTTP3\tGET\t', 'HTTP3\t\t200',
+            ]
 
 
 class TestDissectElcom:
@@ -74725,6 +74822,21 @@ class TestDissectGtp:
         assert [r[1] for r in rows] == ['0'] * 5 + ['1'] * 9 + ['2'] * 6 + ['3']
         rows = self._fields(cmd_tshark, capture_file, test_env, 'gtp.ext_hdr.udp_port', 'gtp.ext_hdr.udp_port')
         assert rows[0] == ['2152']
+
+    def test_gtp_qos_ext2_bit_rates(self, cmd_tshark, capture_file, test_env):
+        '''QoS profiles of 19 and 21 octets with the extended-2 bit rates 0xb0 (3000 Mbps)
+        and 0xf0 (9400 Mbps) in the downlink and uplink fields (reproducer: 10 Mbps steps
+        above 1500 Mbps, and the downlink values in the uplink fields).'''
+        for passes in ((), ('-2',)):
+            rows = self._fields(cmd_tshark, capture_file, test_env, 'frame.number in {148, 149, 154, 155}',
+                                'frame.number', 'gtp.qos_max_dl', 'gtp.qos_guar_dl',
+                                'gtp.qos_max_ul', 'gtp.qos_guar_ul', opts=passes)
+            assert rows == [
+                ['148', '64,118,3000', '552,118,3000', '42,118', '48,118'],
+                ['149', '64,236,9400', '552,236,9400', '42,236', '48,236'],
+                ['154', '64,118,3000', '552,118,3000', '42,118,3000', '48,118,3000'],
+                ['155', '64,236,9400', '552,236,9400', '42,236,9400', '48,236,9400'],
+            ]
 
     def test_gtp_radius_qos(self, cmd_tshark, capture_file, test_env):
         '''The 3GPP QoS profile and selection mode RADIUS attributes are decoded by GTP.'''
@@ -172977,7 +173089,8 @@ class TestDissectUetCoverage:
     reached with -d ip.proto==253,uet (frames 244-250 and the entropy
     frames of the CRC section). Every frame ends with a 4 byte CRC.
     Frames 266-277 are RODL requests and ACKs with the Unified Local
-    semantic headers of UE Specification 1.1.'''
+    semantic headers of UE Specification 1.1. Frames 278-294 have the
+    UFH_16 header (EtherType 0xE790), where the CRC is always present.'''
 
     DA = ('-d', 'ip.proto==253,uet')
 
@@ -172992,7 +173105,7 @@ class TestDissectUetCoverage:
         return [line.split('\t') for line in stdout.splitlines()]
 
     def test_uet_protocols(self, cmd_tshark, capture_file, test_env):
-        '''277 frames; the 14 entropy frames are IPv4 without the Decode
+        '''294 frames; the 14 entropy frames are IPv4 without the Decode
         As. No malformed packets or error expert infos in one and two
         passes.'''
         stdout = subprocess.check_output((cmd_tshark,
@@ -173000,28 +173113,28 @@ class TestDissectUetCoverage:
                 '-Tfields', '-e_ws.col.protocol',
             ), encoding='utf-8', env=test_env, timeout=120)
         protos = stdout.split()
-        assert len(protos) == 277
-        assert protos.count('UET') == 263 and protos.count('IPv4') == 14
+        assert len(protos) == 294
+        assert protos.count('UET') == 280 and protos.count('IPv4') == 14
         for passes in ((), ('-2',)):
             rows = self.fields(cmd_tshark, capture_file, test_env, ['frame.number'],
                     '-Y', '_ws.malformed || _ws.expert.severity >= 0x00400000',
                     passes=passes)
             assert rows == []
         rows = self.fields(cmd_tshark, capture_file, test_env, ['_ws.col.protocol'])
-        assert {r[0] for r in rows} == {'UET'} and len(rows) == 277
+        assert {r[0] for r in rows} == {'UET'} and len(rows) == 294
 
     def test_uet_pds_types(self, cmd_tshark, capture_file, test_env):
         '''Every PDS type, including the reserved and the undefined ones.
         Type 15 is RODL: frame 231 with a zeroed header and the requests
-        of frames 266-277.'''
+        of frames 266-294.'''
         rows = self.fields(cmd_tshark, capture_file, test_env, ['uet.pds.type'])
         counts = {}
         for r in rows:
             counts[r[0]] = counts.get(r[0], 0) + 1
         assert counts == {
-            '0': 1, '2': 82, '3': 46, '4': 4, '5': 3, '6': 3, '7': 32, '8': 9,
-            '9': 4, '10': 14, '11': 19, '12': 1, '13': 41, '14': 5,
-            '15': 10, '16': 1, '17': 1, '31': 1,
+            '0': 1, '2': 82, '3': 46, '4': 4, '5': 3, '6': 3, '7': 34, '8': 9,
+            '9': 4, '10': 15, '11': 20, '12': 1, '13': 41, '14': 5,
+            '15': 23, '16': 1, '17': 1, '31': 1,
         }
 
     def test_uet_ses(self, cmd_tshark, capture_file, test_env):
@@ -173091,17 +173204,18 @@ class TestDissectUetCoverage:
 
     def test_uet_no_crc(self, cmd_tshark, capture_file, test_env):
         '''With uet.has_crc off the last four bytes are not a CRC: no
-        checksum field, and the data after the PDS is what is left.'''
+        checksum field, and the data after the PDS is what is left. The
+        UFH_16 frames (278-294) always have it.'''
         rows = self.fields(cmd_tshark, capture_file, test_env,
                            ['frame.number'], '-Y', 'uet.crc',
                            '-o', 'uet.has_crc:FALSE')
-        assert rows == []
+        assert [int(r[0]) for r in rows] == list(range(278, 295))
 
     def rodl(self, cmd_tshark, capture_file, test_env, *fields):
         '''The given fields of frames 266-277, every occurrence, with the
         CRC validated.'''
         return self.fields(cmd_tshark, capture_file, test_env, fields,
-                           '-Y', 'frame.number >= 266', '-E', 'occurrence=a',
+                           '-Y', 'frame.number in {266..277}', '-E', 'occurrence=a',
                            '-o', 'uet.validate_crc:TRUE')
 
     def test_uet_rodl(self, cmd_tshark, capture_file, test_env):
@@ -173178,6 +173292,105 @@ class TestDissectUetCoverage:
             ['273', '2', '2,0', '1,1', '6,0'],
         ]
         assert rows[2][5] == '4558544844523038' and rows[2][6] == '111111111111'
+
+    def ufh16(self, cmd_tshark, capture_file, test_env, *fields, validate=True):
+        '''The given fields of the UFH_16 frames, 278-294, every
+        occurrence.'''
+        return self.fields(cmd_tshark, capture_file, test_env, fields,
+                           '-Y', 'frame.number >= 278', '-E', 'occurrence=a',
+                           '-o', 'uet.validate_crc:%s' % ('TRUE' if validate else 'FALSE'))
+
+    def test_uet_ufh16_header(self, cmd_tshark, capture_file, test_env):
+        '''UFH_16 in the place of the MAC addresses, with the PDS header of
+        a RODL request folded into it (UE 1.1 Figures 3-68 and 3-120):
+        addresses, traffic class, flags, PDCIDs and the PSN state. Without
+        validation no CRC is checked and only the PSN of the SYN request
+        is known.'''
+        rows = self.ufh16(cmd_tshark, capture_file, test_env,
+                          'frame.number', 'uet.ufh.src_addr', 'uet.ufh.dst_addr',
+                          'uet.ufh.width', 'uet.ufh.dscp', 'uet.ufh.ecn',
+                          'uet.pds.type', 'uet.pds.flags.syn', 'uet.pds.flags.ar',
+                          'uet.pds.flags.retx', 'uet.pds.spdcid', 'uet.pds.dpdcid',
+                          'uet.pds.psn_offset', 'uet.pds.psn_state',
+                          'uet.pds.clear_psn_offset', 'uet.pds.rev_cack_psn_lsb',
+                          'uet.pds.psn', 'uet.crc.status', 'vlan.id', validate=False)
+        by = {int(r[0]): r[1:] for r in rows}
+        assert sorted(by) == list(range(278, 295))
+        assert {r[2] for r in by.values()} == {'1'}
+        assert {r[16] for r in by.values()} == {'2'}
+        # PDC setup: SYN and AR, the PSN is the PSN state, and the PSN offset
+        # takes the place of the destination PDCID.
+        assert by[278] == ['0x0001', '0x0002', '1', '0', '0', '15', 'True', 'True', 'False',
+                           '85', '', '0', '0x000bb8', '', '', '3000', '2', '']
+        # Then the PSN state is the clear PSN offset and the low bits of the
+        # reverse CACK PSN, and the PSN is not in the frame.
+        assert by[279][5:16] == ['15', 'False', 'False', 'False', '85', '102', '',
+                                 '0xfff000', '-1', '0x0000', '']
+        assert by[280][12:16] == ['0xffe7d0', '-2', '0x07d0', '']
+        assert by[284][8] == 'True'
+        # DSCP and ECN.
+        assert by[289][3:5] == ['10', '3']
+        # The ACK goes the other way; its PDCIDs are 12 bits too.
+        assert by[281][:2] == ['0x0002', '0x0001']
+        assert by[281][5] == '7' and by[281][9:11] == ['102', '85']
+        # Behind a VLAN tag.
+        assert by[293][17] == '100' and by[293][9:11] == ['85', '102']
+
+    def test_uet_ufh16_psn(self, cmd_tshark, capture_file, test_env):
+        '''With uet.validate_crc the PSN of a RODL request over UFH_16 is
+        found with its CRC and followed per PDC: a missing request, a
+        go-back-N retransmission, a corrupted frame, DSCP and ECN that the
+        CRC does not cover, a VLAN tag, and a PDC whose setup is not in the
+        capture. Same result in one and two passes.'''
+        for passes in ((), ('-2',)):
+            rows = self.fields(cmd_tshark, capture_file, test_env,
+                               ['frame.number', 'uet.pds.type', 'uet.crc.status',
+                                'uet.pds.psn', 'uet.pds.expected_psn', 'uet.pds.psn_gap',
+                                'uet.pds.clear_psn', '_ws.expert.message'],
+                               '-Y', 'frame.number >= 278', '-o', 'uet.validate_crc:TRUE',
+                               passes=passes)
+            by = {int(r[0]): r[1:] for r in rows}
+            requests = {n: r for n, r in by.items() if r[0] == '15'}
+            # CRC status: good (1) except the corrupted frame 287 (0) and
+            # frame 294, whose PSN is unknown (2).
+            assert {n: r[1] for n, r in by.items() if r[1] != '1'} == {287: '0', 294: '2'}
+            assert {n: r[2] for n, r in requests.items()} == {
+                278: '3000', 279: '3001', 280: '3002', 282: '3004', 283: '3005',
+                284: '3003', 285: '3004', 286: '3005', 287: '', 288: '3007',
+                289: '3008', 293: '3009', 294: ''}
+            # The expected PSN is the one after the last good request.
+            assert {n: r[3] for n, r in requests.items()} == {
+                278: '', 279: '3001', 280: '3002', 282: '3003', 283: '3005',
+                284: '3006', 285: '3004', 286: '3005', 287: '3006', 288: '3006',
+                289: '3008', 293: '3009', 294: ''}
+            assert {n: r[4] for n, r in requests.items() if r[4]} == {
+                282: '1', 284: '-3', 288: '1'}
+            assert requests[280][5] == '3000'
+            assert 'earlier requests are missing' in requests[282][6]
+            assert 'retransmission' in requests[284][6]
+            assert 'Bad CRC' in requests[287][6]
+            assert {n for n, r in by.items() if r[6]} == {282, 284, 287, 288}
+
+    def test_uet_ufh16_ack_nack_ctl(self, cmd_tshark, capture_file, test_env):
+        '''ACK, NACK and control packet over UFH_16: the general headers
+        without the PDCIDs, the Unified Local responses of the ACK, and
+        the padding of short frames.'''
+        rows = self.ufh16(cmd_tshark, capture_file, test_env,
+                          'frame.number', 'uet.pds.type', 'uet.pds.ack_psn_offset',
+                          'uet.pds.ack_psn', 'uet.pds.cack_psn', 'uet.pds.nack.code',
+                          'uet.pds.nack.psn', 'uet.pds.ctl_type', 'uet.pds.psn',
+                          'uet.ses.lcl.msg_count', 'uet.ses.lcl.rsp.return_code',
+                          'uet.ufh.padding', 'uet.crc.status')
+        by = {int(r[0]): r[1:] for r in rows if r[1] != '15'}
+        assert sorted(by) == [281, 290, 291, 292]
+        assert {r[11] for r in by.values()} == {'1'}
+        assert by[281][:4] == ['7', '0', '3002', '3002']
+        assert by[281][8:10] == ['4', '1,1,1,29']
+        # 20 bytes of header and 16 of responses are padded to 56.
+        assert len(by[281][10]) == 2 * 20
+        assert by[290][0] == '10' and by[290][4:6] == ['1', '3006']
+        assert by[291][0] == '11' and by[291][6:8] == ['1', '3009']
+        assert by[292][:4] == ['7', '-1', '3007', '3008']
 
 
 class TestDissectUftp4:

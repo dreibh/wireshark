@@ -317,7 +317,6 @@ dissect_pn_rta_remaining_user_data_bytes(tvbuff_t *tvb, unsigned offset, packet_
     fragment_head  *fd_reass;
     conversation_t *conv;
     tvbuff_t       *next_tvb;
-    proto_item     *pn_rsi_tree_item;
     proto_item     *payload_item = NULL;
     proto_item     *payload_tree = NULL;
     bool            update_col_info = true;
@@ -368,30 +367,15 @@ dissect_pn_rta_remaining_user_data_bytes(tvbuff_t *tvb, unsigned offset, packet_
 
     /* reassembling completed? */
     if (fd_reass != NULL) {
-        /* is this the packet to show the reassembled payload in? */
-        if (pinfo->fd->num == fd_reass->reassembled_in) {
-            next_tvb = process_reassembled_data(tvb, 0, pinfo,
-                "Reassembled PN IO RSI packet", fd_reass, &pn_rsi_frag_items, &update_col_info, tree);
+        next_tvb = process_reassembled_data(tvb, 0, pinfo,
+            "Reassembled PN IO RSI packet", fd_reass, &pn_rsi_frag_items, &update_col_info, tree);
 
+        if (next_tvb != NULL) {
             /* XXX - create new parent tree item "Reassembled Data Segments" */
             payload_item = proto_tree_add_item(tree, hf_pn_rsi_data_payload, next_tvb, 0, tvb_captured_length(next_tvb), ENC_NA);
             payload_tree = proto_item_add_subtree(payload_item, ett_pn_rsi_data_payload);
 
             offset = dissect_rsi_blocks(next_tvb, 0, pinfo, payload_tree, drep, u32FOpnumOffsetOpnum, type);
-
-            /* the toplevel fragment subtree is now behind all desegmented data,
-            * move it right behind the DE2 tree item */
-            // pn_rsi_tree_item = proto_tree_get_parent(tree);
-
-        }
-        else {
-            /* segment of a multiple segment payload */
-            proto_item *pi;
-
-            pn_rsi_tree_item = proto_tree_get_parent(tree);
-            pi = proto_tree_add_uint(pn_rsi_tree_item, hf_pn_rsi_reassembled_in,
-                tvb, 0, 0, fd_reass->reassembled_in);
-            proto_item_set_generated(pi);
         }
     }
 

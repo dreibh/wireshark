@@ -365,7 +365,7 @@ ckn_key_hash_func(const void *k) {
 
   /* Reduce to uint32_t by XOR */
   for (i = 0; i < rec->ckn_len; i++) {
-    hash ^= tmp[i] << 8 * (i % 4);
+    hash ^= (unsigned)tmp[i] << 8 * (i % 4);
   }
 
   return hash;

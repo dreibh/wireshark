@@ -231,7 +231,7 @@ WSLUA_CONSTRUCTOR Int64_new(lua_State* L) {
                     lua_type(L, WSLUA_OPTARG_Int64_new_HIGHVALUE) == LUA_TNUMBER) {
                     int64_t h = wslua_toint64(L, WSLUA_OPTARG_Int64_new_HIGHVALUE);
                     value &= UINT64_C(0x00000000FFFFFFFF);
-                    h <<= 32; h &= UINT64_C(0xFFFFFFFF00000000);
+                    h = (int64_t)((uint64_t)h << 32);
                     value += h;
                 }
                 break;
@@ -344,15 +344,19 @@ WSLUA_METAMETHOD Int64__tostring(lua_State* L) {
 
 WSLUA_METAMETHOD Int64__unm(lua_State* L) {
     /* Returns the negative of the <<lua_class_Int64,`Int64`>> as a new <<lua_class_Int64,`Int64`>>. */
-    pushInt64(L,-(getInt64(L,1)));
+    /* Negate as unsigned so that the minimum value wraps to itself
+       instead of overflowing. */
+    pushInt64(L,(int64_t)(0 - (uint64_t)getInt64(L,1)));
     WSLUA_RETURN(1); /* The new <<lua_class_Int64,`Int64`>>. */
 }
 
+/* Do the arithmetic as unsigned so that it wraps instead of
+   resulting in undefined behavior on signed overflow. */
 #define WSLUA_MATH_OP_FUNC(obj,op) \
     /* use the 'get' form so we can accept numbers as well */ \
     obj num1 = get##obj(L,1); \
     obj num2 = get##obj(L,2); \
-    push##obj(L,(num1) op (num2)); \
+    push##obj(L,(obj)((uint64_t)(num1) op (uint64_t)(num2))); \
     return 1
 
 WSLUA_METAMETHOD Int64__add(lua_State* L) {
@@ -372,12 +376,18 @@ WSLUA_METAMETHOD Int64__mul(lua_State* L) {
 
 WSLUA_METAMETHOD Int64__div(lua_State* L) {
     /* Divides two <<lua_class_Int64,`Int64`>> and returns a new one. Integer divide, no remainder.
-       Trying to divide by zero results in a Lua error.
+       Trying to divide by zero results in a Lua error. Dividing the minimum value by -1 wraps.
      */
     Int64 num1 = getInt64(L,1);
     Int64 num2 = getInt64(L,2);
     if (num2 == 0) {
         return luaL_error(L, "Trying to divide Int64 by zero");
+    }
+    if (num2 == -1) {
+        /* The minimum value divided by -1 overflows (and traps on
+           some architectures); negate as unsigned so that it wraps. */
+        pushInt64(L, (int64_t)(0 - (uint64_t)num1));
+        WSLUA_RETURN(1); /* The <<lua_class_Int64,`Int64`>> object. */
     }
     pushInt64(L, num1 / num2);
     WSLUA_RETURN(1); /* The <<lua_class_Int64,`Int64`>> object. */
@@ -392,25 +402,51 @@ WSLUA_METAMETHOD Int64__mod(lua_State* L) {
     if (num2 == 0) {
         return luaL_error(L, "Trying to modulo Int64 by zero");
     }
+    if (num2 == -1) {
+        /* The remainder is always 0, but computing the minimum value
+           modulo -1 overflows (and traps on some architectures). */
+        pushInt64(L, 0);
+        WSLUA_RETURN(1); /* The <<lua_class_Int64,`Int64`>> object. */
+    }
     pushInt64(L, num1 % num2);
     WSLUA_RETURN(1); /* The <<lua_class_Int64,`Int64`>> object. */
 }
 
 WSLUA_METAMETHOD Int64__pow(lua_State* L) {
     /* The first <<lua_class_Int64,`Int64`>> is taken to the power of the second <<lua_class_Int64,`Int64`>>, returning a new
-       one. This may truncate the value.
+       one. This may truncate the value. A negative power truncates toward zero, and raising zero to a
+       negative power results in a Lua error.
      */
     int64_t num1 = getInt64(L,1);
     int64_t num2 = getInt64(L,2);
     int64_t result;
-    if (num1 == 2) {
-        result = (num2 >= 8 * (int64_t) sizeof(int64_t)) ? 0 : ((int64_t)1 << num2);
+    if (num2 < 0) {
+        /* The result of a negative power truncates toward zero, as
+           with integer division. */
+        if (num1 == 0) {
+            return luaL_error(L, "Trying to raise Int64 zero to a negative power");
+        }
+        if (num1 == 1) {
+            result = 1;
+        } else if (num1 == -1) {
+            result = (num2 & 1) ? -1 : 1;
+        } else {
+            result = 0;
+        }
+    }
+    else if (num1 == 2) {
+        result = (num2 >= 8 * (int64_t) sizeof(int64_t)) ? 0 : (int64_t)(UINT64_C(1) << num2);
     }
     else {
-        for (result = 1; num2 > 0; num2 >>= 1) {
-            if (num2 & 1) result *= num1;
-            num1 *= num1;
+        /* Multiply as unsigned so that the result wraps instead of
+           resulting in undefined behavior on signed overflow. */
+        uint64_t base = (uint64_t)num1;
+        uint64_t uresult;
+        for (uresult = 1; num2 > 0; num2 >>= 1) {
+            if (num2 & 1) uresult *= base;
+            base *= base;
         }
+        result = (int64_t)uresult;
     }
     pushInt64(L,result);
     WSLUA_RETURN(1); /* The <<lua_class_Int64,`Int64`>> object. */

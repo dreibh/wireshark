@@ -45,7 +45,7 @@ InPacketFindBar::InPacketFindBar(ProtoTree *tree, QWidget *parent) :
     ui_->setupUi(this);
     match_count_label_ = new MatchCountLabel(ui_->search_edit_);
     ZoomScaling::scaleSizeLimits(ui_->find_button_);
-    ZoomScaling::scaleSizeLimits(ui_->cancel_button_);
+    ZoomScaling::scaleSizeLimits(ui_->done_button_);
     updateStyleSheet();
 
     search_->installDelegate();
@@ -78,10 +78,10 @@ InPacketFindBar::InPacketFindBar(ProtoTree *tree, QWidget *parent) :
     connect(ui_->case_checkbox_, &QCheckBox::toggled, this, &InPacketFindBar::onToggleChanged);
 
     connect(ui_->find_button_, &QPushButton::clicked, this, &InPacketFindBar::executeFind);
-    connect(ui_->cancel_button_, &QPushButton::clicked, this, &InPacketFindBar::closeBar);
+    connect(ui_->done_button_, &QPushButton::clicked, this, &InPacketFindBar::closeBar);
 
     ui_->find_button_->setAutoDefault(false);
-    ui_->cancel_button_->setAutoDefault(false);
+    ui_->done_button_->setAutoDefault(false);
 
     ui_->search_edit_->installEventFilter(this);
     ui_->find_button_->installEventFilter(this);
@@ -286,11 +286,14 @@ void InPacketFindBar::executeFind()
 void InPacketFindBar::advanceSearch(bool backward)
 {
     const QString pattern = ui_->search_edit_->text();
+    bool searched = false;
     if (pattern != last_search_pattern_ || debounce_timer_->isActive()) {
         debounce_timer_->stop();
         performSearch();
+        searched = true;
     }
-    if (search_->matchCount() > 0) {
+    // A new search already selects the first match.
+    if (search_->matchCount() > 0 && !(searched && !backward)) {
         if (backward) {
             search_->findPrevious();
         } else {
@@ -303,7 +306,7 @@ void InPacketFindBar::advanceSearch(bool backward)
 
 void InPacketFindBar::updateFindButtonState()
 {
-    bool can_find = !ui_->search_edit_->text().trimmed().isEmpty();
+    bool can_find = !ui_->search_edit_->text().isEmpty();
     if (can_find && ui_->search_type_combo_->currentIndex() == 1) {
         const bool case_sensitive = ui_->case_checkbox_->isChecked();
         QRegularExpression::PatternOptions opts = QRegularExpression::NoPatternOption;

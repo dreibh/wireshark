@@ -16555,7 +16555,7 @@ add_ff_action_vht(proto_tree *tree, tvbuff_t *tvb, packet_info *pinfo, int offse
                                 offset, 8, ENC_NA);
       msa_tree = proto_item_add_subtree(msa, ett_vht_msa);
       for (m = 0; m < 64; m++) {
-          if (msa_value & (INT64_C(1) << m))
+          if (msa_value & (UINT64_C(1) << m))
               proto_tree_add_uint_format(msa_tree, hf_ieee80211_vht_membership_status_field,
                                                tvb, offset + (m/8), 1, 1, "Membership Status in Group ID %d: 1", m);
       }
@@ -16568,7 +16568,7 @@ add_ff_action_vht(proto_tree *tree, tvbuff_t *tvb, packet_info *pinfo, int offse
       for (half = 0, msa_index = 0; half < 2; half++) {
           upa_value = tvb_get_letoh64(tvb, offset);
           for (m = 0; m < 64; m += 2, msa_index++) {
-              if (msa_value & (INT64_C(1) << msa_index)) {
+              if (msa_value & (UINT64_C(1) << msa_index)) {
                   field_val = (uint8_t)((upa_value >> m) & 0x3);
                   proto_tree_add_uint_format(upa_tree, hf_ieee80211_vht_user_position_field,
                       tvb, offset + (m / 8), 1, field_val, "User Position in Group ID %d: %u", msa_index, field_val);
@@ -29700,7 +29700,7 @@ dissect_multi_link_per_sta(tvbuff_t *tvb, packet_info *pinfo _U_,
 
     // Set he capa settings back
     p_set_proto_data(wmem_file_scope(), pinfo, proto_wlan, HE_CHANNEL_WIDTH_KEY,
-                     GINT_TO_POINTER(channel_width_set | (1<<31)));
+                     GUINT_TO_POINTER(channel_width_set | (1U<<31)));
   }
   return len;
 }
@@ -35196,7 +35196,7 @@ dissect_he_capabilities(tvbuff_t *tvb, packet_info *pinfo _U_, proto_tree *tree,
   phy_channel_width_set = tvb_get_uint8(tvb, offset) >> 1;
   /* Save this info so we can refer to it later. It might need to be global */
   p_set_proto_data(wmem_file_scope(), pinfo, proto_wlan, HE_CHANNEL_WIDTH_KEY,
-                   GINT_TO_POINTER(phy_channel_width_set | (1<<31)));
+                   GUINT_TO_POINTER(phy_channel_width_set | (1U<<31)));
 
   phy_cap_tree = proto_tree_add_subtree(tree, tvb, offset, 11, ett_he_phy_capabilities,
                         NULL,

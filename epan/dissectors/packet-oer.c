@@ -910,9 +910,9 @@ dissect_oer_sequence(tvbuff_t *tvb, uint32_t offset, asn1_ctx_t *actx, proto_tre
             }
         }
         for (int bitstr_pos = 0; bitstr_pos < ext_bmp_len; bitstr_pos++) {
-            int8_t octet = extension_mask[bitstr_pos];
+            unsigned octet = extension_mask[bitstr_pos];
             for (int octet_pos = 0; octet_pos < 8; octet_pos++) {
-                bool ext_present = ((octet << octet_pos) & (0x80)) >> 7;
+                bool ext_present = (octet >> (7 - octet_pos)) & 1;
                 if (ext_present) {
                     /* If any extensions still known - use functions */
                     if (sequence[seq_pos].p_id) {

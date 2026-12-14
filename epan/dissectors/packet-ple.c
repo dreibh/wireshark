@@ -163,7 +163,7 @@ dissect_ple(tvbuff_t *tvb, packet_info *pinfo, proto_tree *tree, void *data _U_)
             /* The PLE sequence number is an extended sequence number, i.e.,
              * the concatenation of RTP seq and PLE CW seq.
              */
-            ple_seq |= rtp_info.info_seq_num << 16;
+            ple_seq |= (uint32_t)rtp_info.info_seq_num << 16;
         }
 
         ti = proto_tree_add_uint(ple_tree, hf_ple_seq, tvb, 0, 0, ple_seq);

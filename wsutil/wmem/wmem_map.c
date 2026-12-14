@@ -10,6 +10,9 @@
  */
 #include "config.h"
 
+#include <stdlib.h>
+#include <string.h>
+
 #include <glib.h>
 
 #ifdef HAVE_XXHASH
@@ -24,6 +27,7 @@
 
 #include "wsutil/ws_assert.h"
 #include "wsutil/bits_ctz.h"
+#include "wsutil/strtoi.h"
 
 static uint32_t x; /* Used for universal integer hashing (see the HASH macro) */
 
@@ -36,15 +40,35 @@ static uint32_t postseed;
 void
 wmem_init_hashing(void)
 {
+    const char *seed_env;
+    uint32_t seed;
+    GRand *rand = NULL;
+
+    /* The seeds are random, so that a capture file cannot be crafted to
+     * make many keys hash the same. For reproducing problems (e.g., slow
+     * dissection found by a fuzzer), WIRESHARK_HASH_SEED fixes them. */
+    seed_env = getenv("WIRESHARK_HASH_SEED");
+    if (seed_env != NULL) {
+        if (ws_strtou32(seed_env, NULL, &seed)) {
+            rand = g_rand_new_with_seed(seed);
+        } else {
+            g_warning("Invalid WIRESHARK_HASH_SEED \"%s\" (must be an unsigned 32-bit integer); using a random seed", seed_env);
+        }
+    }
+
     /* Get a random odd integer to multiply the hash by. */
-    x = g_random_int();
+    x = rand ? g_rand_int(rand) : g_random_int();
     if ((x % 2) == 0)
         x += 1;
 
 #ifndef HAVE_XXHASH
-    preseed  = g_random_int();
+    preseed  = rand ? g_rand_int(rand) : g_random_int();
 #endif
-    postseed = g_random_int();
+    postseed = rand ? g_rand_int(rand) : g_random_int();
+
+    if (rand) {
+        g_rand_free(rand);
+    }
 }
 
 typedef struct _wmem_map_item_t {
@@ -681,27 +705,66 @@ wmem_strong_hash(const uint8_t *buf, const size_t len)
 #endif /* HAVE_XXHASH */
 }
 
+void
+wmem_strong_hash_add_slow(wmem_strong_hash_state *state, const void *buf, const size_t len)
+{
+    uint32_t data_hash;
+
+    if (len > WMEM_STRONG_HASH_BUF_LEN / 2) {
+        /* Add the hash of long data instead of the data. (The caller adds
+         * the length of variable-length data first, which tells this apart
+         * from data that happens to have the same bytes as the hash.) */
+        data_hash = wmem_strong_hash((const uint8_t *)buf, len);
+        wmem_strong_hash_add(state, &data_hash, sizeof(data_hash));
+        return;
+    }
+
+    if (len > WMEM_STRONG_HASH_BUF_LEN - state->len) {
+        /* Replace what is buffered by its hash. */
+        data_hash = wmem_strong_hash(state->buf, state->len);
+        memcpy(state->buf, &data_hash, sizeof(data_hash));
+        state->len = sizeof(data_hash);
+    }
+
+    if (len > 0) {
+        memcpy(state->buf + state->len, buf, len);
+        state->len += len;
+    }
+}
+
+uint32_t
+wmem_strong_hash_finish(const wmem_strong_hash_state *state)
+{
+    return wmem_strong_hash(state->buf, state->len);
+}
+
 unsigned
 wmem_str_hash(const void *key)
 {
-#ifdef HAVE_XXHASH
-    return (uint32_t)XXH3_64bits_withSeed((const uint8_t*)key, strlen((const char*)key), postseed);
-#else
-    return g_str_hash(key);
-#endif
+    return wmem_strong_hash((const uint8_t *)key, strlen((const char *)key));
 }
 
-/* No need for a strong hash here, for our purpose fast functions are more important */
+/* A 64-bit integer does not fit in the 32-bit hash value, so distinct keys
+ * that hash the same (e.g., with g_int64_hash(), any two values whose upper
+ * and lower halves have the same exclusive or) are easy to find. A seeded
+ * hash makes them unpredictable. With xxHash, hashing 8 bytes is cheap. */
 unsigned
 wmem_int64_hash(const void *key)
 {
-    return g_int64_hash(key);
+    return wmem_strong_hash((const uint8_t *)key, sizeof(int64_t));
 }
 
 unsigned
 wmem_double_hash(const void *key)
 {
-    return g_double_hash(key);
+    double d = *(const double *)key;
+
+    /* -0.0 == 0.0 (as compared by g_double_equal()), so they must have
+     * the same hash. */
+    if (d == 0.0) {
+        d = 0.0;
+    }
+    return wmem_strong_hash((const uint8_t *)&d, sizeof(double));
 }
 
 /*

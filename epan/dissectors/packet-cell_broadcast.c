@@ -368,7 +368,7 @@ dissect_gsm_cell_broadcast(tvbuff_t *tvb, packet_info *pinfo, proto_tree *tree, 
          {
              /* now we have a complete page, try to concatenate the full message */
             /* we can use the serial number and message ID as keys, as they are the same for all pages of a message */
-            msg_key = (serial_number << 16) + message_id;
+            msg_key = ((uint32_t)serial_number << 16) + message_id;
             frag_data = fragment_add_seq_check(&gsm_cbs_reassembly_table,
                                                cbs_page_tvb, 0, pinfo, msg_key, NULL,
                                                (current_page -1), text_len,

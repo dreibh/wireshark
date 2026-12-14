@@ -255,7 +255,7 @@ WSLUA_METHOD ByteArray_le_int(lua_State* L) {
 
     int32_t value = (int8_t)ba->data[offset + len - 1];
     for (int i = len - 2; i >= 0; i--) {
-        value <<= 8;
+        value = (int32_t)((uint32_t)value << 8);
         value |= (uint8_t)ba->data[offset + i];
     }
 
@@ -296,7 +296,7 @@ WSLUA_METHOD ByteArray_le_int64(lua_State* L) {
 
     int64_t value = (int8_t)ba->data[offset + len - 1];
     for (int i = len - 2; i >= 0; i--) {
-        value <<= 8;
+        value = (int64_t)((uint64_t)value << 8);
         value |= (uint8_t)ba->data[offset + i];
     }
 
@@ -419,7 +419,7 @@ WSLUA_METHOD ByteArray_int(lua_State* L) {
 
     int32_t value = (int8_t)ba->data[offset];
     for (int i = 1; i < len; i++) {
-        value <<= 8;
+        value = (int32_t)((uint32_t)value << 8);
         value |= (uint8_t)ba->data[offset + i];
     }
 
@@ -460,7 +460,7 @@ WSLUA_METHOD ByteArray_int64(lua_State* L) {
 
     int64_t value = (int8_t)ba->data[offset];
     for (int i = 1; i < len; i++) {
-        value <<= 8;
+        value = (int64_t)((uint64_t)value << 8);
         value |= (uint8_t)ba->data[offset + i];
     }
 

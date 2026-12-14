@@ -79,11 +79,11 @@ disstream_id_to_hash(const disstream_id_t *id)
         return 0;
     }
 
-    hash ^= id->src_port | id->dst_port << 16;
+    hash ^= id->src_port | (uint32_t)id->dst_port << 16;
     hash ^= id->radio_id;
-    hash ^= id->entity_id_site << 16;
+    hash ^= (uint32_t)id->entity_id_site << 16;
     hash ^= id->entity_id_appl;
-    hash ^= id->entity_id_entity << 16;
+    hash ^= (uint32_t)id->entity_id_entity << 16;
     hash = add_address_to_hash(hash, &id->src_addr);
     hash = add_address_to_hash(hash, &id->dst_addr);
 

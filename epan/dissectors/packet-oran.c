@@ -594,6 +594,24 @@ static int hf_oran_srsTxComb;
 static int hf_oran_srsSymId;
 static int hf_oran_srsNumUe;
 
+static int hf_oran_srsUeIdApIdReset;
+static int hf_oran_srsNumAp;
+static int hf_oran_srsTotalAp;
+static int hf_oran_srsSeqId;
+static int hf_oran_srsNumMultSym;
+static int hf_oran_srsIndexMultSym;
+static int hf_oran_srsPatMultSym;
+static int hf_oran_srsCiUse;
+static int hf_oran_srsSeqHopType;
+static int hf_oran_srsFreqHopType;
+static int hf_oran_srsNumFreqHops;
+static int hf_oran_srsFreqHopIndex;
+static int hf_oran_srsUsage;
+static int hf_oran_srsPriorityRpt;
+static int hf_oran_srsStartPrbCiRpt;
+static int hf_oran_srsNumGrpCiRpt;
+static int hf_oran_srsGrpSizeCiRpt;
+
 /* Computed fields */
 static int hf_oran_c_eAxC_ID;
 static int hf_oran_refa;
@@ -791,6 +809,8 @@ static expert_field ei_oran_se5_re_mask_bits_not_covered;
 static expert_field ei_oran_se5_re_mask_bit_repeated;
 static expert_field ei_oran_se5_re_mask_bit_not_in_re_mask;
 static expert_field ei_oran_se5_re_zero_re_mask;
+static expert_field ei_oran_beamid_bfws_redefined;
+
 
 
 /* These are the message types handled by this dissector.  Others have handling in packet-ecpri.c */
@@ -1194,6 +1214,43 @@ static const value_string tpmi_phase_vals[] = {
     { 3, "rotation by 3pi/2 radians" },
     { 0, NULL}
 };
+
+/* 7.5.3.92 */
+static const value_string srs_pat_mult_sym_vals[] = {
+    { 0,  "SEQUENTIAL" },
+    { 1,  "MULTIPLEXED" },
+    { 2,  "reserved" },
+    { 3,  "reserved" },
+    { 0, NULL}
+};
+
+/* 7.5.3.93 */
+static const value_string srs_csi_use_vals[] = {
+    { 0,  "NO-USE" },
+    { 1,  "USE-RETAIN" },
+    { 2,  "USE-MAY-RETAIN" },
+    { 3,  "reserved" },
+    { 0, NULL}
+};
+
+/* 7.5.3.94 */
+static const value_string srs_seq_hop_type_vals[] = {
+    { 0,  "neither" },
+    { 1,  "groupHopping" },
+    { 2,  "sequenceHopping" },
+    { 3,  "reserved" },
+    { 0, NULL}
+};
+
+/* 7.5.3.95 */
+static const value_string srs_freq_hop_type_vals[] = {
+    { 0,  "neither intra-slot nor inter-slot frequency hopping is present" },
+    { 1,  "inter-slot frequency hopping is present" },
+    { 2,  "intra-slot frequency hopping is present" },
+    { 3,  "both intra-slot and inter-slot frequency hopping are present" },
+    { 0, NULL}
+};
+
 
 /* Table 7.6.1-1 */
 static const value_string exttype_vals[] = {
@@ -2154,12 +2211,12 @@ static uint32_t flow_key_addresses(packet_info *pinfo, bool opposite_dir)
             word |= src_eth[5] | (src_eth[0] << 8);
         }
         if (dst_eth) {
-            word |= (dst_eth[5] << 16) | (dst_eth[0] << 24);
+            word |= (dst_eth[5] << 16) | ((uint32_t)dst_eth[0] << 24);
         }
     }
     else {
         if (src_eth) {
-            word |= (src_eth[5] << 16) | (src_eth[0] << 24);
+            word |= (src_eth[5] << 16) | ((uint32_t)src_eth[0] << 24);
         }
         if (dst_eth) {
             word |= dst_eth[5] | (dst_eth[0] << 8);
@@ -2821,6 +2878,7 @@ static uint32_t dissect_bfw_bundle(tvbuff_t *tvb, proto_tree *tree, packet_info 
                                   bundle_t *bundle,
                                   uint32_t symbol_count,
                                   section_details_t *section_details,
+                                  wmem_tree_t *defined_beamids,
                                   oran_tap_info *tap_info)
 {
     oran_bfws_t *tap_bfws_info = wmem_new0(pinfo->pool, oran_bfws_t);
@@ -2962,6 +3020,17 @@ static uint32_t dissect_bfw_bundle(tvbuff_t *tvb, proto_tree *tree, packet_info 
             tap_bfws_info->q[tap_bfws_info->q_count++] = value;
         }
     }
+
+    /* Check for prior definition of this beamId in this frame */
+    if (wmem_tree_contains32(defined_beamids, beam_id)) {
+        expert_add_info_format(pinfo, tree, &ei_oran_beamid_bfws_redefined,
+                               "Have previously defined BFWs for beamId %u in this frame",
+                               beam_id);
+    }
+    else {
+        wmem_tree_insert32(defined_beamids, beam_id, NULL);
+    }
+
 
     if (!non_zero_weights_seen) {
         proto_tree_add_item(bundle_tree, hf_oran_bundle_weights_all_zero, tvb,
@@ -3125,7 +3194,9 @@ static int dissect_oran_c_section(tvbuff_t *tvb, proto_tree *tree, packet_info *
                                   uint32_t sectionType, oran_tap_info *tap_info, proto_item *protocol_item,
                                   uint32_t subframeId, uint32_t frameId, uint32_t slotId, uint32_t startSymbolId,
                                   uint8_t ci_iq_width, uint8_t ci_comp_meth, unsigned ci_comp_opt,
-                                  unsigned num_sinr_per_prb)
+                                  unsigned num_sinr_per_prb,
+                                  bool sinr_one_per_section,
+                                  wmem_tree_t *defined_beamids)
 {
     unsigned offset = 0;
     proto_tree *c_section_tree = NULL;
@@ -3273,7 +3344,8 @@ static int dissect_oran_c_section(tvbuff_t *tvb, proto_tree *tree, packet_info *
             offset++;
             /* numSymbol */
             numsymbol_ti = proto_tree_add_item_ret_uint(c_section_tree, hf_oran_numSymbol, tvb, offset, 1, ENC_NA, &numSymbol);
-            if (((sectionType == SEC_C_RRM_MEAS_REPORTS) || (sectionType == SEC_C_RRM_MEAS_REPORTS_NON_TIMING)) && (numSymbol != 14)) {     /* Section type 10/13 must have 14 symbols */
+            if ((sectionType == SEC_C_RRM_MEAS_REPORTS) && (numSymbol != 14)) {     /* Section type 10 DMRS report must have 14 symbols */
+                /* N.B., may not need to be 14 always for ST13, it depends upon m-plane settings */
                 proto_item_append_text(numsymbol_ti, " (for ST10, should be 14!)");
                 expert_add_info_format(pinfo, numsymbol_ti, &ei_oran_st10_numsymbol_not_14,
                                        "numSymbol should be 14 for ST10 - found %u", numSymbol);
@@ -3342,9 +3414,8 @@ static int dissect_oran_c_section(tvbuff_t *tvb, proto_tree *tree, packet_info *
                 offset += 2;
 
                 /* freqOffset */
-                int32_t freqOffset;          /* Yes, this is signed, so the cast is intentional. */
-                proto_item *freq_offset_item = proto_tree_add_item_ret_uint(c_section_tree, hf_oran_freqOffset, tvb, offset, 3, ENC_BIG_ENDIAN, (uint32_t*)&freqOffset);
-                freqOffset |= 0xff000000;   /* Must sign-extend */
+                int32_t freqOffset;
+                proto_item *freq_offset_item = proto_tree_add_item_ret_int(c_section_tree, hf_oran_freqOffset, tvb, offset, 3, ENC_BIG_ENDIAN, &freqOffset);
                 proto_item_set_text(freq_offset_item, "Frequency offset: %d \u0394f", freqOffset);
                 offset += 3;
 
@@ -3398,11 +3469,22 @@ static int dissect_oran_c_section(tvbuff_t *tvb, proto_tree *tree, packet_info *
                 proto_item_append_text(sinr_comp_meth_item, " (from preferences)");
                 proto_item_set_generated(sinr_comp_meth_item);
 
-                /* Add SINR entries for each PRB */
-                for (unsigned prb=startPrbu; prb < startPrbu+numPrbu; prb++) {
+                /* Add SINR entries for each PRB, or once for the complete section */
+                unsigned prb_end = sinr_one_per_section ?
+                    startPrbu :
+                    startPrbu + numPrbu * (rb ? 2 : 1);
+                unsigned prb_step = sinr_one_per_section ? 1 : (rb ? 2 : 1);
+                for (unsigned prb=startPrbu; prb < prb_end || (sinr_one_per_section && prb == startPrbu); prb += prb_step) {
                     /* Create a subtree for each PRB */
-                    proto_item *prb_ti = proto_tree_add_string_format(c_section_tree, hf_oran_sinr_prb,
-                                                                      tvb, offset, 0, "", "PRB %3u (", prb);
+                    proto_item *prb_ti;
+                    if (sinr_one_per_section) {
+                        prb_ti = proto_tree_add_string_format(c_section_tree, hf_oran_sinr_prb,
+                                                              tvb, offset, 0, "", "Section (");
+                    }
+                    else {
+                        prb_ti = proto_tree_add_string_format(c_section_tree, hf_oran_sinr_prb,
+                                                              tvb, offset, 0, "", "PRB %3u (", prb);
+                    }
                     proto_tree *prb_tree = proto_item_add_subtree(prb_ti, ett_oran_sinr_prb);
 
                     /* Each prb starts byte-aligned */
@@ -3626,49 +3708,74 @@ static int dissect_oran_c_section(tvbuff_t *tvb, proto_tree *tree, packet_info *
         for (uint8_t ss=0; ss < srs_num_ue; ss++) {
             /* TODO: create subsection subtree */
 
-            /* Reserved-struct (3 bits) */
+            /* Reserved-struct (3 bits).  Treat as regular reserved for now. */
+            add_reserved_field(c_section_tree, pinfo, hf_oran_reserved_3bits, tvb, offset, 1);
             /* srsUeIdApIdReset (1 bit) */
+            proto_tree_add_item(c_section_tree, hf_oran_srsUeIdApIdReset, tvb, offset, 1, ENC_NA);
             /* reserved (4 bits) */
             add_reserved_field(c_section_tree, pinfo, hf_oran_reserved_last_4bits, tvb, offset, 1);
             offset += 1;
+
             /* srsNumAp (4 bits) */
-            uint8_t num_ap = tvb_get_uint8(tvb, offset) >> 4;
+            uint8_t num_ap; // = tvb_get_uint8(tvb, offset) >> 4;
+            proto_tree_add_item_ret_uint8(c_section_tree, hf_oran_srsNumAp, tvb, offset, 1, ENC_NA, &num_ap);
             /* srsTotalAp (4 bits) */
+            proto_tree_add_item(c_section_tree, hf_oran_srsTotalAp, tvb, offset, 1, ENC_NA);
             offset += 1;
-            /* srsSeqIq (2 bytes) */
+
+            /* srsSeqId (2 bytes) */
+            proto_tree_add_item(c_section_tree, hf_oran_srsSeqId, tvb, offset, 2, ENC_BIG_ENDIAN);
             offset += 2;
-            /* srsNumMultiSym (4 bits) */
-            /* srsIndexMultiSym (4 bits) */
+
+            /* srsNumMultSym (4 bits). TODO: values 0, 9, 11, 13, 15 are reserved */
+            proto_tree_add_item(c_section_tree, hf_oran_srsNumMultSym, tvb, offset, 1, ENC_NA);
+            /* srsIndexMultSym (4 bits).  TODO: values 14,15 not possible */
+            proto_tree_add_item(c_section_tree, hf_oran_srsIndexMultSym, tvb, offset, 1, ENC_NA);
             offset += 1;
-            /* srsPatMultiSym (2 bits) */
+
+            /* srsPatMultSym (2 bits) */
+            proto_tree_add_item(c_section_tree, hf_oran_srsPatMultSym, tvb, offset, 1, ENC_NA);
             /* srsCiUse (2 bits) */
+            proto_tree_add_item(c_section_tree, hf_oran_srsCiUse, tvb, offset, 1, ENC_NA);
             /* srsSeqHopType (2 bits) */
+            proto_tree_add_item(c_section_tree, hf_oran_srsSeqHopType, tvb, offset, 1, ENC_NA);
             /* srsFreqHopType (2 bits) */
+            proto_tree_add_item(c_section_tree, hf_oran_srsFreqHopType, tvb, offset, 1, ENC_NA);
             offset += 1;
+
             /* reserved (1 bit) */
             add_reserved_field(c_section_tree, pinfo, hf_oran_reserved_1bit, tvb, offset, 1);
             /* srsNumFreqHops (7 bits) */
+            proto_tree_add_item(c_section_tree, hf_oran_srsNumFreqHops, tvb, offset, 1, ENC_NA);
             offset += 1;
             /* reserved (1 bit) */
             add_reserved_field(c_section_tree, pinfo, hf_oran_reserved_1bit, tvb, offset, 1);
             /* srsFreqHopIndex (7 bits) */
+            proto_tree_add_item(c_section_tree, hf_oran_srsFreqHopIndex, tvb, offset, 1, ENC_NA);
             offset += 1;
             /* reserved (2 bits) */
             add_reserved_field(c_section_tree, pinfo, hf_oran_reserved_2bits, tvb, offset, 1);
             /* srsUsage (6 bits) */
+            proto_tree_add_item(c_section_tree, hf_oran_srsUsage, tvb, offset, 1, ENC_NA);
             offset += 1;
             /* reserved (8 bits) */
+            add_reserved_field(c_section_tree, pinfo, hf_oran_reserved_8bits, tvb, offset, 1);
             offset += 1;
+
             /* reserved (1 bit) */
             add_reserved_field(c_section_tree, pinfo, hf_oran_reserved_1bit, tvb, offset, 1);
-            /* srsPriorityRpt (5 bits) */
+            /* TODO: srsPriorityRpt (5 bits) */
+            proto_tree_add_item(c_section_tree, hf_oran_srsPriorityRpt, tvb, offset, 1, ENC_NA);
+
             /* srsStartPrbCiRpt (9 bits) */
+            proto_tree_add_item(c_section_tree, hf_oran_srsStartPrbCiRpt, tvb, offset, 2, ENC_BIG_ENDIAN);
             offset += 1;
-            /* srsStartPrbCiRpt (1 bit) */
-            offset += 1;
-            /* srsNumGrpCiRpt (8 bits) */
-            offset += 1;
+            /* srsNumGrpCiRpt (9 bits) */
+            proto_tree_add_item(c_section_tree, hf_oran_srsNumGrpCiRpt, tvb, offset, 2, ENC_BIG_ENDIAN);
+            offset += 2;
             /* srsGrpSizeCiRpt (8 bits) */
+            proto_tree_add_item(c_section_tree, hf_oran_srsGrpSizeCiRpt, tvb, offset, 1, ENC_NA);
+
             /* reserved (8 bits) */
             add_reserved_field(c_section_tree, pinfo, hf_oran_reserved_8bits, tvb, offset, 1);
             offset += 1;
@@ -3879,8 +3986,8 @@ static int dissect_oran_c_section(tvbuff_t *tvb, proto_tree *tree, packet_info *
                     bit_offset += bfwcomphdr_iq_width;
                     proto_item_append_text(bfw_ti, "I=%f ", value);
                     if (tap_bfws_info->i_count < array_length(tap_bfws_info->i)) {
-            tap_bfws_info->i[tap_bfws_info->i_count++] = value;
-        }
+                        tap_bfws_info->i[tap_bfws_info->i_count++] = value;
+                    }
 
                     /* Leave a gap between I and Q values */
                     proto_item_append_text(bfw_ti, "  ");
@@ -3902,8 +4009,8 @@ static int dissect_oran_c_section(tvbuff_t *tvb, proto_tree *tree, packet_info *
 
                     proto_item_append_text(bfw_ti, ")");
                     if (tap_bfws_info->q_count < array_length(tap_bfws_info->q)) {
-            tap_bfws_info->q[tap_bfws_info->q_count++] = value;
-        }
+                        tap_bfws_info->q[tap_bfws_info->q_count++] = value;
+                    }
 
                     proto_item_set_len(bfw_ti, (bit_offset+7)/8  - bfw_offset);
                 }
@@ -3913,6 +4020,16 @@ static int dissect_oran_c_section(tvbuff_t *tvb, proto_tree *tree, packet_info *
                 tap_bfws_info->start_prb = startPrbc;
                 tap_bfws_info->end_prb = numPrbc;
                 tap_queue_packet(oran_bfws_tap, pinfo, tap_bfws_info);
+
+                /* Check for prior definition of this beamId in this frame */
+                if (wmem_tree_contains32(defined_beamids, section_beamId)) {
+                    expert_add_info_format(pinfo, extension_tree, &ei_oran_beamid_bfws_redefined,
+                                           "Have previously defined BFWs for beamId %u in this frame",
+                                           section_beamId);
+                }
+                else {
+                    wmem_tree_insert32(defined_beamids, section_beamId, NULL);
+                }
 
                 /* Need to round to next byte */
                 offset = (bit_offset+7)/8;
@@ -4617,6 +4734,7 @@ static int dissect_oran_c_section(tvbuff_t *tvb, proto_tree *tree, packet_info *
                                                     &ext11_settings.bundles[b],
                                                     symbol_count,
                                                     (link_planes_together && data_section) ? &data_section->details[index_to_use] : NULL,
+                                                    defined_beamids,
                                                     tap_info);
                         if (!offset) {
                             break;
@@ -6430,6 +6548,8 @@ static int dissect_oran_c_section(tvbuff_t *tvb, proto_tree *tree, packet_info *
         } while (mf);
     }
 
+    tap_info->num_prbs = numPrbc;
+
     /* Set extent of overall section */
     proto_item_set_len(sectionHeading, offset);
 
@@ -6782,6 +6902,9 @@ static int dissect_oran_c(tvbuff_t *tvb, packet_info *pinfo,
 
     tap_info->userplane = false;
 
+    /* BeamIds with defined BFWs seen in this frame */
+    wmem_tree_t *defined_beamids = wmem_tree_new(wmem_epan_scope());
+
     /* Create display subtree for the protocol */
     proto_item *protocol_item = proto_tree_add_item(tree, proto_oran, tvb, 0, -1, ENC_NA);
     proto_item_append_text(protocol_item, "-C");
@@ -6996,6 +7119,7 @@ static int dissect_oran_c(tvbuff_t *tvb, packet_info *pinfo,
     uint32_t number_of_acks = 0, number_of_nacks = 0;
 
     uint32_t num_sinr_per_prb = 0;
+    bool sinr_one_per_section = false;
 
     switch (sectionType) {
         case SEC_C_UNUSED_RB:   /* Section Type 0 */
@@ -7164,7 +7288,10 @@ static int dissect_oran_c(tvbuff_t *tvb, packet_info *pinfo,
                     num_sinr_per_prb = 6; break;
                 case 5:
                     num_sinr_per_prb = 12; break;
-
+                case 6:
+                    sinr_one_per_section = true;
+                    num_sinr_per_prb = 1;
+                    break;
                 default:
                     proto_item_append_text(nspp_ti, " (invalid)");
                     expert_add_info_format(pinfo, nspp_ti, &ei_oran_num_sinr_per_prb_unknown,
@@ -7788,6 +7915,7 @@ static int dissect_oran_c(tvbuff_t *tvb, packet_info *pinfo,
     }
 
 
+    /*************************************************************/
     /* Dissect each C section */
     for (uint32_t i = 0; i < nSections; ++i) {
         tvbuff_t *section_tvb = tvb_new_subset_remaining(tvb, offset);
@@ -7795,8 +7923,10 @@ static int dissect_oran_c(tvbuff_t *tvb, packet_info *pinfo,
                                          protocol_item,
                                          subframeId, frameId, slotId, startSymbolId,
                                          bit_width, ci_comp_method, ci_comp_opt,
-                                         num_sinr_per_prb);
+                                         num_sinr_per_prb, sinr_one_per_section, defined_beamids);
     }
+
+    wmem_tree_destroy(defined_beamids, false, false);
 
     /* Expert error if we are short of tvb by > 3 bytes */
     if ((tvb_reported_length(tvb) > 60) && (tvb_reported_length_remaining(tvb, offset) > 3)) {
@@ -7810,7 +7940,7 @@ static int dissect_oran_c(tvbuff_t *tvb, packet_info *pinfo,
         wmem_list_frame_t *list_frame;
 
         /* Some frames may answer > 1 section, so fashion a set using wmem_tree.. */
-        wmem_tree_t *frames_set = wmem_tree_new(NULL);
+        wmem_tree_t *frames_set = wmem_tree_new(wmem_epan_scope());
 
         unsigned first_gap = 0;
         unsigned first_symbol = 0;
@@ -7890,14 +8020,20 @@ static int dissect_oran_u_re(tvbuff_t *tvb, proto_tree *tree,
     float i_value = decompress_value(i_bits, comp_meth, sample_bit_width, exponent, mod_compr_params, re);
     unsigned sample_len_in_bytes = ((samples_offset%8)+sample_bit_width+7)/8;
     proto_item *i_ti = proto_tree_add_float(tree, hf_oran_iSample, tvb, samples_offset/8, sample_len_in_bytes, i_value);
-    proto_item_set_text(i_ti, "iSample: % 0.7f  0x%04x (RE-%2u in the PRB)", i_value, i_bits, sample_number);
+    if (tree) {
+        /* Expensive,  so avoid on first pass */
+        proto_item_set_text(i_ti, "iSample: % 0.7f  0x%04x (RE-%2u in the PRB)", i_value, i_bits, sample_number);
+    }
     samples_offset += sample_bit_width;
     /* Q */
     unsigned q_bits = tvb_get_bits32(tvb, samples_offset, sample_bit_width, ENC_BIG_ENDIAN);
     float q_value = decompress_value(q_bits, comp_meth, sample_bit_width, exponent, mod_compr_params, re);
     sample_len_in_bytes = ((samples_offset%8)+sample_bit_width+7)/8;
     proto_item *q_ti = proto_tree_add_float(tree, hf_oran_qSample, tvb, samples_offset/8, sample_len_in_bytes, q_value);
-    proto_item_set_text(q_ti, "qSample: % 0.7f  0x%04x (RE-%2u in the PRB)", q_value, q_bits, sample_number);
+    if (tree) {
+        /* Expensive,  so avoid on first pass */
+        proto_item_set_text(q_ti, "qSample: % 0.7f  0x%04x (RE-%2u in the PRB)", q_value, q_bits, sample_number);
+    }
     samples_offset += sample_bit_width;
     *re_power = i_value*i_value + q_value*q_value;
     /* Update RE stats */
@@ -8437,6 +8573,7 @@ static int dissect_oran_u_section(tvbuff_t *tvb, packet_info *pinfo, unsigned of
     section_mod_compr_config_t* mod_compr_config = get_mod_compr_section_to_read(cplane_state, sectionId);
 
     /* Add each PRB */
+    unsigned packed_samples_offset = offset * 8;
     for (unsigned i = 0; i < numPrbu; i++) {
         /* Create subtree */
         proto_item *prbHeading = proto_tree_add_string_format(section_tree, hf_oran_samples_prb,
@@ -8489,7 +8626,18 @@ static int dissect_oran_u_section(tvbuff_t *tvb, packet_info *pinfo, unsigned of
 
         /* N.B. bytes for samples need to be padded out to next byte
            (certainly where there aren't 12 REs in PRB..) */
-        unsigned nBytesForSamples = ((*sample_bit_width_ptr) * res_per_prb * 2 + 7) / 8;
+        unsigned sample_bits = (*sample_bit_width_ptr) * res_per_prb * 2;
+        unsigned nBytesForSamples;
+        unsigned packed_prb_start = packed_samples_offset;
+        if (compression == MOD_COMPR_AND_SELECTIVE_RE_WITH_MASKS) {
+            /* Masks in the section header: this method packs across PRBs and
+               adds padding only after the final PRB in the section. */
+            nBytesForSamples = 0;
+            packed_samples_offset += sample_bits;
+        }
+        else {
+            nBytesForSamples = (sample_bits + 7) / 8;
+        }
         *nBytesPerPrbPtr = nBytesForSamples + udcompparam_len;
 
         proto_tree_add_item(rb_tree, hf_oran_iq_user_data, tvb, offset, nBytesForSamples, ENC_NA);
@@ -8508,7 +8656,8 @@ static int dissect_oran_u_section(tvbuff_t *tvb, packet_info *pinfo, unsigned of
         /* Optionally trying to show I/Q RE values */
         if (pref_showIQSampleValues) {
             /* Individual values */
-            unsigned samples_offset = offset*8;
+            unsigned samples_offset = (compression == MOD_COMPR_AND_SELECTIVE_RE_WITH_MASKS) ?
+                packed_prb_start : offset*8;
             unsigned samples_start = offset;
             unsigned samples = 0;
 
@@ -8583,10 +8732,18 @@ static int dissect_oran_u_section(tvbuff_t *tvb, packet_info *pinfo, unsigned of
 
 
         /* Advance past samples */
-        offset += nBytesForSamples;
+        if (compression != MOD_COMPR_AND_SELECTIVE_RE_WITH_MASKS) {
+            offset += nBytesForSamples;
+        }
 
         /* Set end of prb subtree */
         proto_item_set_end(prbHeading, tvb, offset);
+    }
+
+    if (compression == MOD_COMPR_AND_SELECTIVE_RE_WITH_MASKS) {
+        /* No padding between PRBs; align the completed section once, after
+           all packed IQ samples. */
+        offset = (packed_samples_offset + 7) / 8;
     }
 
     /* Set extent of section */
@@ -9385,7 +9542,7 @@ proto_register_oran(void)
         /* Section 7.5.3.11 */
         { &hf_oran_freqOffset,
           { "Frequency Offset", "oran_fh_cus.freqOffset",
-            FT_UINT24, BASE_DEC,
+            FT_INT24, BASE_DEC,
             NULL, 0x0,
             "with respect to the carrier center frequency before additional filtering", HFILL}
         },
@@ -12150,7 +12307,125 @@ proto_register_oran(void)
             NULL, 0x3f,
             NULL, HFILL}
         },
-
+        /* 7.5.3.86 */
+        { &hf_oran_srsUeIdApIdReset,
+          { "srsUeIdApIdReset", "oran_fh_cus.srsUeIdApIdReset",
+            FT_BOOLEAN, 8,
+            NULL, 0x01,
+            "UE index value reset", HFILL}
+        },
+        /* 7.5.3.87 */
+        { &hf_oran_srsNumAp,
+          { "srsNumAp", "oran_fh_cus.srsNumAp",
+            FT_UINT8, BASE_DEC,
+            NULL, 0xf0,
+            "number of sounded SRS antenna ports for the UE", HFILL}
+        },
+        /* 7.5.3.88 */
+        { &hf_oran_srsTotalAp,
+          { "srsTotalAp", "oran_fh_cus.srsTotalAp",
+            FT_UINT8, BASE_DEC,
+            NULL, 0x0f,
+            "total number of SRS antenna ports for the UE", HFILL}
+        },
+        /* 7.5.3.89 */
+        { &hf_oran_srsSeqId,
+          { "srsSeqId", "oran_fh_cus.srsSeqId",
+            FT_UINT16, BASE_DEC,
+            NULL, 0x0,
+            NULL, HFILL}
+        },
+        /* 7.5.3.90 */
+        { &hf_oran_srsNumMultSym,
+          { "srsNumMultSym", "oran_fh_cus.srsNumMultSym",
+            FT_UINT8, BASE_DEC,
+            NULL, 0xf0,
+            "number of symbols within the UE's multi-symbol SRS transmission", HFILL}
+        },
+        /* 7.5.3.91 */
+        { &hf_oran_srsIndexMultSym,
+          { "srsIndexMultSym", "oran_fh_cus.srsIndexMultSym",
+            FT_UINT8, BASE_DEC,
+            NULL, 0x0f,
+            "symbol number index of the UE's multi-symbol SRS transmission", HFILL}
+        },
+        /* 7.5.3.92 */
+        { &hf_oran_srsPatMultSym,
+          { "srsPatMultSym", "oran_fh_cus.srsPatMultSym",
+            FT_UINT8, BASE_DEC,
+            VALS(srs_pat_mult_sym_vals), 0xc0,
+            "symbol pattern of the UE's multi-symbol SRS transmission", HFILL}
+        },
+        /* 7.5.3.93 */
+        { &hf_oran_srsCiUse,
+          { "srsCiUse", "oran_fh_cus.srsCiUse",
+            FT_UINT8, BASE_DEC,
+            VALS(srs_csi_use_vals), 0x30,
+            "use Channel Information for SRS beamforming command", HFILL}
+        },
+        /* 7.5.3.94 */
+        { &hf_oran_srsSeqHopType,
+          { "srsSeqHopType", "oran_fh_cus.srsSeqHopType",
+            FT_UINT8, BASE_DEC,
+            VALS(srs_seq_hop_type_vals), 0x0c,
+            NULL, HFILL}
+        },
+        /* 7.5.3.95 */
+        { &hf_oran_srsFreqHopType,
+          { "srsFreqHopType", "oran_fh_cus.srsFreqHopType",
+            FT_UINT8, BASE_DEC,
+            VALS(srs_freq_hop_type_vals), 0x03,
+            NULL, HFILL}
+        },
+        /* 7.5.3.96 */
+        { &hf_oran_srsNumFreqHops,
+          { "srsNumFreqHops", "oran_fh_cus.srsNumFreqHops",
+            FT_UINT8, BASE_DEC,
+            NULL, 0x7f,
+            NULL, HFILL}
+        },
+        /* 7.5.3.97 */
+        { &hf_oran_srsFreqHopIndex,
+          { "srsFreqHopIndex", "oran_fh_cus.srsFreqHopIndex",
+            FT_UINT8, BASE_DEC,
+            NULL, 0x7f,
+            NULL, HFILL}
+        },
+        /* 7.5.3.98 */
+        { &hf_oran_srsUsage,
+          { "srsUsage", "oran_fh_cus.srsUsage",
+            FT_UINT8, BASE_DEC,
+            NULL, 0x3f,
+            NULL, HFILL}
+        },
+        /* 7.5.3.99 */
+        { &hf_oran_srsPriorityRpt,
+          { "srsPriorityRpt", "oran_fh_cus.srsPriorityRpt",
+            FT_UINT8, BASE_DEC,
+            NULL, 0x7c,
+            NULL, HFILL}
+        },
+        /* 7.5.3.100 */
+        { &hf_oran_srsStartPrbCiRpt,
+          { "srsStartPrbCiRpt", "oran_fh_cus.srsStartPrbCiRpt",
+            FT_UINT16, BASE_DEC,
+            NULL, 0x03fe,
+            NULL, HFILL}
+        },
+        /* 7.5.3.101 */
+        { &hf_oran_srsNumGrpCiRpt,
+          { "srsNumGrpCiRpt", "oran_fh_cus.srsNumGrpCiRpt",
+            FT_UINT16, BASE_DEC,
+            NULL, 0x01ff,
+            NULL, HFILL}
+        },
+        /* 7.5.3.102 */
+        { &hf_oran_srsGrpSizeCiRpt,
+          { "srsGrpSizeCiRpt", "oran_fh_cus.srsGrpSizeCiRpt",
+            FT_UINT8, BASE_DEC,
+            NULL, 0x0,
+            NULL, HFILL}
+        },
 
         { &hf_oran_c_section_common,
           { "Common Section", "oran_fh_cus.c-plane.section.common",
@@ -12414,7 +12689,9 @@ proto_register_oran(void)
         { &ei_oran_se5_re_mask_bits_not_covered, { "oran_fh_cus.se5_re_mask_bits_not_covered", PI_MALFORMED, PI_WARN, "section reMask bits not covered by SE5 sets", EXPFILL }},
         { &ei_oran_se5_re_mask_bit_repeated, { "oran_fh_cus.se5_re_mask_bits_repeated", PI_MALFORMED, PI_WARN, "SE5 sets repeat bits", EXPFILL }},
         { &ei_oran_se5_re_mask_bit_not_in_re_mask, { "oran_fh_cus.se5_re_mask_bit_not_in_re_mask", PI_MALFORMED, PI_WARN, "SE5 set has bit not in section reMask", EXPFILL }},
-        { &ei_oran_se5_re_zero_re_mask, { "oran_fh_cus.se5_re_mask_zero", PI_MALFORMED, PI_WARN, "SE5 set has zero reMask", EXPFILL }}
+        { &ei_oran_se5_re_zero_re_mask, { "oran_fh_cus.se5_re_mask_zero", PI_MALFORMED, PI_WARN, "SE5 set has zero reMask", EXPFILL }},
+        /* TODO: if compare weights (e.g. through hashing), could distinguish between reconfiguring with identical (warn) or different (error)) BFWs? */
+        { &ei_oran_beamid_bfws_redefined, { "oran_fh_cus.beamid_bfws_redefined", PI_MALFORMED, PI_WARN, "BeamId redefined in same frame", EXPFILL }}
     };
 
 

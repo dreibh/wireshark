@@ -2377,7 +2377,7 @@ dissect_usb_device_descriptor(packet_info *pinfo, proto_tree *parent_tree,
     /* idProduct */
     product_id = tvb_get_letohs(tvb, offset);
     urb->conv->deviceProduct = product_id;
-    product = (uint16_t)vendor_id << 16 | product_id;
+    product = (uint32_t)(uint16_t)vendor_id << 16 | product_id;
 
     proto_tree_add_uint_format_value(tree, hf_usb_idProduct, tvb, offset, 2, product_id, "%s (0x%04x)",
                                      val_to_str_ext_const(product, &ext_usb_products_vals, "Unknown"),
@@ -4194,7 +4194,7 @@ try_dissect_next_protocol(proto_tree *tree, tvbuff_t *next_tvb, packet_info *pin
     if (device_product_data && device_product_data->bus_id == urb->bus_id &&
             device_product_data->device_address == urb->device_address) {
                 ret = dissector_try_uint_with_data(product_to_dissector,
-                        (uint32_t)(device_product_data->vendor<<16 | device_product_data->product),
+                        (uint32_t)device_product_data->vendor<<16 | device_product_data->product,
                         next_tvb, pinfo, tree, true, urb);
                 if (ret)
                     return ret;

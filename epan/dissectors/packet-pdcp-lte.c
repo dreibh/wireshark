@@ -608,7 +608,7 @@ static unsigned pdcp_result_hash_func(const void *v)
     /* TODO: This is a bit random.  */
     return val1->frameNumber + (val1->channelId<<7) +
                                (val1->plane<<12) +
-                               (val1->SN<<14) +
+                               ((uint32_t)val1->SN<<14) +
                                (val1->direction<<6);
 }
 

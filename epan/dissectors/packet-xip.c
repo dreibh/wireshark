@@ -168,9 +168,9 @@ struct xia_addr {
 #define XIA_EMPTY_EDGE		0x7f
 #define XIA_ENTRY_NODE_INDEX	0x7e
 
-#define XIA_EMPTY_EDGES (XIA_EMPTY_EDGE << 24 | XIA_EMPTY_EDGE << 16 |\
+#define XIA_EMPTY_EDGES ((uint32_t)XIA_EMPTY_EDGE << 24 | XIA_EMPTY_EDGE << 16 |\
 			 XIA_EMPTY_EDGE <<  8 | XIA_EMPTY_EDGE)
-#define XIA_CHOSEN_EDGES (XIA_CHOSEN_EDGE << 24 | XIA_CHOSEN_EDGE << 16 |\
+#define XIA_CHOSEN_EDGES ((uint32_t)XIA_CHOSEN_EDGE << 24 | XIA_CHOSEN_EDGE << 16 |\
 			 XIA_CHOSEN_EDGE <<  8 | XIA_CHOSEN_EDGE)
 
 static inline int

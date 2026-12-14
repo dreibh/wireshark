@@ -742,7 +742,7 @@ float_ieee_11073_val_from_literal(fvalue_t *fv, const char *s, bool allow_partia
     if (exponent < -128)
         return false;
 
-    fv->value.float_ieee_11073 = ((exponent & 0xFF) << 24) | mantissa;
+    fv->value.float_ieee_11073 = ((uint32_t)(exponent & 0xFF) << 24) | mantissa;
 
     return true;
 }
@@ -941,7 +941,7 @@ static uint32_t float_to_normal_form(uint32_t value)
         exponent += 1;
     }
 
-    return (exponent << 24) | (mantissa_sign << 23) | mantissa;
+    return ((uint32_t)(uint8_t)exponent << 24) | (mantissa_sign << 23) | mantissa;
 }
 
 static bool

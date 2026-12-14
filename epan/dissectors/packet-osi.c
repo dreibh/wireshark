@@ -169,7 +169,7 @@ osi_check_and_get_checksum( tvbuff_t *tvb, int offset, unsigned len, int offset_
   if (x == 0) x = 0xFF;
   if (y == 0) y = 0x01;
 
-  *result = ( x << 8 ) | ( y & 0xFF );
+  *result = ( (unsigned)x << 8 ) | ( y & 0xFF );
   return true;
 }
 

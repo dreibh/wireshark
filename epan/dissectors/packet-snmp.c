@@ -1150,7 +1150,7 @@ indexing_done:
 						val=-1;
 					}
 					for(i=0;i<value_len;i++) {
-						val=(val<<8)|tvb_get_uint8(tvb, int_val_offset);
+						val=(int64_t)((uint64_t)val<<8)|tvb_get_uint8(tvb, int_val_offset);
 						int_val_offset++;
 					}
 				}
