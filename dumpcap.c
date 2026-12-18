@@ -136,6 +136,10 @@ static bool signal_pipe_check_running(void);
 static int sync_pipe_fd = 2;
 
 #if defined (ENABLE_ASAN) || defined (ENABLE_LSAN)
+#ifdef HAVE_LIBCAP
+static bool have_ptrace_capability(cap_flag_t set);
+#endif
+
 /* This has public visibility so that if compiled with shared libasan (the
  * gcc default) function interposition occurs.
  */
@@ -181,18 +185,23 @@ __lsan_is_turned_off(void)
      * variables. However, complicating things, changing the dumpable attribute
      * to 0 or 2 changes the ownership of files in /proc/[pid] (including
      * /proc/self ) to root:root, in particular /proc/[pid]/environ, and so
-     * ASAN_OPTIONS=detect_leaks=0 has no effect. (Unless the process has
-     * CAP_SYS_PTRACE, which allows tracing of any process, but that's also
-     * a security risk and we'll have dropped that with other privileges.)
+     * ASAN_OPTIONS=detect_leaks=0 has no effect.
      *
      * So if prctl(PR_GET_DUMPABLE) returns 2, we know that the process will
      * die with a fatal error if it attempts to run LSan, so don't.
+     *
+     * The exception is a process that has CAP_SYS_PTRACE, which allows
+     * tracing of any process, so LSan works. We drop that capability with
+     * the other privileges unless we are recording process information,
+     * when we keep it if we have it. (Even then the environment variables
+     * have no effect; the capability doesn't make /proc/[pid]/environ
+     * readable.)
      *
      * See proc(5), prctl(2), ptrace(2), and
      * https://github.com/google/sanitizers/issues/1306
      * https://github.com/llvm/llvm-project/issues/55944
      */
-    if (prctl(PR_GET_DUMPABLE) == 2) {
+    if (prctl(PR_GET_DUMPABLE) == 2 && !have_ptrace_capability(CAP_EFFECTIVE)) {
         ws_debug("Not running LeakSanitizer because /proc/sys/fs/suid_dumpable is 2");
         return 1;
     }
@@ -678,19 +687,20 @@ print_caps(const char *pfx) {
 }
 
 /*
- * Whether CAP_SYS_PTRACE is in our permitted set.  Recording process
- * information uses it to find out which processes, other than the user's
- * own, have which sockets open.
+ * Whether CAP_SYS_PTRACE is in the given set of our capabilities, the
+ * permitted or the effective one.  Recording process information uses
+ * it to find out which processes, other than the user's own, have which
+ * sockets open.
  */
 static bool
-have_ptrace_capability(void)
+have_ptrace_capability(cap_flag_t set)
 {
     cap_t caps = cap_get_proc();
     cap_flag_value_t value = CAP_CLEAR;
 
     if (caps == NULL)
         return false;
-    cap_get_flag(caps, CAP_SYS_PTRACE, CAP_PERMITTED, &value);
+    cap_get_flag(caps, CAP_SYS_PTRACE, set, &value);
     cap_free(caps);
     return value == CAP_SET;
 }
@@ -702,7 +712,7 @@ relinquish_all_capabilities(void)
     /* Allowed whether or not process has any privileges.              */
     cap_t caps = cap_init();    /* all capabilities initialized to off */
     print_caps("Pre-clear");
-    if (global_capture_opts.process_info != PROCESS_INFO_NONE && have_ptrace_capability()) {
+    if (global_capture_opts.process_info != PROCESS_INFO_NONE && have_ptrace_capability(CAP_PERMITTED)) {
         /*
          * Keep CAP_SYS_PTRACE, and only that, while we record process
          * information: without it we can only see the sockets of the
@@ -5080,12 +5090,19 @@ capture_loop_write_packet_cb(uint8_t *pcap_src_p, const struct pcap_pkthdr *phdr
             unsigned num_process_ids = 0;
 
             successful = true;
+            uint32_t pack_flags = 0;
+
             if (global_ld.process_info != NULL) {
+                uint32_t direction;
+
                 /* Describe each process the packet belongs to, once per file, before the packet. */
                 g_ptr_array_set_size(global_ld.packet_processes, 0);
                 g_array_set_size(global_ld.packet_process_ids, 0);
                 capture_process_info_lookup(global_ld.process_info, pcap_src->linktype,
-                                            pd, phdr->caplen, global_ld.packet_processes);
+                                            pd, phdr->caplen, global_ld.packet_processes,
+                                            &direction);
+                /* Which end of the packet is on this host is known, so record it. */
+                pack_flags = direction << PACK_FLAGS_DIRECTION_SHIFT;
                 for (unsigned i = 0; i < global_ld.packet_processes->len && successful; i++) {
                     const ws_process_info_t *process =
                         (const ws_process_info_t *)g_ptr_array_index(global_ld.packet_processes, i);
@@ -5106,7 +5123,7 @@ capture_loop_write_packet_cb(uint8_t *pcap_src_p, const struct pcap_pkthdr *phdr
                                                                 phdr->caplen, phdr->len,
                                                                 pcap_src->idb_id,
                                                                 ts_mul,
-                                                                pd, 0,
+                                                                pd, pack_flags,
                                                                 process_ids, num_process_ids,
                                                                 &global_ld.bytes_written, &err);
             }

@@ -5183,7 +5183,7 @@ static int hf_ieee80211_ff_max_toa_err;
 static int hf_ieee80211_ff_capture;
 static int hf_ieee80211_ff_cf_ess;
 static int hf_ieee80211_ff_cf_ibss;
-static int hf_ieee80211_ff_cf_reserved1;
+static int hf_ieee80211_ff_cf_enhanced_critical_update_flag;
 static int hf_ieee80211_ff_cf_reserved2;
 static int hf_ieee80211_ff_cf_privacy;
 static int hf_ieee80211_ff_cf_preamble;
@@ -5420,7 +5420,7 @@ static int hf_ieee80211_rnr_transmitted_bssid;
 static int hf_ieee80211_rnr_ess_with_colocated_ap;
 static int hf_ieee80211_rnr_unsolicited_probe_responses;
 static int hf_ieee80211_rnr_same_colocated_ap;
-static int hf_ieee80211_rnr_same_reserved;
+static int hf_ieee80211_rnr_same_smd;
 static int hf_ieee80211_rnr_20mhz_psd_subfield;
 static int hf_ieee80211_rnr_reserved_data;
 static int hf_ieee80211_rnr_mld_params;
@@ -5430,6 +5430,10 @@ static int hf_ieee80211_rnr_mld_bss_params_change_count;
 static int hf_ieee80211_rnr_mld_all_updates_included;
 static int hf_ieee80211_rnr_mld_disabled_link_indication;
 static int hf_ieee80211_rnr_mld_reserved;
+static int hf_ieee80211_rnr_enhan_crit_update;
+static int hf_ieee80211_rnr_enhan_crit_update_change_count;
+static int hf_ieee80211_rnr_enhan_crit_update_type;
+static int hf_ieee80211_rnr_enhan_crit_update_all_included;
 
 static int hf_ieee80211_ampduparam;
 static int hf_ieee80211_ampduparam_vs;
@@ -8333,14 +8337,27 @@ static int hf_ieee80211_tag_rsnx_extended_s1g_action_protection;
 static int hf_ieee80211_tag_rsnx_spp_amsdu_capable;
 static int hf_ieee80211_tag_rsnx_urnm_mfpr;
 /* octet 3 */
+static int hf_ieee80211_tag_rsnx_device_id_active; /* bit 16 */
+static int hf_ieee80211_tag_rsnx_irm_active; /* bit 17 */
 static int hf_ieee80211_tag_rsnx_kek_in_pasn; /* bit 18 */
+static int hf_ieee80211_tag_rsnx_reserved_b19_b23; /* bits 19 to 23 */
 /* octet 4 */
-static int hf_ieee80211_tag_rsnx_assoc_encryption; /* bit 27 */
-static int hf_ieee80211_tag_rsnx_8021x_auth; /* bit 28 */
-static int hf_ieee80211_tag_rsnx_pmksa_privacy; /* bit 29 */
+static int hf_ieee80211_tag_rsnx_epp_robust_tb_tx;
+static int hf_ieee80211_tag_rsnx_epp_robust_rx;
+static int hf_ieee80211_tag_rsnx_epp_capa_oper_params;
+static int hf_ieee80211_tag_rsnx_assoc_encryption;
+static int hf_ieee80211_tag_rsnx_8021x_auth;
+static int hf_ieee80211_tag_rsnx_pmksa_privacy;
+static int hf_ieee80211_tag_rsnx_group_epp_epoch;
+static int hf_ieee80211_tag_rsnx_ds_mac_address;
 /* octet 5 */
+static int hf_ieee80211_tag_rsnx_epp_robust_non_tb_tx; /* bit 32 */
+static int hf_ieee80211_tag_rsnx_cip; /* bit 33 */
 static int hf_ieee80211_tag_rsnx_sae_passwd_id_change; /* bit 34 */
+static int hf_ieee80211_tag_rsnx_cip_ranging_sensing; /* bit 35 */
 static int hf_ieee80211_tag_rsnx_unauth_eppke; /* bit 36 */
+static int hf_ieee80211_tag_rsnx_smd; /* bit 37 */
+static int hf_ieee80211_tag_rsnx_reserved_b38_b39; /* bits 38 and 39 */
 static int hf_ieee80211_tag_rsnx_reserved;
 
 static int hf_ieee80211_wfa_rsn_selection;
@@ -8971,6 +8988,7 @@ static int ett_neighbor_ap_info;
 static int ett_tbtt_infos;
 static int ett_rnr_bss_params_tree;
 static int ett_rnr_mld_params_tree;
+static int ett_rnr_enhan_crit_update_tree;
 
 static int ett_ff_fils_req_params;
 static int ett_ff_fils_req_params_fils_criteria;
@@ -9445,6 +9463,14 @@ allocation_duration_base_custom(char *result, uint32_t allocation_duration)
   snprintf(result, ITEM_LABEL_LENGTH, "%f [Seconds]", (temp_double / 1000000));
 }
 
+/* For 40 to 64 bit fields, whose formatters take a uint64_t. The masks
+ * of the fields that use this keep the value within 32 bits. */
+static void
+allocation_duration_base_custom_64(char *result, uint64_t value)
+{
+  allocation_duration_base_custom(result, (uint32_t)value);
+}
+
 static void
 extra_one_base_custom(char *result, uint32_t value)
 {
@@ -9458,8 +9484,9 @@ extra_one_mul_two_base_custom(char *result, uint32_t value)
 }
 
 static void
-rcpi_and_power_level_custom(char *result, uint8_t value)
+rcpi_and_power_level_custom(char *result, uint32_t raw_value)
 {
+  uint8_t value = (uint8_t)raw_value;
   /* 802.11-2016 section 9.4.2.38
      RCPI = |2 x (P + 110)| in steps of 0.5 dB */
 
@@ -9481,16 +9508,40 @@ sts_custom(char *result, uint32_t value)
   snprintf(result, ITEM_LABEL_LENGTH, "%u STS", value + 1);
 }
 
+/* For 40 to 64 bit fields, whose formatters take a uint64_t. The masks
+ * of the fields that use this keep the value within 32 bits. */
+static void
+sts_custom_64(char *result, uint64_t value)
+{
+  sts_custom(result, (uint32_t)value);
+}
+
 static void
 rep_custom(char *result, uint32_t value)
 {
   snprintf(result, ITEM_LABEL_LENGTH, "%u repetition%s (%u)", value + 1, plurality(value + 1, "", "s"), value);
 }
 
+/* For 40 to 64 bit fields, whose formatters take a uint64_t. The masks
+ * of the fields that use this keep the value within 32 bits. */
+static void
+rep_custom_64(char *result, uint64_t value)
+{
+  rep_custom(result, (uint32_t)value);
+}
+
 static void
 hundred_us_base_custom(char *result, uint32_t value)
 {
   snprintf(result, ITEM_LABEL_LENGTH, "%0.1f ms (%u)", ((double)value * 100 / 1000), value);
+}
+
+/* For 40 to 64 bit fields, whose formatters take a uint64_t. The masks
+ * of the fields that use this keep the value within 32 bits. */
+static void
+hundred_us_base_custom_64(char *result, uint64_t value)
+{
+  hundred_us_base_custom(result, (uint32_t)value);
 }
 
 static void
@@ -9501,14 +9552,23 @@ partial_tsf_custom(char *result, uint32_t value)
              unit_name_string_get_value(shifted, &units_microseconds), value);
 }
 
+/* For 40 to 64 bit fields, whose formatters take a uint64_t. The masks
+ * of the fields that use this keep the value within 32 bits. */
+static void
+partial_tsf_custom_64(char *result, uint64_t value)
+{
+  partial_tsf_custom(result, (uint32_t)value);
+}
+
 /*
  * We use this is displaying the ru allocation region.
  */
 static uint8_t global_he_trigger_bw;
 
 static void
-he_ru_allocation_base_custom(char *result, uint32_t ru_allocation)
+he_ru_allocation_base_custom(char *result, uint64_t raw_value)
 {
+  uint32_t ru_allocation = (uint32_t)raw_value;
   uint32_t tones = 0;
 
   switch (global_he_trigger_bw) {
@@ -9597,8 +9657,9 @@ he_ru_allocation_base_custom(char *result, uint32_t ru_allocation)
 }
 
 static void
-eht_ru_allocation_base_custom(char *result, uint32_t ru_allocation)
+eht_ru_allocation_base_custom(char *result, uint64_t raw_value)
 {
+  uint32_t ru_allocation = (uint32_t)raw_value;
   char *ru_str;
 
   /* TODO: check with PS160, B0 of RU allocation, BW */
@@ -12359,7 +12420,7 @@ add_ff_cap_info(proto_tree *tree, tvbuff_t *tvb, packet_info *pinfo _U_, int off
   static int * const ieee80211_cap_info_fields[] = {
     &hf_ieee80211_ff_cf_ess,
     &hf_ieee80211_ff_cf_ibss,
-    &hf_ieee80211_ff_cf_reserved1,
+    &hf_ieee80211_ff_cf_enhanced_critical_update_flag,
     &hf_ieee80211_ff_cf_reserved2,
     &hf_ieee80211_ff_cf_privacy,
     &hf_ieee80211_ff_cf_preamble,
@@ -16625,8 +16686,9 @@ static int * const s1g_sector_id_index_headers[] = {
 };
 
 static void
-s1g_sector_id_index_snr_custom(char *result, uint16_t snr)
+s1g_sector_id_index_snr_custom(char *result, uint32_t raw_value)
 {
+  uint16_t snr = (uint16_t)raw_value;
   switch (snr) {
   case 0:
     snprintf(result, ITEM_LABEL_LENGTH, "%s", "Less than or equal to -3dB");
@@ -19703,8 +19765,9 @@ rsn_gmcs_base_custom(char *result, uint32_t gmcs)
 }
 
 static void
-rsni_base_custom(char *result, uint8_t rsni)
+rsni_base_custom(char *result, uint32_t raw_value)
 {
+  uint8_t rsni = (uint8_t)raw_value;
   double temp_double;
 
   if (rsni < 255) {
@@ -19715,8 +19778,9 @@ rsni_base_custom(char *result, uint8_t rsni)
 }
 
 static void
-vht_tpe_custom(char *result, uint8_t txpwr)
+vht_tpe_custom(char *result, uint32_t raw_value)
 {
+  uint8_t txpwr = (uint8_t)raw_value;
   int8_t txpwr_db;
 
   txpwr_db = (int8_t)(txpwr);
@@ -19724,8 +19788,9 @@ vht_tpe_custom(char *result, uint8_t txpwr)
 }
 
 static void
-tpe_psd_custom(char *result, uint8_t txpwr)
+tpe_psd_custom(char *result, uint32_t raw_value)
 {
+  uint8_t txpwr = (uint8_t)raw_value;
   int8_t txpwr_db;
 
   txpwr_db = (int8_t)(txpwr);
@@ -19739,8 +19804,9 @@ tpe_psd_custom(char *result, uint8_t txpwr)
 }
 
 static void
-channel_number_custom(char *result, uint8_t channel_number)
+channel_number_custom(char *result, uint32_t raw_value)
 {
+  uint8_t channel_number = (uint8_t)raw_value;
   switch(channel_number){
     case 0:
       snprintf(result, ITEM_LABEL_LENGTH, "%u (iterative measurements on all supported channels in the specified Operating Class)", channel_number);
@@ -24920,7 +24986,8 @@ static const range_string tbtt_info_length[] = {
   { 13, 13, "Neighbor AP TBTT Offset subfield, the BSSID subfield, the Short SSID subfield, the BSS Parameters subfield and the 20 MHz PSD subfield" },
   { 14, 15, "Reserved" },
   { 16, 16, "Neighbor AP TBTT Offset subfield, the BSSID subfield, the Short SSID subfield, the BSS Parameters subfield, the 20 MHz PSD subfield and the MLD Parameters subfield" },
-  { 17, 255, "First 16 octets contain Neighbor AP TBTT Offset, the BSSID, the Short SSID, the BSS Parameters, the 20 MHz PSD and the MLD Parameters subfield. The remaining octets are reserved"},
+  { 17, 17, "Neighbor AP TBTT Offset subfield, the BSSID subfield, the Short SSID subfield, the BSS Parameters subfield, the 20 MHz PSD subfield, the MLD Parameters subfield and the Enhanced Critical Updates Information subfield" },
+  { 18, 255, "First 17 octets contain Neighbor AP TBTT Offset, the BSSID, the Short SSID, the BSS Parameters, the 20 MHz PSD, the MLD Parameters and the Enhanced Critical Updates Information subfield. The remaining octets are reserved"},
   { 0, 0, NULL }
 };
 
@@ -24932,7 +24999,7 @@ static int * const bss_params_headers[] = {
   &hf_ieee80211_rnr_ess_with_colocated_ap,
   &hf_ieee80211_rnr_unsolicited_probe_responses,
   &hf_ieee80211_rnr_same_colocated_ap,
-  &hf_ieee80211_rnr_same_reserved,
+  &hf_ieee80211_rnr_same_smd,
   NULL
 };
 
@@ -24943,6 +25010,13 @@ static int * const mld_params_headers[] = {
   &hf_ieee80211_rnr_mld_all_updates_included,
   &hf_ieee80211_rnr_mld_disabled_link_indication,
   &hf_ieee80211_rnr_mld_reserved,
+  NULL
+};
+
+static int * const enhan_crit_update_headers[] = {
+  &hf_ieee80211_rnr_enhan_crit_update_change_count,
+  &hf_ieee80211_rnr_enhan_crit_update_type,
+  &hf_ieee80211_rnr_enhan_crit_update_all_included,
   NULL
 };
 
@@ -24962,6 +25036,7 @@ dissect_neighbor_ap_info(tvbuff_t *tvb, packet_info *pinfo _U_, proto_tree *tree
   bool display_20mhz_psd_subfield = false;
   bool display_mld_params_subfield = false;
   bool display_reserved = false;
+  bool display_enhan_crit_update_subfield = false;
 
   proto_item *item;
   proto_tree *query;
@@ -25032,7 +25107,16 @@ dissect_neighbor_ap_info(tvbuff_t *tvb, packet_info *pinfo _U_, proto_tree *tree
     display_20mhz_psd_subfield = true;
     display_mld_params_subfield = true;
     break;
-  default: /* 17- 255: Same as 16 but the remaining bytes are reserved. */
+  case 17: /* UHR stuff */
+    display_tbtt_offset = true;
+    display_bssid_subfield = true;
+    display_short_bssid_subfield = true;
+    display_bss_parameters_subfield = true;
+    display_20mhz_psd_subfield = true;
+    display_mld_params_subfield = true;
+    display_enhan_crit_update_subfield = true;
+    break;
+  default: /* 18 - 255: the remaining bytes are reserved. */
     display_tbtt_offset = true;
     display_bssid_subfield = true;
     display_short_bssid_subfield = true;
@@ -25040,7 +25124,8 @@ dissect_neighbor_ap_info(tvbuff_t *tvb, packet_info *pinfo _U_, proto_tree *tree
     display_20mhz_psd_subfield = true;
     display_mld_params_subfield = true;
     display_reserved = true;
-    len_remain = tbtt_info_len - 16;
+    display_enhan_crit_update_subfield = true;
+    len_remain = tbtt_info_len - 17;
     break;
   }
 
@@ -25097,6 +25182,15 @@ dissect_neighbor_ap_info(tvbuff_t *tvb, packet_info *pinfo _U_, proto_tree *tree
                                         mld_params_headers,
                                         ENC_LITTLE_ENDIAN, BMT_NO_APPEND);
       offset += 3;
+    }
+    if (display_enhan_crit_update_subfield) {
+
+      proto_tree_add_bitmask_with_flags(query, tvb, offset,
+                                        hf_ieee80211_rnr_enhan_crit_update,
+                                        ett_rnr_enhan_crit_update_tree,
+                                        enhan_crit_update_headers,
+                                        ENC_LITTLE_ENDIAN, BMT_NO_APPEND);
+      offset += 1;
     }
     if (display_reserved) {
         proto_tree_add_item(query, hf_ieee80211_rnr_reserved_data, tvb, offset,
@@ -25476,8 +25570,9 @@ dissect_subchannel_selective_transmission(tvbuff_t *tvb, packet_info *pinfo _U_,
 }
 
 static void
-s1g_open_loop_link_margin_custom(char *result, uint8_t ollm_index)
+s1g_open_loop_link_margin_custom(char *result, uint32_t raw_value)
 {
+  uint8_t ollm_index = (uint8_t)raw_value;
   snprintf(result, ITEM_LABEL_LENGTH, "%3.1f dB",
                                         (-128.0 + ollm_index * 0.5));
 }
@@ -25510,8 +25605,9 @@ static const value_string s1g_raw_control_raw_type[] = {
 static uint8_t global_s1g_raw_type;
 
 static void
-s1g_raw_type_options_custom(char *result, uint8_t raw_type)
+s1g_raw_type_options_custom(char *result, uint32_t raw_value)
 {
+  uint8_t raw_type = (uint8_t)raw_value;
   switch (global_s1g_raw_type) {
   case 0x00:
     switch (raw_type) {
@@ -25567,8 +25663,9 @@ s1g_raw_type_options_custom(char *result, uint8_t raw_type)
   }
 }
 
-static void s1g_raw_slot_duration_custom(char *result, uint16_t slot_def)
+static void s1g_raw_slot_duration_custom(char *result, uint32_t raw_value)
 {
+  uint16_t slot_def = (uint16_t)raw_value;
   snprintf(result, ITEM_LABEL_LENGTH, "%u (%u uS)", slot_def, (500 + slot_def * 120));
 }
 
@@ -26054,8 +26151,9 @@ static const true_false_string relay_direction_tfs = {
 static unsigned relay_function_field;
 
 static void
-enable_relay_function_custom(char *result, uint8_t enable_relay_function)
+enable_relay_function_custom(char *result, uint32_t raw_value)
 {
+  uint8_t enable_relay_function = (uint8_t)raw_value;
   switch (relay_function_field & 0x03) {
   case 0x00: /* Relay Activation Mode == 0 && Direction == 0 */
     if (enable_relay_function)
@@ -26313,8 +26411,9 @@ dissect_pv1_probe_response_option(tvbuff_t *tvb, packet_info *pinfo _U_, proto_t
 }
 
 static void
-s1g_max_awake_duration_custom(char *result, uint16_t duration)
+s1g_max_awake_duration_custom(char *result, uint32_t raw_value)
 {
+  uint16_t duration = (uint16_t)raw_value;
   if (duration == 0)
     snprintf(result, ITEM_LABEL_LENGTH, "%s", "No limit applies");
   else
@@ -26322,8 +26421,9 @@ s1g_max_awake_duration_custom(char *result, uint16_t duration)
 }
 
 static void
-s1g_recovery_time_duration_custom(char *result, uint16_t duration)
+s1g_recovery_time_duration_custom(char *result, uint32_t raw_value)
 {
+  uint16_t duration = (uint16_t)raw_value;
   snprintf(result, ITEM_LABEL_LENGTH, "%d uS", (int)duration * 40);
 }
 
@@ -31226,24 +31326,27 @@ static const true_false_string aoa_reference_tfs = {
 };
 
 static void
-aoa_azimuth_custom(char *result, uint32_t aoa_azimuth)
+aoa_azimuth_custom(char *result, uint64_t raw_value)
 {
+  uint32_t aoa_azimuth = (uint32_t)raw_value;
   float az = aoa_azimuth * (360.0f / 2048.0f);
 
   snprintf(result, ITEM_LABEL_LENGTH, "%f7.3", az);
 }
 
 static void
-aoa_elevation_custom(char *result, uint32_t aoa_elevation)
+aoa_elevation_custom(char *result, uint64_t raw_value)
 {
+  uint32_t aoa_elevation = (uint32_t)raw_value;
   float el = (aoa_elevation - 512) * (180.0f / 1024.0f);
 
   snprintf(result, ITEM_LABEL_LENGTH, "%f7.3", el);
 }
 
 static void
-aoa_accuracy_custom(char *result, uint32_t aoa_accuracy)
+aoa_accuracy_custom(char *result, uint64_t raw_value)
 {
+  uint32_t aoa_accuracy = (uint32_t)raw_value;
   float ac = aoa_accuracy * (360.0f / 1024.0f);
 
   if (aoa_accuracy == 127) {
@@ -34873,8 +34976,9 @@ static const val64_string he_trigger_mac_padding_dur_vals[] = {
 };
 
 static void
-max_frag_msdus_base_custom(char *result, uint32_t max_frag_msdus_value)
+max_frag_msdus_base_custom(char *result, uint64_t raw_value)
 {
+  uint32_t max_frag_msdus_value = (uint32_t)raw_value;
   if (max_frag_msdus_value == 7)
     snprintf(result, ITEM_LABEL_LENGTH, "No restriction");
   else
@@ -36513,18 +36617,31 @@ dissect_rsnx_ie(tvbuff_t *tvb, packet_info *pinfo _U_, proto_tree *tree, int tag
     NULL
   };
   static int * const octet3[] = {
+    &hf_ieee80211_tag_rsnx_device_id_active,
+    &hf_ieee80211_tag_rsnx_irm_active,
     &hf_ieee80211_tag_rsnx_kek_in_pasn,
+    &hf_ieee80211_tag_rsnx_reserved_b19_b23,
     NULL
   };
   static int * const octet4[] = {
+    &hf_ieee80211_tag_rsnx_epp_robust_tb_tx,
+    &hf_ieee80211_tag_rsnx_epp_robust_rx,
+    &hf_ieee80211_tag_rsnx_epp_capa_oper_params,
     &hf_ieee80211_tag_rsnx_assoc_encryption,
     &hf_ieee80211_tag_rsnx_8021x_auth,
     &hf_ieee80211_tag_rsnx_pmksa_privacy,
+    &hf_ieee80211_tag_rsnx_group_epp_epoch,
+    &hf_ieee80211_tag_rsnx_ds_mac_address,
     NULL
   };
   static int * const octet5[] = {
+    &hf_ieee80211_tag_rsnx_epp_robust_non_tb_tx,
+    &hf_ieee80211_tag_rsnx_cip,
     &hf_ieee80211_tag_rsnx_sae_passwd_id_change,
+    &hf_ieee80211_tag_rsnx_cip_ranging_sensing,
     &hf_ieee80211_tag_rsnx_unauth_eppke,
+    &hf_ieee80211_tag_rsnx_smd,
+    &hf_ieee80211_tag_rsnx_reserved_b38_b39,
     NULL
   };
 
@@ -39092,8 +39209,9 @@ static int * const he_trig_frm_bar_info_fields[] = {
 #define PE_DISAMBIGUITY 0x4
 
 static void
-ap_tx_power_custom(char *result, uint32_t ap_tx_power)
+ap_tx_power_custom(char *result, uint64_t raw_value)
 {
+  uint32_t ap_tx_power = (uint32_t)raw_value;
   if (ap_tx_power > 60)
     snprintf(result, ITEM_LABEL_LENGTH, "%s", "Reserved");
   else
@@ -39277,8 +39395,9 @@ static const char * const he_trigger_ru_allocation_region_values[] = {
  * Format the ru allocation region bit
  */
 static void
-he_trigger_ru_allocation_region_custom(char *result, uint32_t ru_alloc_val)
+he_trigger_ru_allocation_region_custom(char *result, uint64_t raw_value)
 {
+  uint32_t ru_alloc_val = (uint32_t)raw_value;
   if (global_he_trigger_bw == 3) {
     snprintf(result, ITEM_LABEL_LENGTH, "%s",
       he_trigger_ru_allocation_region_values[ru_alloc_val & 0x01]);
@@ -39288,8 +39407,9 @@ he_trigger_ru_allocation_region_custom(char *result, uint32_t ru_alloc_val)
 }
 
 static void
-he_trigger_minus_one_custom(char *result, unsigned ss_alloc_value)
+he_trigger_minus_one_custom(char *result, uint64_t raw_value)
 {
+  unsigned ss_alloc_value = (unsigned)raw_value;
   snprintf(result, ITEM_LABEL_LENGTH, "%d", ss_alloc_value + 1);
 }
 
@@ -39472,8 +39592,9 @@ dissect_ieee80211_ranging_trigger_variant(proto_tree *tree, tvbuff_t *tvb,
  *  rest are reserved.
  */
 static void
-target_rssi_base_custom(char *result, uint32_t target_rssi)
+target_rssi_base_custom(char *result, uint64_t raw_value)
 {
+  uint32_t target_rssi = (uint32_t)raw_value;
   if (target_rssi <= 90) {
     snprintf(result, ITEM_LABEL_LENGTH, "%ddBm", -110 + target_rssi);
   } else if (target_rssi == 127) {
@@ -45443,7 +45564,7 @@ proto_register_ieee80211(void)
 
     {&hf_ieee80211_ff_alloc_duration,
      {"Allocation Duration", "wlan.dynamic_allocation.alloc_duration",
-      FT_UINT40, BASE_CUSTOM, CF_FUNC(allocation_duration_base_custom), 0x7FFF800000,
+      FT_UINT40, BASE_CUSTOM, CF_FUNC(allocation_duration_base_custom_64), 0x7FFF800000,
       NULL, HFILL }},
 
     {&hf_ieee80211_ff_b39,
@@ -47551,12 +47672,12 @@ proto_register_ieee80211(void)
 
     {&hf_ieee80211_tag_ranging_max_i2r_repetition,
      {"Max I2R Repetition", "wlan.ranging.max_i2r_repetition",
-      FT_UINT56, BASE_CUSTOM, CF_FUNC(rep_custom), GENMASK(26, 24),
+      FT_UINT56, BASE_CUSTOM, CF_FUNC(rep_custom_64), GENMASK(26, 24),
       NULL, HFILL }},
 
     {&hf_ieee80211_tag_ranging_max_r2i_repetition,
      {"Max R2I Repetition", "wlan.ranging.max_r2i_repetition",
-      FT_UINT56, BASE_CUSTOM, CF_FUNC(rep_custom), GENMASK(29, 27),
+      FT_UINT56, BASE_CUSTOM, CF_FUNC(rep_custom_64), GENMASK(29, 27),
       NULL, HFILL }},
 
     {&hf_ieee80211_tag_ranging_reserved1,
@@ -47571,12 +47692,12 @@ proto_register_ieee80211(void)
 
     {&hf_ieee80211_tag_ranging_max_r2i_sts_le_80_mhz,
      {"Max R2I STS <= 80 MHz", "wlan.ranging.max_r2i_sts_le_80_mhz",
-      FT_UINT56, BASE_CUSTOM, CF_FUNC(sts_custom), GENMASK64(34, 32),
+      FT_UINT56, BASE_CUSTOM, CF_FUNC(sts_custom_64), GENMASK64(34, 32),
       NULL, HFILL }},
 
     {&hf_ieee80211_tag_ranging_max_r2i_sts_gt_80_mhz,
      {"Max R2I STS > 80 MHz", "wlan.ranging.max_r2i_sts_gt_80_mhz",
-      FT_UINT56, BASE_CUSTOM, CF_FUNC(sts_custom), GENMASK64(37, 35),
+      FT_UINT56, BASE_CUSTOM, CF_FUNC(sts_custom_64), GENMASK64(37, 35),
       NULL, HFILL }},
 
     {&hf_ieee80211_tag_ranging_max_r2i_ltf_total,
@@ -47591,12 +47712,12 @@ proto_register_ieee80211(void)
 
     {&hf_ieee80211_tag_ranging_max_i2r_sts_le_80_mhz,
      {"Max I2R STS <= 80 MHz", "wlan.ranging.max_i2r_sts_le_80_mhz",
-      FT_UINT56, BASE_CUSTOM, CF_FUNC(sts_custom), GENMASK64(44, 42),
+      FT_UINT56, BASE_CUSTOM, CF_FUNC(sts_custom_64), GENMASK64(44, 42),
       NULL, HFILL }},
 
     {&hf_ieee80211_tag_ranging_max_i2r_sts_gt_80_mhz,
      {"Max I2R STS > 80 MHz", "wlan.ranging.max_i2r_sts_gt_80_mhz",
-      FT_UINT56, BASE_CUSTOM, CF_FUNC(sts_custom), GENMASK64(47, 45),
+      FT_UINT56, BASE_CUSTOM, CF_FUNC(sts_custom_64), GENMASK64(47, 45),
       NULL, HFILL }},
 
     {&hf_ieee80211_tag_ranging_bss_color_info,
@@ -47851,11 +47972,11 @@ proto_register_ieee80211(void)
 
     {&hf_ieee80211_ftm_rsta_partial_tsf_timer,
      {"Partial TSF Timer", "wlan.ranging.rsta.partial_tsf_timer_long",
-      FT_UINT40, BASE_CUSTOM, CF_FUNC(partial_tsf_custom), 0xffff, NULL, HFILL }},
+      FT_UINT40, BASE_CUSTOM, CF_FUNC(partial_tsf_custom_64), 0xffff, NULL, HFILL }},
 
     {&hf_ieee80211_ftm_rsta_duration,
      {"Duration", "wlan.ranging.rsta.duration_long",
-      FT_UINT40, BASE_CUSTOM, CF_FUNC(hundred_us_base_custom), 0x7f0000, NULL, HFILL }},
+      FT_UINT40, BASE_CUSTOM, CF_FUNC(hundred_us_base_custom_64), 0x7f0000, NULL, HFILL }},
 
     {&hf_ieee80211_ftm_rsta_passive_tb_ranging_reserved,
      {"Reserved", "wlan.ranging.rsta.reserved",
@@ -48077,9 +48198,9 @@ proto_register_ieee80211(void)
       FT_BOOLEAN, 16, TFS(&cf_ibss_flags), 0x0002,
       "IBSS participation", HFILL }},
 
-    {&hf_ieee80211_ff_cf_reserved1,
-     {"Reserved", "wlan.fixed.capabilities.reserved1",
-      FT_UINT16, BASE_DEC, NULL, 0x0004, NULL, HFILL }},
+    {&hf_ieee80211_ff_cf_enhanced_critical_update_flag,
+     {"Enhanced Critical Update Flag", "wlan.fixed.capabilities.enhanced_critical_update_flag",
+      FT_BOOLEAN, 16, NULL, 0x0004, NULL, HFILL }},
 
     {&hf_ieee80211_ff_cf_reserved2,
      {"Reserved", "wlan.fixed.capabilities.reserved2",
@@ -50936,8 +51057,8 @@ proto_register_ieee80211(void)
      {"Co-Located AP", "wlan.rnr.tbtt_info.bss_parameters.colocated_ap",
       FT_BOOLEAN, 8, NULL, 0x40, NULL, HFILL }},
 
-    {&hf_ieee80211_rnr_same_reserved,
-     {"Reserved", "wlan.rnr.tbtt_info.bss_parameters.reserved",
+    {&hf_ieee80211_rnr_same_smd,
+     {"Same SMD", "wlan.rnr.tbtt_info.bss_parameters.same_smd",
       FT_UINT8, BASE_HEX, NULL, 0x80, NULL, HFILL }},
 
     {&hf_ieee80211_rnr_20mhz_psd_subfield,
@@ -50978,6 +51099,26 @@ proto_register_ieee80211(void)
     {&hf_ieee80211_rnr_mld_reserved,
      {"Reserved", "wlan.rnr.tbtt_info.mld_parameters.reserved",
       FT_UINT24, BASE_HEX, NULL, 0xC00000, NULL, HFILL }},
+
+    {&hf_ieee80211_rnr_enhan_crit_update,
+     {"Enhanced Critical Updates Information",
+      "wlan.rnr.tbtt_info.enhanced_critical_updates_info",
+      FT_UINT8, BASE_HEX, NULL, 0, NULL, HFILL }},
+
+    {&hf_ieee80211_rnr_enhan_crit_update_change_count,
+     {"Enhanced BSS Parameter Change Count",
+      "wlan.rnr.tbtt_info.enhanced_critical_updates_info.change_count",
+      FT_UINT8, BASE_DEC, NULL, 0x0F, NULL, HFILL }},
+
+    {&hf_ieee80211_rnr_enhan_crit_update_type,
+     {"Critical Update Type",
+      "wlan.rnr.tbtt_info.enhanced_critical_updates_info.type",
+      FT_UINT8, BASE_DEC, NULL, 0x70, NULL, HFILL }},
+
+    {&hf_ieee80211_rnr_enhan_crit_update_all_included,
+     {"Enhanced All Updates Included",
+      "wlan.rnr.tbtt_info.enhanced_critical_updates_info.all_included",
+      FT_UINT8, BASE_DEC, NULL, 0x80, NULL, HFILL }},
 
     {&hf_ieee80211_s1g_cap_byte1,
      {"S1G Capabilities Byte 1", "wlan.s1g.capabilities.byte1",
@@ -61278,9 +61419,33 @@ proto_register_ieee80211(void)
       {"URNM-MFPR", "wlan.rsnx.urnm_mfpr",
        FT_BOOLEAN, 8, NULL, 0x80, NULL, HFILL }},
 
+    {&hf_ieee80211_tag_rsnx_device_id_active,
+      {"Device ID Active", "wlan.rsnx.device_id_active",
+       FT_BOOLEAN, 8, NULL, 0x01, NULL, HFILL }},
+
+    {&hf_ieee80211_tag_rsnx_irm_active,
+      {"IRM Active", "wlan.rsnx.irm_active",
+       FT_BOOLEAN, 8, NULL, 0x02, NULL, HFILL }},
+
     {&hf_ieee80211_tag_rsnx_kek_in_pasn,
       {"KEK in PASN", "wlan.rsnx.kek_in_pasn",
        FT_BOOLEAN, 8, NULL, 0x04, NULL, HFILL }},
+
+    {&hf_ieee80211_tag_rsnx_reserved_b19_b23,
+      {"Reserved", "wlan.rsnx.reserved_b19_b23",
+       FT_UINT8, BASE_HEX, NULL, 0xF8, NULL, HFILL }},
+
+    {&hf_ieee80211_tag_rsnx_epp_robust_tb_tx,
+      {"EPP Robust Individually Addressed Beamforming/CSI/CQI Frame TB Tx Support",
+       "wlan.rsnx.epp_robust_tb_tx", FT_BOOLEAN, 8, NULL, 0x01, NULL, HFILL }},
+
+    {&hf_ieee80211_tag_rsnx_epp_robust_rx,
+      {"EPP Robust Individually Addressed Beamforming/CSI/CQI Frame Rx Support",
+       "wlan.rsnx.epp_robust_rx", FT_BOOLEAN, 8, NULL, 0x02, NULL, HFILL }},
+
+    {&hf_ieee80211_tag_rsnx_epp_capa_oper_params,
+      {"EPP Capabilities And Operation Parameters Request/Response Support",
+       "wlan.rsnx.epp_capa_oper_params", FT_BOOLEAN, 8, NULL, 0x04, NULL, HFILL }},
 
     {&hf_ieee80211_tag_rsnx_assoc_encryption,
       {"(Re)Association Frame Encryption", "wlan.rsnx.assoc_encryption",
@@ -61294,13 +61459,41 @@ proto_register_ieee80211(void)
       {"PMKSA Caching Privacy", "wlan.rsnx.pmksa_caching_privacy",
        FT_BOOLEAN, 8, NULL, 0x20, NULL, HFILL }},
 
+    {&hf_ieee80211_tag_rsnx_group_epp_epoch,
+      {"Group EPP Epoch Support", "wlan.rsnx.group_epp_epoch",
+       FT_BOOLEAN, 8, NULL, 0x40, NULL, HFILL }},
+
+    {&hf_ieee80211_tag_rsnx_ds_mac_address,
+      {"DS MAC Address Support", "wlan.rsnx.ds_mac_address",
+       FT_BOOLEAN, 8, NULL, 0x80, NULL, HFILL }},
+
+    {&hf_ieee80211_tag_rsnx_epp_robust_non_tb_tx,
+      {"EPP Robust Individually Addressed Beamforming/CSI/CQI Frame Non-TB Tx Support",
+       "wlan.rsnx.epp_robust_non_tb_tx", FT_BOOLEAN, 8, NULL, 0x01, NULL, HFILL }},
+
+    {&hf_ieee80211_tag_rsnx_cip,
+      {"CIP Supported", "wlan.rsnx.cip",
+       FT_BOOLEAN, 8, NULL, 0x02, NULL, HFILL }},
+
     {&hf_ieee80211_tag_rsnx_sae_passwd_id_change,
       {"SAE Password Identifier Change Support", "wlan.rsnx.sae_passwd_id_change",
        FT_BOOLEAN, 8, NULL, 0x04, NULL, HFILL }},
 
+    {&hf_ieee80211_tag_rsnx_cip_ranging_sensing,
+      {"CIP Ranging/Sensing Supported", "wlan.rsnx.cip_ranging_sensing",
+       FT_BOOLEAN, 8, NULL, 0x08, NULL, HFILL }},
+
     {&hf_ieee80211_tag_rsnx_unauth_eppke,
       {"Unauthenticated EPPKE Support", "wlan.rsnx.unauth_eppke",
        FT_BOOLEAN, 8, NULL, 0x10, NULL, HFILL }},
+
+    {&hf_ieee80211_tag_rsnx_smd,
+      {"SMD", "wlan.rsnx.smd",
+       FT_BOOLEAN, 8, NULL, 0x20, NULL, HFILL }},
+
+    {&hf_ieee80211_tag_rsnx_reserved_b38_b39,
+      {"Reserved", "wlan.rsnx.reserved_b38_b39",
+       FT_UINT8, BASE_HEX, NULL, 0xC0, NULL, HFILL }},
 
     {&hf_ieee80211_tag_rsnx_reserved,
       {"Reserved", "wlan.rsnx.reserved",
@@ -63441,6 +63634,7 @@ proto_register_ieee80211(void)
     &ett_tbtt_infos,
     &ett_rnr_bss_params_tree,
     &ett_rnr_mld_params_tree,
+    &ett_rnr_enhan_crit_update_tree,
 
     &ett_qos_mgmt_dscp_policy_capabilities,
     &ett_qos_mgmt_pol_capa,

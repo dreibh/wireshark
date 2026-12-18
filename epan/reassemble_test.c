@@ -1342,6 +1342,214 @@ test_simple_fragment_add_seq_next(void)
 }
 
 
+/* Several reassemblies with the same ID in one frame, as with a stream
+ * dissector that uses one ID per stream: frame 2 has the end of PDU A and
+ * the start of PDU B, frame 3 has the end of PDU B and all of PDUs C and D.
+ * On the second pass each call must get back the reassembly that the same
+ * call added its fragment to on the first pass.
+ */
+static void
+test_fragment_add_seq_next_same_id_same_frame(void)
+{
+    fragment_head *fd_head;
+    fragment_head *a, *b, *c, *d;
+    int pass;
+
+    printf("Starting test test_fragment_add_seq_next_same_id_same_frame\n");
+
+    pinfo.pool = wmem_allocator_new(WMEM_ALLOCATOR_SIMPLE);
+
+    for (pass = 0; pass < 2; pass++) {
+        pinfo.fd->visited = (pass == 1);
+
+        pinfo.num = 1;
+        fd_head = fragment_add_seq_next(&test_reassembly_table, tvb, 0, &pinfo, 7, NULL,
+                                        10, true);
+        if (pass == 0) {
+            ASSERT_EQ_POINTER(NULL, fd_head);
+        } else {
+            /* On the second pass the start of A is found in A. */
+            ASSERT_NE_POINTER(NULL, fd_head);
+            ASSERT_EQ(30, fd_head->len);
+            ASSERT_EQ(2, fd_head->reassembled_in);
+        }
+        wmem_free_all(pinfo.pool);
+
+        pinfo.num = 2;
+        a = fragment_add_seq_next(&test_reassembly_table, tvb, 10, &pinfo, 7, NULL,
+                                  20, false);
+        ASSERT_NE_POINTER(NULL, a);
+        ASSERT_EQ(30, a->len);
+        ASSERT_EQ(2, a->reassembled_in);
+        /* A lookup after the call finds what that call added to. */
+        ASSERT_EQ_POINTER(a, fragment_get_reassembled_id(&test_reassembly_table, &pinfo, 7));
+        fd_head = fragment_add_seq_next(&test_reassembly_table, tvb, 30, &pinfo, 7, NULL,
+                                        15, true);
+        if (pass == 0) {
+            ASSERT_EQ_POINTER(NULL, fd_head);
+        } else {
+            /* On the second pass the start of B is found in B. */
+            ASSERT_NE_POINTER(NULL, fd_head);
+            ASSERT_EQ(40, fd_head->len);
+            ASSERT_EQ(3, fd_head->reassembled_in);
+        }
+        wmem_free_all(pinfo.pool);
+
+        pinfo.num = 3;
+        b = fragment_add_seq_next(&test_reassembly_table, tvb, 45, &pinfo, 7, NULL,
+                                  25, false);
+        c = fragment_add_seq_next(&test_reassembly_table, tvb, 70, &pinfo, 7, NULL,
+                                  5, false);
+        d = fragment_add_seq_next(&test_reassembly_table, tvb, 75, &pinfo, 7, NULL,
+                                  7, false);
+        ASSERT_NE_POINTER(NULL, b);
+        ASSERT_NE_POINTER(NULL, c);
+        ASSERT_NE_POINTER(NULL, d);
+        ASSERT_EQ(40, b->len);
+        ASSERT_EQ(5, c->len);
+        ASSERT_EQ(7, d->len);
+        ASSERT_EQ(3, b->reassembled_in);
+        ASSERT_EQ(3, c->reassembled_in);
+        ASSERT_EQ(3, d->reassembled_in);
+        ASSERT_NE_POINTER(b, c);
+        ASSERT_NE_POINTER(c, d);
+        ASSERT(!tvb_memeql(b->tvb_data, 0, data+30, 15));
+        ASSERT(!tvb_memeql(b->tvb_data, 15, data+45, 25));
+        wmem_free_all(pinfo.pool);
+    }
+
+    ASSERT_EQ(0, g_hash_table_size(test_reassembly_table.fragment_table));
+
+    wmem_destroy_allocator(pinfo.pool);
+    pinfo.pool = NULL;
+}
+
+/* fragment_add_seq_single() with a First and Last fragment added to a
+ * reassembly that already has a different Last fragment right after it
+ * (bad data, so that Last fragment is deleted) and fragments after that
+ * (which are moved to the next reassembly). The deleted Last fragment
+ * must not be transferred to the next reassembly as a Last fragment at
+ * offset 0; a later fragment then found that reassembly "complete"
+ * before itself and made a new one with the same key, which replaced it
+ * in the table and leaked it.
+ */
+static void
+test_fragment_add_seq_single_last_after_first_last(void)
+{
+    fragment_head *fd_head, *next_head;
+
+    printf("Starting test test_fragment_add_seq_single_last_after_first_last\n");
+
+    pinfo.num = 1;
+    /* Last (102), goes after the reassembly at 101 */
+    fd_head = fragment_add_seq_single(&test_reassembly_table, tvb, 0, &pinfo,
+                                      102, NULL, 10, false, true, 32);
+    ASSERT_EQ_POINTER(NULL, fd_head);
+
+    pinfo.num = 2;
+    /* Middle (103), after that Last, so in a reassembly at 102 */
+    fd_head = fragment_add_seq_single(&test_reassembly_table, tvb, 10, &pinfo,
+                                      103, NULL, 10, false, false, 32);
+    ASSERT_EQ_POINTER(NULL, fd_head);
+
+    pinfo.num = 3;
+    /* Middle (101), in a reassembly at 100 that takes over 103 */
+    fd_head = fragment_add_seq_single(&test_reassembly_table, tvb, 20, &pinfo,
+                                      101, NULL, 10, false, false, 32);
+    ASSERT_EQ_POINTER(NULL, fd_head);
+
+    pinfo.num = 4;
+    /* First and Last (101): takes over 101 and 103 from the reassembly
+     * at 100, deletes the Last fragment 102 right after it, and moves
+     * 103 to a reassembly at 102. */
+    fd_head = fragment_add_seq_single(&test_reassembly_table, tvb, 30, &pinfo,
+                                      101, NULL, 10, true, true, 32);
+    ASSERT_NE_POINTER(NULL, fd_head);
+    ASSERT_EQ(4, fd_head->reassembled_in);
+
+    next_head = fragment_get(&test_reassembly_table, &pinfo, 102, NULL);
+    ASSERT_NE_POINTER(NULL, next_head);
+    ASSERT_EQ(0, next_head->flags & FD_DATALEN_SET);
+    ASSERT_NE_POINTER(NULL, next_head->next);
+    ASSERT_EQ(1, next_head->next->offset);
+
+    pinfo.num = 5;
+    /* Last (103) goes in the reassembly at 102, not a new one. */
+    fd_head = fragment_add_seq_single(&test_reassembly_table, tvb, 40, &pinfo,
+                                      103, NULL, 10, false, true, 32);
+    ASSERT_EQ_POINTER(NULL, fd_head);
+    ASSERT_EQ_POINTER(next_head, fragment_get(&test_reassembly_table, &pinfo, 102, NULL));
+    ASSERT_EQ(1, g_hash_table_size(test_reassembly_table.fragment_table));
+
+    if (debug) {
+        print_tables();
+    }
+}
+
+/* fragment_end_seq_next() ending a reassembly in a frame that also starts
+ * the next one with the same ID. Some dissectors call it on every pass
+ * (as RTSE does), others only when fragment_get() finds a reassembly in
+ * progress, i.e. only on the first pass (as Q.931 does). Either way the
+ * calls on the second pass must get what they got on the first.
+ */
+static void
+test_fragment_end_seq_next_same_id_same_frame(void)
+{
+    fragment_head *fd_head;
+    int pass;
+    int end_on_later_passes;
+
+    printf("Starting test test_fragment_end_seq_next_same_id_same_frame\n");
+
+    pinfo.pool = wmem_allocator_new(WMEM_ALLOCATOR_SIMPLE);
+
+    for (end_on_later_passes = 0; end_on_later_passes < 2; end_on_later_passes++) {
+        reassembly_table_destroy(&test_reassembly_table);
+        reassembly_table_init(&test_reassembly_table, &addresses_reassembly_table_functions);
+
+        for (pass = 0; pass < 2; pass++) {
+            pinfo.fd->visited = (pass == 1);
+
+            /* Frame 1: start of A */
+            pinfo.num = 1;
+            fragment_add_seq_next(&test_reassembly_table, tvb, 0, &pinfo, 9, NULL,
+                                  10, true);
+            wmem_free_all(pinfo.pool);
+
+            /* Frame 2: A ended explicitly, then the start of B */
+            pinfo.num = 2;
+            if (pass == 0 || end_on_later_passes) {
+                fd_head = fragment_end_seq_next(&test_reassembly_table, &pinfo, 9, NULL);
+                ASSERT_NE_POINTER(NULL, fd_head);
+                ASSERT_EQ(10, fd_head->len);
+                ASSERT_EQ(2, fd_head->reassembled_in);
+            }
+            fd_head = fragment_add_seq_next(&test_reassembly_table, tvb, 20, &pinfo, 9, NULL,
+                                            15, true);
+            if (pass == 0) {
+                ASSERT_EQ_POINTER(NULL, fd_head);
+            } else {
+                ASSERT_NE_POINTER(NULL, fd_head);
+                ASSERT_EQ(40, fd_head->len);
+                ASSERT_EQ(3, fd_head->reassembled_in);
+            }
+            wmem_free_all(pinfo.pool);
+
+            /* Frame 3: end of B */
+            pinfo.num = 3;
+            fd_head = fragment_add_seq_next(&test_reassembly_table, tvb, 35, &pinfo, 9, NULL,
+                                            25, false);
+            ASSERT_NE_POINTER(NULL, fd_head);
+            ASSERT_EQ(40, fd_head->len);
+            ASSERT_EQ(3, fd_head->reassembled_in);
+            wmem_free_all(pinfo.pool);
+        }
+    }
+
+    wmem_destroy_allocator(pinfo.pool);
+    pinfo.pool = NULL;
+}
+
 #if 0
 /* XXX remove this? fragment_add_seq does not have the special case for
  * fragments having truncated tvbs anymore! */
@@ -3462,6 +3670,9 @@ main(int argc _U_, char **argv _U_)
         test_fragment_add_seq_802_11_0,
         test_fragment_add_seq_802_11_1,
         test_simple_fragment_add_seq_next,
+        test_fragment_add_seq_next_same_id_same_frame,
+        test_fragment_end_seq_next_same_id_same_frame,
+        test_fragment_add_seq_single_last_after_first_last,
 #if 0
         test_missing_data_fragment_add_seq_next,
         test_missing_data_fragment_add_seq_next_2,

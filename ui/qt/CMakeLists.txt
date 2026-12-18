@@ -36,17 +36,15 @@ set(WIRESHARK_WIDGET_HEADERS
 	widgets/export_objects_view.h
 	widgets/field_filter_edit.h
 	widgets/filter_edit.h
-	widgets/in_packet_find_edit.h
 	widgets/filter_expression_edit.h
 	widgets/filter_expression_toolbar.h
-	widgets/find_line_edit.h
+	widgets/find_field_controls.h
 	widgets/follow_stream_text.h
 	widgets/font_selection_widget.h
 	widgets/hex_data_source_view.h
 	widgets/interface_toolbar_lineedit.h
 	widgets/json_data_source_view.h
 	widgets/label_stack.h
-	widgets/match_count_label.h
 	widgets/info_banner_widget.h
 	widgets/learn_card_widget.h
 	widgets/overlay_scroll_bar.h
@@ -318,6 +316,7 @@ set(WIRESHARK_QT_HEADERS
 	preference_editor_frame.h
 	preferences_dialog.h
 	preferences_page_buttons.h
+	preferences_search.h
 	print_dialog.h
 	profile_dialog.h
 	progress_frame.h
@@ -414,17 +413,15 @@ set(WIRESHARK_WIDGET_SRCS
 	widgets/export_objects_view.cpp
 	widgets/field_filter_edit.cpp
 	widgets/filter_edit.cpp
-	widgets/in_packet_find_edit.cpp
 	widgets/filter_expression_edit.cpp
 	widgets/filter_expression_toolbar.cpp
-	widgets/find_line_edit.cpp
+	widgets/find_field_controls.cpp
 	widgets/follow_stream_text.cpp
 	widgets/font_selection_widget.cpp
 	widgets/hex_data_source_view.cpp
 	widgets/interface_toolbar_lineedit.cpp
 	widgets/json_data_source_view.cpp
 	widgets/label_stack.cpp
-	widgets/match_count_label.cpp
 	widgets/info_banner_widget.cpp
 	widgets/learn_card_widget.cpp
 	widgets/overlay_scroll_bar.cpp
@@ -676,7 +673,6 @@ set(WIRESHARK_QT_SRC
 	iax2_analysis_dialog.cpp
 	imsi_list_dialog.cpp
 	import_text_dialog.cpp
-	in_packet_find_bar.cpp
 	in_packet_search.cpp
 	interface_frame.cpp
 	interface_toolbar.cpp
@@ -712,6 +708,7 @@ set(WIRESHARK_QT_SRC
 	marker_dialog.cpp
 	preference_editor_frame.cpp
 	preferences_dialog.cpp
+	preferences_search.cpp
 	print_dialog.cpp
 	profile_dialog.cpp
 	progress_frame.cpp
@@ -902,7 +899,6 @@ set(WIRESHARK_QT_UI
 	sctp_graph_byte_dialog.ui
 	sctp_graph_dialog.ui
 	search_frame.ui
-	in_packet_find_bar.ui
 	sequence_dialog.ui
 	show_packet_bytes_dialog.ui
 	tlskeylog_launcher_dialog.ui

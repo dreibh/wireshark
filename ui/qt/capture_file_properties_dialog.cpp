@@ -40,6 +40,7 @@ CaptureFilePropertiesDialog::CaptureFilePropertiesDialog(QWidget &parent, Captur
     ui->setupUi(this);
     loadGeometry(parent.width() * 2 / 3, parent.height());
 
+    restrict_text_resources(ui->detailsTextEdit);
     ui->detailsTextEdit->setAcceptRichText(true);
 
     QPushButton *button = ui->buttonBox->button(QDialogButtonBox::Reset);
@@ -193,7 +194,7 @@ QString CaptureFilePropertiesDialog::summaryToHtml()
 
     out << table_row_begin
         << table_vheader_tmpl.arg(tr("Name"))
-        << table_data_tmpl.arg(summary.filename)
+        << table_data_tmpl.arg(QString::fromUtf8(summary.filename).toHtmlEscaped())
         << table_row_end;
 
     out << table_row_begin

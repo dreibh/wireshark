@@ -2093,10 +2093,11 @@ static const range_string dect_nr_cvg_ep_mux_vals[] = {
 	{ 0x8001, 0x8001, "Reserved" },
 	{ 0x8002, 0x8002, "Internet Protocol, Version 6 (IPv6)" },
 	{ 0x8003, 0x8003, "IPv6 LoWPAN Header Compression" },
-	{ 0x8004, 0x8004, "Identifier for the Configuration Data Request" },
-	{ 0x8005, 0x8005, "Identifier for the Configuration Data Response"},
-	{ 0x8006, 0x8006, "Identifier for Test Mode Control messages" },
-	{ 0x8007, 0x84FF, "Public specifications" },
+	{ 0x8004, 0x8004, "Configuration Data Request" },
+	{ 0x8005, 0x8005, "Configuration Data Response"},
+	{ 0x8006, 0x8006, "Test Mode Control messages" },
+	{ 0x8007, 0x8007, "OTA management application messages" },
+	{ 0x8008, 0x84FF, "Public specifications" },
 	{ 0x8500, 0x9FFF, "Reserved" },
 	{ 0xA000, 0xA000, "Company specific EP" },
 	{ 0xA001, 0xA001, "ETSI" },
@@ -2130,7 +2131,9 @@ static const range_string dect_nr_cvg_ep_mux_vals[] = {
 	{ 0xA089, 0xA08D, "LEGRAND" },
 	{ 0xA08E, 0xA092, "R3 Solutions GmbH" },
 	{ 0xA093, 0xA097, "STRATUM 9 GmbH" },
-	{ 0xA098, 0xBFFF, "Company specific EP" },
+	{ 0xA098, 0xA09D, "Care3 Labs LTD" },
+	{ 0xA09E, 0xA0A2, "Spantech Limited" },
+	{ 0xA0A3, 0xBFFF, "Company specific EP" },
 	{ 0xC000, 0xFFFF, "Reserved" },
 	{ 0, 0, NULL }
 };
@@ -2978,11 +2981,11 @@ cvg_data_reassemble(tvbuff_t *tvb, int offset, packet_info *pinfo, proto_tree *t
 	length = tvb_captured_length_remaining(tvb, offset);
 	if (!cvg_ctx || !cvg_ctx->ie_length_present) {
 		*data_len = length;
-	} else if (length < (cvg_ctx->ie_length)) {
+	} else if (length < (cvg_ctx->ie_length - offset)) {
 		*data_len = length;
 		*data_incomplete = true;
 	} else {
-		*data_len = cvg_ctx->ie_length;
+		*data_len = cvg_ctx->ie_length - offset;
 	}
 
 	*data_item = proto_tree_add_item(tree, hf_payload, tvb, offset, *data_len, ENC_NA);
@@ -3012,7 +3015,7 @@ cvg_data_reassemble(tvbuff_t *tvb, int offset, packet_info *pinfo, proto_tree *t
 	*data_info = wmem_strbuf_create(pinfo->pool);
 	wmem_strbuf_append_printf(*data_info, " [ %s%d bytes ]",
 				  wmem_strbuf_finalize(segm_info),
-				  (cvg_ctx && cvg_ctx->ie_length_present) ? cvg_ctx->ie_length : *data_len);
+				  (cvg_ctx && cvg_ctx->ie_length_present) ? cvg_ctx->ie_length - offset : *data_len);
 
 	return subtvb;
 }
@@ -7093,7 +7096,7 @@ void proto_register_dect_nr(void)
 			  NULL, 0x07, NULL, HFILL }
 		},
 		{ &hf_dect_nr_cvg_header_length,
-			{ "IE payload length", "dect_nr.cvg.header.length", FT_UINT16, BASE_DEC,
+			{ "IE length", "dect_nr.cvg.header.length", FT_UINT16, BASE_DEC,
 			  NULL, 0x0, NULL, HFILL }
 		},
 

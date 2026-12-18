@@ -48,6 +48,7 @@ GsmMapSummaryDialog::GsmMapSummaryDialog(QWidget &parent, CaptureFile &capture_f
     ui(new Ui::GsmMapSummaryDialog)
 {
     ui->setupUi(this);
+    restrict_text_resources(ui->summaryTextEdit);
 
     setWindowSubtitle(tr("GSM MAP Summary"));
     updateWidgets();
@@ -96,7 +97,7 @@ QString GsmMapSummaryDialog::summaryToHtml()
 
     out << table_row_begin
         << table_vheader_tmpl.arg(tr("Name"))
-        << table_data_tmpl.arg(summary.filename)
+        << table_data_tmpl.arg(QString::fromUtf8(summary.filename).toHtmlEscaped())
         << table_row_end;
 
     out << table_row_begin

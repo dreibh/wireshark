@@ -309,6 +309,18 @@ static int hf_pn_io_block_length;
 static int hf_pn_io_block_version_high;
 static int hf_pn_io_block_version_low;
 
+static int hf_pn_io_rdcp_block;
+static int hf_pn_io_rdcp_block_type;
+static int hf_pn_io_rdcp_block_length;
+static int hf_pn_io_rdcp_version_high;
+static int hf_pn_io_rdcp_version_low;
+static int hf_pn_io_rdcp_padding;
+static int hf_pn_io_rdcp_operation;
+static int hf_pn_io_rdcp_direction;
+static int hf_pn_io_rdcp_payload_length;
+static int hf_pn_io_rdcp_selector_count;
+static int hf_pn_io_rdcp_block_count;
+
 static int hf_pn_io_sessionkey;
 static int hf_pn_io_control_alarm_sequence_number;
 static int hf_pn_io_control_command;
@@ -1297,6 +1309,12 @@ static int ett_pn_io_sxp_capability;
 static int ett_pn_io_sxp_ch_entry;
 static int ett_pn_io_sxp_ch_flags;
 
+static int ett_pn_io_rdcp;
+static int ett_pn_io_rdcp_get_req;
+static int ett_pn_io_rdcp_get_rsp;
+static int ett_pn_io_rdcp_set_req;
+static int ett_pn_io_rdcp_set_rsp;
+
 #define PD_SUB_FRAME_BLOCK_FIOCR_PROPERTIES_LENGTH 4
 #define PD_SUB_FRAME_BLOCK_FRAME_ID_LENGTH 2
 #define PD_SUB_FRAME_BLOCK_SUB_FRAME_DATA_LENGTH 4
@@ -1313,6 +1331,12 @@ static expert_field ei_pn_io_iocr_type;
 static expert_field ei_pn_io_frame_id;
 static expert_field ei_pn_io_nr_of_tx_port_groups;
 static expert_field ei_pn_io_max_recursion_depth_reached;
+static expert_field ei_pn_io_rdcp_malformed;
+static expert_field ei_pn_io_rdcp_block_length;
+static expert_field ei_pn_io_rdcp_version;
+static expert_field ei_pn_io_rdcp_padding;
+static expert_field ei_pn_io_rdcp_selector_length;
+static expert_field ei_pn_io_rdcp_block_type;
 
 static e_guid_t uuid_pn_io_device = { 0xDEA00001, 0x6C97, 0x11D1, { 0x82, 0x71, 0x00, 0xA0, 0x24, 0x42, 0xDF, 0x7D } };
 static uint16_t ver_pn_io_device = 1;
@@ -1528,6 +1552,10 @@ static const value_string pn_io_block_type[] = {
     { 0x0504, "UNIRemoveStreamRsp"},
     { 0x0505, "UNIRenewStreamReq"},
     { 0x0506, "UNIRenewStreamRsp"},
+    { 0x0510, "CIMDCPServiceGetReq"},
+    { 0x0511, "CIMDCPServiceGetRsp"},
+    { 0x0512, "CIMDCPServiceSetReq"},
+    { 0x0513, "CIMDCPServiceSetRsp"},
     { 0x0600, "FSHelloBlock"},
     { 0x0601, "FSParameterBlock"},
     { 0x0602, "FastStartUpBlock"},
@@ -1591,6 +1619,18 @@ static const value_string pn_io_block_type[] = {
     { 0xB060, "EDD Trace Unit (EDD)" },
     { 0xB061, "EDD Trace Unit (EDD)" },
     { 0xB070, "OHA Info (OHA)" },
+    { 0, NULL }
+};
+
+static const value_string pn_io_rdcp_operation_vals[] = {
+    { 0x00, "Get" },
+    { 0x01, "Set" },
+    { 0, NULL }
+};
+
+static const value_string pn_io_rdcp_direction_vals[] = {
+    { 0x00, "Request" },
+    { 0x01, "Response" },
     { 0, NULL }
 };
 
@@ -18102,6 +18142,174 @@ dissect_CIMControlBlockRsp_block(tvbuff_t *tvb, int offset,
     return offset;
 }
 
+static int
+dissect_CIMDCPService_block(tvbuff_t *tvb, int offset,
+    packet_info *pinfo, proto_tree *tree, proto_item *item, uint8_t *drep _U_,
+    uint8_t u8BlockVersionHigh, uint8_t u8BlockVersionLow,
+    uint16_t u16BlockType, uint16_t u16BodyLength)
+{
+    proto_item *rdcp_item;
+    proto_tree *rdcp_tree;
+    int         operation;
+    int         direction;
+    int         body_end = offset + u16BodyLength;
+    const char *rdcp_description;
+    uint16_t    padding;
+    uint16_t    payload_length;
+    uint16_t    block_count = 0;
+    tvbuff_t   *payload_tvb;
+
+    switch (u16BlockType) {
+    case 0x0510:
+        operation = 0;
+        direction = 0;
+        rdcp_description = "CIMDCPService Get Request";
+        rdcp_item = proto_tree_add_item(tree, hf_pn_io_rdcp_block, tvb,
+                                        offset, u16BodyLength, ENC_NA);
+        rdcp_tree = proto_item_add_subtree(rdcp_item, ett_pn_io_rdcp_get_req);
+        break;
+    case 0x0511:
+        operation = 0;
+        direction = 1;
+        rdcp_description = "CIMDCPService Get Response";
+        rdcp_item = proto_tree_add_item(tree, hf_pn_io_rdcp_block, tvb,
+                                        offset, u16BodyLength, ENC_NA);
+        rdcp_tree = proto_item_add_subtree(rdcp_item, ett_pn_io_rdcp_get_rsp);
+        break;
+    case 0x0512:
+        operation = 1;
+        direction = 0;
+        rdcp_description = "CIMDCPService Set Request";
+        rdcp_item = proto_tree_add_item(tree, hf_pn_io_rdcp_block, tvb,
+                                        offset, u16BodyLength, ENC_NA);
+        rdcp_tree = proto_item_add_subtree(rdcp_item, ett_pn_io_rdcp_set_req);
+        break;
+    case 0x0513:
+        operation = 1;
+        direction = 1;
+        rdcp_description = "CIMDCPService Set Response";
+        rdcp_item = proto_tree_add_item(tree, hf_pn_io_rdcp_block, tvb,
+                                        offset, u16BodyLength, ENC_NA);
+        rdcp_tree = proto_item_add_subtree(rdcp_item, ett_pn_io_rdcp_set_rsp);
+        break;
+    default:
+        expert_add_info_format(pinfo, item, &ei_pn_io_rdcp_block_type,
+            "Unexpected CIMDCPService block type 0x%04x", u16BlockType);
+        return dissect_pn_undecoded(tvb, offset, pinfo, tree, u16BodyLength);
+    }
+
+    proto_tree_add_uint(rdcp_tree, hf_pn_io_rdcp_operation, tvb, offset, 0, operation);
+    proto_tree_add_uint(rdcp_tree, hf_pn_io_rdcp_direction, tvb, offset, 0, direction);
+    proto_item_set_text(rdcp_item, "%s", rdcp_description);
+    col_append_fstr(pinfo->cinfo, COL_INFO, ", %s", rdcp_description);
+
+    proto_tree_add_uint(rdcp_tree, hf_pn_io_rdcp_block_type, tvb, offset - 6, 2,
+                        u16BlockType);
+    proto_tree_add_uint(rdcp_tree, hf_pn_io_rdcp_block_length, tvb, offset - 4, 2,
+                        u16BodyLength + 2);
+    proto_tree_add_uint(rdcp_tree, hf_pn_io_rdcp_version_high, tvb, offset - 2, 1,
+                        u8BlockVersionHigh);
+    proto_tree_add_uint(rdcp_tree, hf_pn_io_rdcp_version_low, tvb, offset - 1, 1,
+                        u8BlockVersionLow);
+
+    if (u8BlockVersionHigh != 2 || u8BlockVersionLow != 0) {
+        expert_add_info_format(pinfo, rdcp_item, &ei_pn_io_rdcp_version,
+            "CIMDCPService block version %u.%u is not 2.0",
+            u8BlockVersionHigh, u8BlockVersionLow);
+    }
+
+    if (u16BodyLength < 2) {
+        expert_add_info_format(pinfo, rdcp_item, &ei_pn_io_rdcp_block_length,
+            "CIMDCPService block is missing its two padding bytes");
+        return dissect_pn_undecoded(tvb, offset, pinfo, rdcp_tree, u16BodyLength);
+    }
+
+    padding = tvb_get_ntohs(tvb, offset);
+    proto_tree_add_uint(rdcp_tree, hf_pn_io_rdcp_padding, tvb, offset, 2, padding);
+    offset += 2;
+
+    if (padding != 0) {
+        expert_add_info_format(pinfo, rdcp_item, &ei_pn_io_rdcp_padding,
+            "CIMDCPService padding is 0x%04x instead of 0x0000", padding);
+    }
+
+    payload_length = body_end - offset;
+    proto_tree_add_uint(rdcp_tree, hf_pn_io_rdcp_payload_length, tvb,
+                        offset, 0, payload_length);
+
+    if (u8BlockVersionHigh == 2 && u8BlockVersionLow == 0) {
+        if (u16BlockType == 0x0510) {
+            int payload_offset = 0;
+
+            if ((payload_length & 1) != 0) {
+                expert_add_info_format(pinfo, rdcp_item, &ei_pn_io_rdcp_selector_length,
+                    "RDCP Get request contains %u selector bytes", payload_length);
+                return dissect_pn_undecoded(tvb, offset, pinfo, rdcp_tree,
+                                           payload_length);
+            }
+
+            proto_tree_add_uint(rdcp_tree, hf_pn_io_rdcp_selector_count, tvb,
+                                offset, 0, payload_length / 2);
+            proto_item_append_text(rdcp_item, ": %u selector%s",
+                                   payload_length / 2,
+                                   payload_length == 2 ? "" : "s");
+            if (payload_length == 0) {
+                expert_add_info(pinfo, rdcp_item, &ei_pn_io_rdcp_selector_length);
+                return body_end;
+            }
+
+            payload_tvb = tvb_new_subset_length(tvb, offset, payload_length);
+            while (tvb_reported_length_remaining(payload_tvb, payload_offset) > 0) {
+                int start_offset = payload_offset;
+
+                payload_offset = dissect_pn_dcp_selector(
+                    payload_tvb, payload_offset, pinfo, rdcp_tree, rdcp_item, true);
+                if (payload_offset <= start_offset) {
+                    expert_add_info(pinfo, rdcp_item, &ei_pn_io_rdcp_malformed);
+                    break;
+                }
+            }
+        }
+        else if ((u16BlockType == 0x0511 || u16BlockType == 0x0512 ||
+                  u16BlockType == 0x0513) &&
+                 payload_length > 0) {
+            int payload_offset = 0;
+
+            payload_tvb = tvb_new_subset_length(tvb, offset, payload_length);
+            while (tvb_reported_length_remaining(payload_tvb, payload_offset) > 0) {
+                int start_offset = payload_offset;
+
+                payload_offset = dissect_pn_dcp_block(
+                    payload_tvb, payload_offset, pinfo, rdcp_tree, rdcp_item,
+                    u16BlockType == 0x0511 ?
+                        PNDCP_SERVICE_ID_GET : PNDCP_SERVICE_ID_SET,
+                    u16BlockType == 0x0511 || u16BlockType == 0x0513);
+                block_count++;
+
+                if (payload_offset <= start_offset) {
+                    expert_add_info_format(pinfo, rdcp_item, &ei_pn_io_rdcp_malformed,
+                        "RDCP %s %s DCP block parser made no progress",
+                        u16BlockType == 0x0511 ? "Get" : "Set",
+                        (u16BlockType == 0x0511 || u16BlockType == 0x0513) ?
+                            "response" : "request");
+                    break;
+                }
+            }
+
+            proto_tree_add_uint(rdcp_tree, hf_pn_io_rdcp_block_count, payload_tvb,
+                                0, 0, block_count);
+            proto_item_append_text(rdcp_item, ": %u DCP block%s",
+                                   block_count, block_count == 1 ? "" : "s");
+        }
+        else if (payload_length > 0) {
+            dissect_pn_user_data(tvb, offset, pinfo, rdcp_tree, payload_length,
+                                 "CIMDCPService Data");
+        }
+    }
+
+    return body_end;
+}
+
 /* dissect one PN-IO block (depending on the block type) */
 static unsigned
 // NOLINTNEXTLINE(misc-no-recursion)
@@ -18169,6 +18377,12 @@ dissect_block(tvbuff_t *tvb, unsigned offset,
     remainingBytes = tvb_reported_length_remaining(tvb, offset);
     if (remainingBytes < u16BodyLength)
     {
+        if (u16BlockType >= 0x0510 && u16BlockType <= 0x0513) {
+            proto_tree_add_expert_format(sub_tree, pinfo, &ei_pn_io_rdcp_block_length,
+                                         tvb, offset, remainingBytes,
+                                         "CIMDCPService body declares %u bytes, %u remain",
+                                         u16BodyLength, remainingBytes);
+        }
         proto_item_append_text(sub_item, " Block_Length: %d greater than remaining Bytes, trying with Blocklen = remaining (%d)", u16BlockLength, remainingBytes);
         u16BodyLength = remainingBytes;
     }
@@ -18583,6 +18797,14 @@ dissect_block(tvbuff_t *tvb, unsigned offset,
         break;
     case(0x0500):
         dissect_RecordDataReadQuery_block(btvb, offset, pinfo, sub_tree, sub_item, drep, u8BlockVersionHigh, u8BlockVersionLow, *u16Index, u16BodyLength);
+        break;
+    case(0x0510):
+    case(0x0511):
+    case(0x0512):
+    case(0x0513):
+        dissect_CIMDCPService_block(btvb, offset, pinfo, sub_tree, sub_item, drep,
+                                    u8BlockVersionHigh, u8BlockVersionLow,
+                                    u16BlockType, u16BodyLength);
         break;
     case(0x0600):
         dissect_FSHello_block(btvb, offset, pinfo, sub_tree, sub_item, drep, u8BlockVersionHigh, u8BlockVersionLow);
@@ -19173,6 +19395,17 @@ dissect_RecordDataRead(tvbuff_t *tvb, int offset,
     const char *userProfile;
     pnio_ar_t   *ar = NULL;
 
+    if (u16Index != 0xF901 && tvb_reported_length_remaining(tvb, offset) >= 2) {
+        uint16_t block_type = tvb_get_ntohs(tvb, offset);
+
+        if (block_type >= 0x0510 && block_type <= 0x0513) {
+            proto_tree_add_expert_format(tree, pinfo, &ei_pn_io_rdcp_block_type,
+                                         tvb, offset, 2,
+                                         "CIMDCPService block 0x%04x is outside record index F901",
+                                         block_type);
+        }
+    }
+
     /* profidrive parameter access response */
     if (u16Index == 0xb02e || u16Index == 0xb02f || u16Index == 0x002f) {
         return dissect_ProfiDriveParameterResponse(tvb, offset, pinfo, tree, drep);
@@ -19383,6 +19616,106 @@ dissect_RecordDataRead(tvbuff_t *tvb, int offset,
     return offset;
 }
 
+static unsigned
+dissect_CIMDCPService_record(tvbuff_t *tvb, unsigned offset,
+    packet_info *pinfo, proto_tree *tree, uint8_t *drep,
+    uint32_t record_data_length, bool is_response)
+{
+    int        remaining = tvb_reported_length_remaining(tvb, offset);
+    unsigned   length;
+    unsigned   parsed;
+    uint16_t   block_type;
+    uint16_t   block_index = 0;
+    uint32_t   block_record_length = 0;
+    pnio_ar_t *ar = NULL;
+    tvbuff_t  *record_tvb;
+
+    if (remaining <= 0) {
+        proto_tree_add_expert_format(tree, pinfo, &ei_pn_io_rdcp_block_length,
+                                     tvb, offset, 0,
+                                     "CIMDCPService record has no RDCP block");
+        return offset;
+    }
+
+    length = is_response ? record_data_length : (unsigned)remaining;
+    if (length == 0 || length > (unsigned)remaining) {
+        length = (unsigned)remaining;
+        if (is_response) {
+            proto_tree_add_expert_format(tree, pinfo, &ei_pn_io_rdcp_block_length,
+                                         tvb, offset, remaining,
+                                         "CIMDCPService record length %u exceeds %d remaining bytes",
+                                         record_data_length, remaining);
+        }
+    }
+
+    if (length < 4) {
+        proto_tree_add_expert_format(tree, pinfo, &ei_pn_io_rdcp_block_length,
+                                     tvb, offset, length,
+                                     "CIMDCPService record is too short for a block header");
+        return dissect_pn_undecoded(tvb, offset, pinfo, tree, length);
+    }
+
+    block_type = tvb_get_ntohs(tvb, offset);
+    if ((is_response && block_type != 0x0511 && block_type != 0x0513) ||
+        (!is_response && block_type != 0x0510 && block_type != 0x0512)) {
+        proto_tree_add_expert_format(tree, pinfo, &ei_pn_io_rdcp_block_type,
+                                     tvb, offset, MIN(length, 2),
+            "CIMDCPService %s contains block type 0x%04x",
+            is_response ? "response" : "request", block_type);
+    }
+
+    record_tvb = tvb_new_subset_length(tvb, offset, length);
+    parsed = dissect_block(record_tvb, 0, pinfo, tree, drep, &block_index,
+                           &block_record_length, &ar);
+
+    if (parsed == 0) {
+        proto_tree_add_expert(tree, pinfo, &ei_pn_io_rdcp_malformed,
+                              record_tvb, 0, length);
+        parsed = length;
+    }
+
+    if (parsed < length) {
+        proto_tree_add_expert_format(tree, pinfo, &ei_pn_io_rdcp_block_type,
+                                     record_tvb, parsed, length - parsed,
+            "CIMDCPService contains %u trailing bytes", length - parsed);
+        dissect_pn_undecoded(record_tvb, parsed, pinfo, tree, length - parsed);
+        parsed = length;
+    }
+
+    if (ar != NULL) {
+        pnio_ar_info(record_tvb, pinfo, tree, ar);
+    }
+
+    return offset + parsed;
+}
+
+static unsigned
+dissect_IPNIO_Read_rqst(tvbuff_t *tvb, unsigned offset,
+    packet_info *pinfo, proto_tree *tree, dcerpc_info *di, uint8_t *drep)
+{
+    uint16_t   u16Index = 0;
+    uint32_t   u32RecDataLen = 0;
+    pnio_ar_t *ar = NULL;
+
+    offset = dissect_IPNIO_rqst_header(tvb, offset, pinfo, tree, di, drep);
+    offset = dissect_block(tvb, offset, pinfo, tree, drep, &u16Index,
+                           &u32RecDataLen, &ar);
+
+    if (u16Index == 0xF901) {
+        offset = dissect_CIMDCPService_record(tvb, offset, pinfo, tree, drep,
+                                              u32RecDataLen, false);
+    }
+    else {
+        offset = dissect_blocks(tvb, offset, pinfo, tree, drep);
+    }
+
+    if (ar != NULL) {
+        pnio_ar_info(tvb, pinfo, tree, ar);
+    }
+
+    return offset;
+}
+
 
 /* dissect a PN-IO read response */
 static unsigned
@@ -19404,7 +19737,14 @@ dissect_IPNIO_Read_resp(tvbuff_t *tvb, unsigned offset,
 
     /* RecordDataRead */
     if (u32RecDataLen != 0) {
-        offset = dissect_RecordDataRead(tvb, offset, pinfo, tree, drep, u16Index, u32RecDataLen);
+        if (u16Index == 0xF901) {
+            offset = dissect_CIMDCPService_record(tvb, offset, pinfo, tree, drep,
+                                                  u32RecDataLen, true);
+        }
+        else {
+            offset = dissect_RecordDataRead(tvb, offset, pinfo, tree, drep,
+                                            u16Index, u32RecDataLen);
+        }
     }
 
     if (ar != NULL) {
@@ -19878,7 +20218,15 @@ dissect_rsi_blocks(tvbuff_t* tvb, unsigned offset,
     case(0x2): // Read request or response
         /* IODReadHeader */
         offset = dissect_block(tvb, offset, pinfo, tree, drep, &u16Index, &u32RecDataLen, &ar);
-        offset = dissect_RecordDataRead(tvb, offset, pinfo, tree, drep, u16Index, u32RecDataLen);
+        if (u16Index == 0xF901) {
+            offset = dissect_CIMDCPService_record(tvb, offset, pinfo, tree, drep,
+                                                  u32RecDataLen,
+                                                  type == PDU_TYPE_RSP);
+        }
+        else {
+            offset = dissect_RecordDataRead(tvb, offset, pinfo, tree, drep,
+                                            u16Index, u32RecDataLen);
+        }
         break;
     case(0x3): // Write request or response
         if (type == PDU_TYPE_REQ)
@@ -20579,7 +20927,7 @@ pn_io_ar_conv_data_filter(packet_info *pinfo, void *user_data _U_)
 static const dcerpc_sub_dissector pn_io_dissectors[] = {
     { 0, "Connect",       dissect_IPNIO_rqst,       dissect_IPNIO_resp },
     { 1, "Release",       dissect_IPNIO_rqst,       dissect_IPNIO_resp },
-    { 2, "Read",          dissect_IPNIO_rqst,       dissect_IPNIO_Read_resp },
+    { 2, "Read",          dissect_IPNIO_Read_rqst,  dissect_IPNIO_Read_resp },
     { 3, "Write",         dissect_IPNIO_Write_rqst, dissect_IPNIO_Write_resp },
     { 4, "Control",       dissect_IPNIO_rqst,       dissect_IPNIO_resp },
     { 5, "Read Implicit", dissect_IPNIO_rqst,       dissect_IPNIO_Read_resp },
@@ -21297,6 +21645,61 @@ proto_register_pn_io (void)
     { &hf_pn_io_block_version_low,
       { "BlockVersionLow", "pn_io.block_version_low",
         FT_UINT8, BASE_DEC, NULL, 0x0,
+        NULL, HFILL }
+    },
+    { &hf_pn_io_rdcp_block,
+      { "CIMDCPService", "pn_io.rdcp",
+        FT_NONE, BASE_NONE, NULL, 0x0,
+        NULL, HFILL }
+    },
+    { &hf_pn_io_rdcp_block_type,
+      { "BlockType", "pn_io.rdcp.block_type",
+        FT_UINT16, BASE_HEX, VALS(pn_io_block_type), 0x0,
+        NULL, HFILL }
+    },
+    { &hf_pn_io_rdcp_block_length,
+      { "BlockLength", "pn_io.rdcp.block_length",
+        FT_UINT16, BASE_DEC_HEX, NULL, 0x0,
+        NULL, HFILL }
+    },
+    { &hf_pn_io_rdcp_version_high,
+      { "VersionHigh", "pn_io.rdcp.version_high",
+        FT_UINT8, BASE_DEC, NULL, 0x0,
+        NULL, HFILL }
+    },
+    { &hf_pn_io_rdcp_version_low,
+      { "VersionLow", "pn_io.rdcp.version_low",
+        FT_UINT8, BASE_DEC, NULL, 0x0,
+        NULL, HFILL }
+    },
+    { &hf_pn_io_rdcp_padding,
+      { "Padding", "pn_io.rdcp.padding",
+        FT_UINT16, BASE_HEX, NULL, 0x0,
+        NULL, HFILL }
+    },
+    { &hf_pn_io_rdcp_operation,
+      { "Operation", "pn_io.rdcp.operation",
+        FT_UINT8, BASE_DEC, VALS(pn_io_rdcp_operation_vals), 0x0,
+        NULL, HFILL }
+    },
+    { &hf_pn_io_rdcp_direction,
+      { "Direction", "pn_io.rdcp.direction",
+        FT_UINT8, BASE_DEC, VALS(pn_io_rdcp_direction_vals), 0x0,
+        NULL, HFILL }
+    },
+    { &hf_pn_io_rdcp_payload_length,
+      { "Payload Length", "pn_io.rdcp.payload_length",
+        FT_UINT16, BASE_DEC_HEX, NULL, 0x0,
+        NULL, HFILL }
+    },
+    { &hf_pn_io_rdcp_selector_count,
+      { "Selector Count", "pn_io.rdcp.selector_count",
+        FT_UINT16, BASE_DEC, NULL, 0x0,
+        NULL, HFILL }
+    },
+    { &hf_pn_io_rdcp_block_count,
+      { "DCP Block Count", "pn_io.rdcp.block_count",
+        FT_UINT16, BASE_DEC, NULL, 0x0,
         NULL, HFILL }
     },
     { &hf_pn_io_sessionkey,
@@ -25224,7 +25627,12 @@ proto_register_pn_io (void)
         &ett_pn_io_sxp_usage_flags,
         &ett_pn_io_sxp_capability,
         &ett_pn_io_sxp_ch_entry,
-        &ett_pn_io_sxp_ch_flags
+        &ett_pn_io_sxp_ch_flags,
+        &ett_pn_io_rdcp,
+        &ett_pn_io_rdcp_get_req,
+        &ett_pn_io_rdcp_get_rsp,
+        &ett_pn_io_rdcp_set_req,
+        &ett_pn_io_rdcp_set_rsp
     };
 
     static ei_register_info ei[] = {
@@ -25237,7 +25645,13 @@ proto_register_pn_io (void)
         { &ei_pn_io_iocr_type, { "pn_io.iocr_type.unknown", PI_UNDECODED, PI_WARN, "IOCRType undecoded!", EXPFILL }},
         { &ei_pn_io_localalarmref, { "pn_io.localalarmref.changed", PI_UNDECODED, PI_WARN, "AlarmCRBlockReq: local alarm ref changed", EXPFILL }},
         { &ei_pn_io_nr_of_tx_port_groups, { "pn_io.nr_of_tx_port_groups.not_allowed", PI_PROTOCOL, PI_WARN, "Not allowed value of NumberOfTxPortGroups", EXPFILL }},
-        { &ei_pn_io_max_recursion_depth_reached, { "pn_io.max_recursion_depth_reached", PI_PROTOCOL, PI_WARN, "Maximum allowed recursion depth reached - stopping dissection", EXPFILL }}
+        { &ei_pn_io_max_recursion_depth_reached, { "pn_io.max_recursion_depth_reached", PI_PROTOCOL, PI_WARN, "Maximum allowed recursion depth reached - stopping dissection", EXPFILL }},
+        { &ei_pn_io_rdcp_malformed, { "pn_io.rdcp.malformed", PI_MALFORMED, PI_ERROR, "Malformed CIMDCPService block", EXPFILL }},
+        { &ei_pn_io_rdcp_block_length, { "pn_io.rdcp.block_length_invalid", PI_MALFORMED, PI_ERROR, "Invalid CIMDCPService block length", EXPFILL }},
+        { &ei_pn_io_rdcp_version, { "pn_io.rdcp.version_invalid", PI_PROTOCOL, PI_WARN, "Unsupported CIMDCPService block version", EXPFILL }},
+        { &ei_pn_io_rdcp_padding, { "pn_io.rdcp.padding_invalid", PI_PROTOCOL, PI_WARN, "Non-zero CIMDCPService padding", EXPFILL }},
+        { &ei_pn_io_rdcp_selector_length, { "pn_io.rdcp.selector_length_invalid", PI_MALFORMED, PI_ERROR, "Invalid RDCP Get selector length", EXPFILL }},
+        { &ei_pn_io_rdcp_block_type, { "pn_io.rdcp.block_type_invalid", PI_PROTOCOL, PI_WARN, "Unexpected CIMDCPService block type", EXPFILL }}
     };
 
     module_t *pnio_module;

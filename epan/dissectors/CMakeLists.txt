@@ -1271,6 +1271,7 @@ set(DISSECTOR_SRC
 	${CMAKE_CURRENT_SOURCE_DIR}/packet-mongo.c
 	${CMAKE_CURRENT_SOURCE_DIR}/packet-moq-hang.c
 	${CMAKE_CURRENT_SOURCE_DIR}/packet-moq-lite.c
+	${CMAKE_CURRENT_SOURCE_DIR}/packet-moq-loc.c
 	${CMAKE_CURRENT_SOURCE_DIR}/packet-moqt.c
 	${CMAKE_CURRENT_SOURCE_DIR}/packet-mount.c
 	${CMAKE_CURRENT_SOURCE_DIR}/packet-mp2t.c
@@ -1549,6 +1550,7 @@ set(DISSECTOR_SRC
 	${CMAKE_CURRENT_SOURCE_DIR}/packet-realtek.c
 	${CMAKE_CURRENT_SOURCE_DIR}/packet-redback.c
 	${CMAKE_CURRENT_SOURCE_DIR}/packet-redbackli.c
+	${CMAKE_CURRENT_SOURCE_DIR}/packet-redis-cluster.c
 	${CMAKE_CURRENT_SOURCE_DIR}/packet-reload-framing.c
 	${CMAKE_CURRENT_SOURCE_DIR}/packet-reload.c
 	${CMAKE_CURRENT_SOURCE_DIR}/packet-resp.c
@@ -2040,11 +2042,11 @@ file(GENERATE
 	CONTENT "$<JOIN:${ALL_DISSECTOR_SRC},\n>\n"
 )
 add_custom_command(
-	OUTPUT dissectors.c
+	OUTPUT dissectors.c dissectors-groups.h
 	COMMAND ${Python3_EXECUTABLE} ${CMAKE_SOURCE_DIR}/tools/make-regs.py dissectors dissectors.c @dissectors.in.txt
 	DEPENDS ${CMAKE_SOURCE_DIR}/tools/make-regs.py ${ALL_DISSECTOR_SRC}
 		"${CMAKE_CURRENT_BINARY_DIR}/dissectors.in.txt"
-	COMMENT "Making dissectors.c"
+	COMMENT "Making dissectors.c and dissectors-groups.h"
 )
 
 file(GENERATE
@@ -2061,6 +2063,7 @@ add_custom_command(
 
 set(DISSECTOR_REG_SRC
 	dissectors.c
+	dissectors-groups.h
 	event-dissectors.c
 )
 
@@ -2074,6 +2077,7 @@ add_dependencies(dissector-registration generate_dissector_registration)
 
 target_include_directories(dissector-registration
 	PRIVATE
+		${CMAKE_CURRENT_BINARY_DIR}
 		${CMAKE_CURRENT_SOURCE_DIR}
 )
 

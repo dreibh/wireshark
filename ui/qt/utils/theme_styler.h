@@ -158,7 +158,7 @@ public:
      * fixed distance in, and sizes its checkmark from the font, so a
      * zoomed checkmark runs into the text. On a zoom, menu items are
      * drawn moved right by what the zoom adds to that distance, with the
-     * checkmark at the left edge.
+     * checkmark at the left edge, and in a rect cut to the text height.
      *
      * The windows11 style fills a selected item view item
      * (CE_ItemViewItem) with a nearly transparent gray and draws its text
@@ -233,6 +233,30 @@ public:
      * @return The style sheet text.
      */
     static QString buttonStyleSheet(const QString &objectname, const QColor &baseColor);
+
+    /** The states of a flat tool button that have a fill. */
+    enum class ToolButtonState {
+        Checked,        /**< Checked, in the key window. */
+        CheckedInactive, /**< Checked, in another window or disabled. */
+        Hovered,        /**< Hovered and not checked. */
+        Pressed         /**< Pressed and not checked. */
+    };
+
+    /**
+     * Fill of a flat tool button, as in a macOS toolbar: the text color,
+     * translucent. A checked button is stronger in dark mode, where the
+     * macOS style's own fill is too faint, and a little lighter in another
+     * window.
+     *
+     * @param background The surface behind the button.
+     * @param text       The text color on that surface.
+     * @param state      The button state.
+     * @return The fill, with alpha.
+     */
+    static QColor toolButtonFill(const QColor &background, const QColor &text, ToolButtonState state);
+
+    /** Corner radius of a flat tool button fill, as in QMacStyle CC_ToolButton. */
+    static constexpr qreal toolButtonRadius = 4.0;
 
 protected:
     /**

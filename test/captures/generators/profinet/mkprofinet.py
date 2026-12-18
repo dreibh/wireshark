@@ -10,7 +10,8 @@
 # Generate the synthetic PROFINET coverage captures (everything of the
 # profinet plugin except the CBA dissectors).
 # Usage: mkprofinet.py <outdir>
-# Writes profinet-coverage.pcap (clean) and profinet-coverage-malformed.pcap.
+# Writes profinet-coverage.pcap (clean) and profinet-coverage-malformed.pcap,
+# and profinet-rsi-amsdu.pcap (RSI fragments of two requests in one frame).
 # Everything is built with struct; nothing comes from a real network.
 import struct
 import sys
@@ -37,6 +38,8 @@ MAC_MRP_TEST = bytes.fromhex('0180c2000001')
 
 MAIN = []       # (bytes) frames of the clean capture
 MAL = []        # frames of the malformed capture
+RDCP = []       # frames covering record-based DCP
+RDCP_MAL = []   # malformed record-based DCP frames
 CUR = [MAIN]
 
 
@@ -1155,6 +1158,13 @@ MORE = 0x20
 def rsi_fragmented(opnum, data, ptype=5, dst=MAC_F, src=MAC_G, parts=2, dst_sap=0x0001, status=bytes(4),
                    fid=0xfe02, hdr=None):
     """Send `data` in `parts` RSI fragments (request, or response with ptype 6)."""
+    for pdu in rsi_fragment_pdus(opnum, data, ptype, parts, dst_sap, status, hdr):
+        emit(rsi_frame(pdu, fid, dst, src))
+
+
+def rsi_fragment_pdus(opnum, data, ptype=5, parts=2, dst_sap=0x0001, status=bytes(4), hdr=None):
+    """The RSI PDUs of `data` cut in `parts` fragments."""
+    pdus = []
     if hdr is None:
         conn = u32(4096) + u16(0x00ff) + u16(0x0001) + u16(1) + u8(1) + u8(0)    # rsp max, vendor, device, instance, interface
         if opnum in (5, 6) or (opnum in (0, 10) and dst_sap == 0xffff):
@@ -1171,8 +1181,38 @@ def rsi_fragmented(opnum, data, ptype=5, dst=MAC_F, src=MAC_G, parts=2, dst_sap=
         last = i == parts - 1
         flags = 0x01 | (0 if last else MORE)
         h = hdr if i == 0 else b''
-        emit(rsi_frame(rsi_pdu(ptype, fop(opnum, off), h + chunk, dst_sap=dst_sap, flags=flags, seq=i + 1), fid, dst, src))
+        pdus.append(rsi_pdu(ptype, fop(opnum, off), h + chunk, dst_sap=dst_sap, flags=flags, seq=i + 1))
         off += len(chunk)
+    return pdus
+
+
+def amsdu_frame(subframes, da=MAC_F, sa=MAC_G, bssid=MAC_G):
+    """An IEEE 802.11 QoS Data frame (from the DS, no FCS) with an A-MSDU: each
+    subframe is a PN-RT frame of (frame ID, payload) in an LLC/SNAP MSDU."""
+    hdr = bytes([0x88, 0x02]) + be16(0) + da + bssid + sa + be16(0) + bytes([0x80, 0x00])
+    body = b''
+    for i, (fid, payload) in enumerate(subframes):
+        msdu = bytes([0xaa, 0xaa, 0x03, 0, 0, 0]) + be16(0x8892) + be16(fid) + payload
+        sub = da + sa + be16(len(msdu)) + msdu
+        if i < len(subframes) - 1:
+            sub += bytes((-len(sub)) % 4)
+        body += sub
+    return hdr + body
+
+
+def rsi_amsdu_frames():
+    """Fragmented RSI requests sent in A-MSDUs: the second frame holds the
+    last fragment of one request and the first fragment of the next, and
+    the fourth frame both fragments of a third request. Each fragment must
+    be shown as part of its own request, in one and two passes."""
+    read = rsi_fragment_pdus(2, read_req_hdr(0x0001, reclen=0) + bytes(8))
+    write = rsi_fragment_pdus(3, write_req_hdr(0xaff1, zblock(0x0020)) + bytes(8))
+    read2 = rsi_fragment_pdus(2, read_req_hdr(0x0002, reclen=0) + bytes(8))
+    return [amsdu_frame([(0xfe02, read[0])]),
+            amsdu_frame([(0xfe02, read[1]), (0xfe02, write[0])]),
+            amsdu_frame([(0xfe02, write[1])]),
+            # both fragments of a request in one frame
+            amsdu_frame([(0xfe02, read2[0]), (0xfe02, read2[1])])]
 
 
 def rsi_frames():
@@ -1395,6 +1435,132 @@ def sxp_frames():
     tcp(sxp_pkt(svc[40:], flags=0x04, callseq=63), 50001, 34964)
     # the TCP heuristic on another port
     tcp(sxp_pkt(S[4], callseq=64), 50002, 40001)
+
+
+def rdcp_frames():
+    def rdcp_block(block_type, payload):
+        return B(block_type, bytes(2) + payload, 2, 0)
+
+    D = DCP
+    ip = bytes([192, 0, 2, 42]) + bytes([255, 255, 255, 0]) + bytes([192, 0, 2, 1])
+    name = b'rdcp-device-1'
+    get_selectors = bytes([1, 2, 2, 2, 7, 1, 0xff, 0xff])
+
+    get_req = rdcp_block(0x0510, get_selectors)
+    get_rsp = rdcp_block(0x0511,
+        D.blk(1, 2, u16(0x0001) + ip) +
+        D.blk(2, 2, u16(0x0001) + name) +
+        D.blk(7, 1, u16(0x0001) + bytes(16) + b'domain-a'))
+
+    set_req = rdcp_block(0x0512,
+        D.blk(1, 2, u16(0x0001) + ip) +
+        D.blk(2, 2, u16(0x0001) + name) +
+        D.blk(5, 3, u16(0x0000) + u16(0x0100)) +
+        D.blk(5, 6, u16(0x0001)))
+
+    set_rsp = rdcp_block(0x0513,
+        D.blk(5, 4, bytes([1, 2, 0])) +
+        D.blk(5, 4, bytes([2, 2, 0])) +
+        D.blk(5, 4, bytes([5, 3, 7])))
+
+    def read_req(block):
+        return svc_req(0x0721, read_req_hdr(0xF901, reclen=0x1000) + block)
+
+    def read_rsp(block):
+        return svc_rsp(0x8721, read_res_hdr(0xF901, block))
+
+    def rta_pair(req, rsp, seq):
+        emit(rt(0xfe03, sxp_rta(sxp_pkt(req, callseq=seq)), MAC_D, MAC_E))
+        emit(rt(0xfe03, sxp_rta(sxp_pkt(rsp, btype=0x0701, callseq=seq)), MAC_E, MAC_D))
+
+    def tcp_pair(req, rsp, seq, sport):
+        emit(tcp_frame(sxp_pkt(req, callseq=seq), sport, 34964, seq + 1000,
+                       src_ip='192.0.2.1', dst_ip='192.0.2.2', dst=MAC_D, src=MAC_E))
+        emit(tcp_frame(sxp_pkt(rsp, btype=0x0701, callseq=seq), 34964, sport, seq + 2000,
+                       src_ip='192.0.2.2', dst_ip='192.0.2.1', dst=MAC_E, src=MAC_D))
+
+    CUR[0] = RDCP
+
+    rta_pair(read_req(get_req), read_rsp(get_rsp), 100)
+    rta_pair(read_req(set_req), read_rsp(set_rsp), 101)
+    tcp_pair(read_req(get_req), read_rsp(get_rsp), 102, 50100)
+    tcp_pair(read_req(set_req), read_rsp(set_rsp), 103, 50101)
+
+    fragmented = read_req(set_req)
+    cut = len(fragmented) // 2
+    emit(rt(0xfe03, sxp_rta(sxp_pkt(fragmented[:cut], flags=0x02,
+                                   callseq=104, arid=0x0110)), MAC_D, MAC_E))
+    emit(rt(0xfe03, sxp_rta(sxp_pkt(fragmented[cut:], flags=0x04,
+                                   callseq=104, arid=0x0110)), MAC_D, MAC_E))
+
+    authenticated = read_req(get_req)
+    emit(rt(0xfe03, sxp_rta(sxp_pkt(meta(0, 110, len(authenticated)) +
+                                   authenticated + FILL, callseq=110)), MAC_D, MAC_E))
+    emit(rt(0xfe03, sxp_rta(sxp_pkt(meta(1, 111, 24) + bytes(24) + FILL,
+                                   callseq=111)), MAC_D, MAC_E))
+
+    capability = u8(8) + u8(0) + u16(0) + u32(0x00000004)
+    prm_begin = B(0x03FF, u16(0x0010) + AR1 + capability, 2, 0)
+    prm_end = B(0x03FF, u16(0x0018) + AR1 + capability, 2, 0)
+    control_rsp = B(0x83FF, u16(0x0010) + AR1 + u8(0x10) + u8(0), 2, 0)
+    emit(rt(0xfe03, sxp_rta(sxp_pkt(svc_req(0x0729, prm_begin), callseq=120)), MAC_D, MAC_E))
+    emit(rt(0xfe03, sxp_rta(sxp_pkt(svc_rsp(0x8729, control_rsp), btype=0x0701,
+                                   callseq=120)), MAC_E, MAC_D))
+    rta_pair(read_req(set_req), read_rsp(set_rsp), 121)
+    emit(rt(0xfe03, sxp_rta(sxp_pkt(svc_req(0x0729, prm_end), callseq=122)), MAC_D, MAC_E))
+    emit(rt(0xfe03, sxp_rta(sxp_pkt(svc_rsp(0x8729, control_rsp), btype=0x0701,
+                                   callseq=122)), MAC_E, MAC_D))
+
+    CUR[0] = MAIN
+
+
+def rdcp_malformed_frames():
+    def rdcp_block(block_type, payload=b'', version=(2, 0), padding=0, blen=None):
+        body = u16(padding) + payload
+        if blen is None:
+            blen = len(body) + 2
+        return struct.pack('>HHBB', block_type, blen, version[0], version[1]) + body
+
+    def read_req(data, idx=0xF901):
+        return svc_req(0x0721, read_req_hdr(idx, reclen=0x1000) + data)
+
+    def read_rsp(data, idx=0xF901):
+        return svc_rsp(0x8721, read_res_hdr(idx, data))
+
+    def emit_req(data, idx=0xF901, callseq=200):
+        emit(rt(0xfe03, sxp_rta(sxp_pkt(read_req(data, idx), callseq=callseq)),
+                MAC_D, MAC_E))
+
+    def emit_rsp(data, idx=0xF901, callseq=300):
+        emit(rt(0xfe03, sxp_rta(sxp_pkt(read_rsp(data, idx), btype=0x0701,
+                                      callseq=callseq & 0xff)), MAC_E, MAC_D))
+
+    CUR[0] = RDCP_MAL
+    emit_req(struct.pack('>HHBB', 0x0510, 1, 2, 0))
+    emit_req(rdcp_block(0x0510, bytes([1, 2]), blen=30))
+    emit_req(rdcp_block(0x0510, bytes([1, 2]), version=(1, 0)))
+    emit_req(rdcp_block(0x0510, bytes([1, 2]), version=(2, 1)))
+    emit_req(rdcp_block(0x0510, bytes([1, 2]), padding=1))
+    emit_req(rdcp_block(0x0510, bytes([1])))
+    emit_req(rdcp_block(0x0510))
+    emit_req(rdcp_block(0x0512, bytes([1, 2, 3])))
+    emit_req(rdcp_block(0x0512, bytes([1, 2, 0, 10]) + bytes(2)))
+    emit_rsp(rdcp_block(0x0513, bytes([5, 4, 2])))
+    emit_req(b'')
+    emit_req(rdcp_block(0x0511, DCP.blk(1, 2, u16(1) + bytes(12))))
+    emit_rsp(rdcp_block(0x0510, bytes([1, 2])))
+    emit_req(rdcp_block(0x0510, bytes([1, 2])), idx=0x8000)
+    emit_req(svc_req(0x0721, read_req_hdr(0xF901, reclen=0x1000) +
+                     rdcp_block(0x0510, bytes([1, 2]))))
+    first = DCP.blk(1, 2, u16(1) + bytes(12))
+    invalid = bytes([2, 2, 0, 40]) + bytes(2)
+    emit_req(rdcp_block(0x0512, first + invalid + DCP.blk(5, 3, u16(0) + u16(0x0100))))
+    fragment = read_req(rdcp_block(0x0510, bytes([1, 2, 2, 2])))
+    emit(rt(0xfe03, sxp_rta(sxp_pkt(fragment[:32], flags=0x02, callseq=144)),
+            MAC_D, MAC_E))
+    emit_req(rdcp_block(0x0510, bytes([1, 2])) +
+             rdcp_block(0x0512, DCP.blk(5, 6, u16(1))))
+    CUR[0] = MAIN
 
 
 # ------------------------------------------- PD blocks, ProfiDrive, security
@@ -1961,10 +2127,15 @@ if __name__ == '__main__':
         fn()
         marks.append('%5d-%-5d %s' % (first, len(MAIN), fn.__name__))
     malformed_frames()
+    rdcp_frames()
+    rdcp_malformed_frames()
     write_pcapng('profinet-coverage.pcapng', MAIN)
     write_pcap('profinet-coverage-malformed.pcap', MAL)
+    write_pcapng('profinet-rdcp-coverage.pcapng', RDCP)
+    write_pcapng('profinet-rdcp-malformed.pcapng', RDCP_MAL)
     gsd_frames()
     write_gsd_files()
     write_pcap('profinet-coverage-gsd.pcap', GSD)
+    write_pcap('profinet-rsi-amsdu.pcap', rsi_amsdu_frames(), linktype=105)
     with open(os.path.join(OUT, 'frame-ranges.txt'), 'w') as f:
         f.write('\n'.join(marks) + '\n')

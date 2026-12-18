@@ -1093,6 +1093,7 @@ extopt
 extpfx
 extractors
 extrainformation
+extranet
 extunit
 eyesdn
 f1removal
@@ -1160,6 +1161,7 @@ foffset
 followup
 fondelli
 foobar
+forceack
 format0
 forti
 fortigate
@@ -1287,6 +1289,7 @@ gryphon
 gsmtap
 gssapi
 gtalk
+guami
 guang
 guangzhou
 guatemala
@@ -1825,6 +1828,8 @@ meterset
 metre
 metres
 mfgfield
+mflags
+mfstart
 mgmtmsg
 miami
 michal
@@ -1855,6 +1860,7 @@ minus1
 mirrorlink
 misconfiguration
 misconfigured
+misdissected
 mitel
 mitsubishi
 mka
@@ -2064,6 +2070,7 @@ nmslew
 nmtcommand
 nnnnnnnn
 nnsvc
+noaddr
 noalign
 noascii
 noauth
@@ -2072,6 +2079,7 @@ nodeset
 nodiscriminant
 noemit
 noexpandtab
+nofailover
 nofcs
 nokey
 nokia
@@ -2107,8 +2115,10 @@ november
 nowait
 nowrap
 npcap
+npdcch
 npdsch
 nprach
+nrcgi
 nreport
 nrppa
 nrtcws
@@ -2317,6 +2327,7 @@ pbcch
 pblock
 pbx2dev
 pbx2pbx
+pc5rlc
 pcapng
 pccch
 pcch
@@ -2345,6 +2356,7 @@ peristency
 persian
 persistency
 persresv
+pfail
 pfcpsr
 pflog
 pfname
@@ -2419,7 +2431,9 @@ pradesh
 preambles
 preauth
 preauthentication
+precalculated
 precisions
+precoded
 precoder
 precoding
 precompilation
@@ -2517,6 +2531,7 @@ qam16
 qam64
 qcdiag
 qcustomplot
+qinfo
 qmake
 qmgmt
 qmopt
@@ -2649,6 +2664,7 @@ redir
 redirection
 redirector
 redirects
+redis
 redissect
 redissecting
 redissection
@@ -2662,6 +2678,7 @@ reeanble
 reenabled
 reencyption
 reentry
+reestab
 reestablishing
 reestablishment
 refactored
@@ -3054,6 +3071,7 @@ spooler
 spoolss
 sprintf
 spriv
+spucch
 sqdlighting
 sqlite
 sqlwarn
@@ -3659,6 +3677,7 @@ va40ext
 valgrind
 validations
 validator
+valkey
 valstringname
 varbyte
 varinfo
@@ -3830,6 +3849,7 @@ xinput
 xmlns
 xmlprop
 xoffset
+xopen
 xpert
 xpress
 xprint
@@ -3862,7 +3882,3 @@ zsssr
 zugtyp
 zypper
 zürich
-pc5rlc
-nrcgi
-guami
-qinfo
